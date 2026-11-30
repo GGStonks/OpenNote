@@ -50,6 +50,9 @@ pub struct Live {
     dense: SampleDensifier,
     model: SmoothLiveStroke,
     sent: usize,
+    /// The stroke's points as the page stores them (CanvasPage ingestSamples: the first sample,
+    /// then the densifier's points): the finished stroke made here (docs/native-editor.md S2).
+    points: Vec<Point>,
 }
 
 /// JavaScript's Math.round (halves up, also below zero).
@@ -73,6 +76,7 @@ impl Live {
             dense,
             model: SmoothLiveStroke::new(),
             sent: 0,
+            points: Vec::new(),
         }
     }
 
@@ -97,12 +101,19 @@ impl Live {
         if !self.started {
             self.started = true;
             self.model.add(pt.x, pt.y, pt.t.unwrap_or(0.0), pt.pressure);
+            self.points.push(pt.clone());
             self.dense.push(pt);
             return;
         }
         for q in self.dense.push(pt) {
             self.model.add(q.x, q.y, q.t.unwrap_or(0.0), q.pressure);
+            self.points.push(q);
         }
+    }
+
+    /// The stroke's points so far, as the page stores them.
+    pub fn points(&self) -> &[Point] {
+        &self.points
     }
 
     /// The line to draw, as a `u` message carries it: the settled points added since the last call

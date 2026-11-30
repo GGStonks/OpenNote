@@ -196,8 +196,9 @@ fn live_replay(meta: &str) -> Result<(String, Vec<u8>), String> {
     let mut out = Vec::new();
     let settled = l.update(&mut out);
     let line: Vec<[f64; 3]> = out.chunks(3).map(|c| [c[0], c[1], c[2]]).collect();
+    let points: Vec<[f64; 4]> = l.points().iter().map(|q| [q.x, q.y, q.pressure, q.t.unwrap_or(f64::NAN)]).collect();
     Ok((
-        json!({ "settled": settled, "line": line }).to_string(),
+        json!({ "settled": settled, "line": line, "points": points }).to_string(),
         Vec::new(),
     ))
 }

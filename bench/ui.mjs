@@ -3855,8 +3855,24 @@ if (ONLY.has('rustlive') && process.argv.includes('--native')) {
     const rustLine = reply.line;
     let worst = rustLine.length === pageLine.length ? 0 : Infinity;
     for (let i = 0; i < pageLine.length && worst < Infinity; i++) worst = Math.max(worst, ...[0, 1, 2].map((j) => Math.abs(rustLine[i][j] - pageLine[i][j])));
-    const ok = worst <= 0.0051 && uAfterR === 0;
-    verdict = `${ok ? 'ok' : 'FAIL'}: page ${pageLine.length} points, Rust ${rustLine.length}; largest difference ${worst.toFixed(4)} view units (u rounds to 0.01); u messages after r: ${uAfterR}`;
+    // The stroke the page saved (its newest), against the points the Rust session kept: the
+    // finished stroke made in Rust (docs/native-editor.md S2 step 2).
+    await sleep(1500);
+    const saved = await page.evaluate(async () => {
+      const db = await new Promise((res, rej) => { const r = indexedDB.open('OpenNote_Database'); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
+      const notes = await new Promise((res) => { const q = db.transaction('notes').objectStore('notes').getAll(); q.onsuccess = () => res(q.result); });
+      const strokes = notes.flatMap((n) => (n.pages ?? []).flatMap((p) => p.strokes ?? []));
+      const s = strokes.sort((a, b) => a.createdAt - b.createdAt).pop();
+      if (!s) return null;
+      if (s.points) return s.points.map((p) => [p.x, p.y, p.pressure, p.t]);
+      const out = [];
+      for (let i = 0; i + 5 < s.pts.length; i += 6) out.push([s.pts[i], s.pts[i + 1], s.pts[i + 2], s.pts[i + 3]]);
+      return out;
+    });
+    let ptWorst = saved && saved.length === reply.points.length ? 0 : Infinity;
+    for (let i = 0; saved && i < saved.length && ptWorst < Infinity; i++) ptWorst = Math.max(ptWorst, ...[0, 1, 2, 3].map((j) => Math.abs(saved[i][j] - reply.points[i][j])));
+    const ok = worst <= 0.0051 && uAfterR === 0 && ptWorst <= 1e-9;
+    verdict = `${ok ? 'ok' : 'FAIL'}: page ${pageLine.length} points, Rust ${rustLine.length}; largest difference ${worst.toFixed(4)} view units (u rounds to 0.01); u messages after r: ${uAfterR}; stroke saved ${saved?.length ?? 'none'} points, Rust's ${reply.points.length}, largest difference ${ptWorst}`;
     if (!ok) process.exitCode = 1;
   } else process.exitCode = 1;
   console.log(`rustlive ${verdict}`);
