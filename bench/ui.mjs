@@ -2095,6 +2095,142 @@ if (ONLY.has('nativeimages')) {
   shell.stdin.end();
 }
 
+// Not in the default run (run it alone: it installs a stand-in iOS shell with a native canvas):
+// --native --only nativepdf [--shots <dir>]. docs/native-editor.md S1: a note of PDF pages (Letter,
+// A4 landscape) drawn by the page itself (pdf.js canvases, the native canvas off) and by the
+// native canvas (PdfBackground `native`: the same drawings as pictures under the ink), the whole
+// note at the fit zoom and page one's small text at 2.5x once the view rests (the sharp part).
+// Between the bars, over the PDF: the mean absolute difference under 2% of 255, no page missing.
+if (ONLY.has('nativepdf')) {
+  const root = join(dirname(fileURLToPath(import.meta.url)), '..');
+  execFileSync('cargo', ['build', '--release', '-q', '-p', 'opennote_native', '--bin', 'opennote_native_cli'], { cwd: root, stdio: 'inherit' });
+  await cdp.send('Emulation.setCPUThrottlingRate', { rate: 1 });
+  const { PDFDocument, StandardFonts, rgb } = await import('pdf-lib');
+  const mk = await PDFDocument.create();
+  const font = await mk.embedFont(StandardFonts.Helvetica);
+  for (const [w, h, label] of [[612, 792, 'Page one: Letter'], [842, 595, 'Page two: A4 landscape']]) {
+    const pg = mk.addPage([w, h]);
+    pg.drawRectangle({ x: 20, y: 20, width: w - 40, height: h - 40, borderColor: rgb(0.1, 0.3, 0.8), borderWidth: 3 });
+    pg.drawText(label, { x: 40, y: h - 80, size: 36, font, color: rgb(0, 0, 0) });
+    for (let i = 0; i < 12; i++) pg.drawText(`line ${i + 1}: small text that must stay sharp when zoomed in`, { x: 40, y: h - 130 - i * 16, size: 9, font });
+    pg.drawCircle({ x: w / 2, y: h / 3, size: 60, color: rgb(0.9, 0.2, 0.2) });
+  }
+  const pdfBytes = await mk.save();
+  await page.reload();
+  await sleep(2500);
+  await page.locator('input[type=file]').first().setInputFiles({ name: 'PDF bench.pdf', mimeType: 'application/pdf', buffer: Buffer.from(pdfBytes) });
+  await page.waitForSelector('[data-pdf-page]', { timeout: 20000 });
+  await sleep(1500);
+  const vp = page.viewportSize(), dpr = Number(arg('dpr', 2));
+  const W = vp.width * dpr, H = vp.height * dpr;
+  // The fit, and zoomed in (the keyboard's zoom, as pdfimport): the sharp part in view.
+  const views = [{ name: 'fit', steps: 0 }, { name: 'zoomed', steps: 4 }];
+  // The stand-in shell draws when asked (`tick`, native): the page's health check gives up on a
+  // canvas that presents nothing for 3 s.
+  const openAt = async (v, tick = async () => {}) => {
+    await page.reload();
+    // After the reload: leaving, the app saves the note's view (the last zoom) as it goes.
+    await page.evaluate(() => localStorage.setItem('opennote_note_views_v1', '{}'));
+    await page.getByText('PDF bench').first().click();
+    await page.waitForSelector('[data-pdf-page]', { timeout: 20000 });
+    for (let t = 0; t < 1500; t += 300) { await tick(); await sleep(300); }
+    for (let i = 0; i < v.steps; i++) { await page.keyboard.press('Control+Equal'); await sleep(200); }
+    // The base page, then the sharp part once the view rests, then (native) the canvas's decode.
+    for (let t = 0; t < 4000; t += 400) { await tick(); await sleep(400); }
+    v.zoomShown = await page.evaluate(() => document.body.innerText.match(/(\d+)%/)?.[1]);
+  };
+  // The PDF area between the bars (device px).
+  const region = () => page.evaluate((dpr) => {
+    const top = Math.max(...[...document.querySelectorAll('[data-editor-bar] > *')].map((e) => e.getBoundingClientRect().bottom), 0) + 4;
+    const dock = document.querySelector('[data-tool-dock]')?.getBoundingClientRect();
+    const bottom = (dock ? dock.top : innerHeight) - 4;
+    const sh = document.querySelector('[data-sheet="0"]').getBoundingClientRect();
+    const x0 = Math.max(sh.left, 0) + 2, x1 = Math.min(sh.right, innerWidth) - 2;
+    const y0 = Math.max(sh.top, top) + 2, y1 = Math.min(sh.bottom, bottom) - 2;
+    return [x0, y0, x1, y1].map((v) => Math.round(v * dpr));
+  }, dpr);
+  const pageShots = [];
+  for (const v of views) {
+    await openAt(v);
+    pageShots.push({ shot: (await page.screenshot()).toString('base64'), box: await region() });
+  }
+  const shell = spawn(join(root, 'target/release/opennote_native_cli'), ['--serve', String(W), String(H)], { stdio: ['pipe', 'pipe', 'inherit'] });
+  let buf = Buffer.alloc(0);
+  const waiting = [];
+  shell.stdout.on('data', (d) => {
+    buf = Buffer.concat([buf, d]);
+    while (buf.length >= 4 && buf.length >= 4 + buf.readUInt32LE(0)) {
+      const n = buf.readUInt32LE(0);
+      waiting.shift()(buf.subarray(4, 4 + n));
+      buf = buf.subarray(4 + n);
+    }
+  });
+  const rust = (method, req) => new Promise((res) => {
+    waiting.push(res);
+    const m = Buffer.from(method), a = Buffer.alloc(4), b = Buffer.alloc(4);
+    a.writeUInt32LE(m.length);
+    b.writeUInt32LE(req.length);
+    shell.stdin.write(Buffer.concat([a, m, b, req]));
+  });
+  const framed = (obj) => { const m = Buffer.from(JSON.stringify(obj)), h = Buffer.alloc(4); h.writeUInt32LE(m.length); return Buffer.concat([h, m]); };
+  const meta = (reply) => JSON.parse(reply.subarray(4, 4 + reply.readUInt32LE(0)).toString());
+  await page.route('**/__rust/*', async (route) => route.fulfill({
+    status: 200, contentType: 'application/octet-stream',
+    body: await rust(route.request().url().split('/__rust/')[1], route.request().postDataBuffer() ?? Buffer.alloc(0)),
+  }));
+  await page.addInitScript(() => {
+    window.OpenNoteNative = { platform: 'ios', version: 'bench', nativeCanvas: true };
+    window.webkit = { messageHandlers: { opennote: { postMessage: async (m) => (m.cmd === 'pendingFiles' ? { files: [] } : {}) } } };
+  });
+  const cpage = await ctx.newPage();
+  let fails = 0;
+  for (let vi = 0; vi < views.length; vi++) {
+    const v = views[vi];
+    await openAt(v, () => rust('canvasSnapshot', framed({})));
+    if (process.env.BENCH_DEBUG) console.log('nativepdf debug', await page.evaluate(() => JSON.stringify(Object.values(JSON.parse(localStorage.getItem('opennote_crashlog_v1') || '{}')).flatMap((x) => x?.crumbs ?? []).filter((c) => /fallback|canvas-status/.test(c.kind)).slice(-3))));
+    const shownByPage = await page.evaluate(() => [...document.querySelectorAll('[data-pdf-page] canvas, [data-pdf-page] img')].filter((e) => getComputedStyle(e).visibility !== 'hidden' && getComputedStyle(e).display !== 'none' && e.getBoundingClientRect().width > 0).length);
+    const snap = await rust('canvasSnapshot', framed({}));
+    const canvasPx = Buffer.from(snap.subarray(4 + snap.readUInt32LE(0))).toString('base64');
+    const over = (await page.screenshot({ omitBackground: true })).toString('base64');
+    const { shot, box } = pageShots[vi];
+    const res = await cpage.evaluate(async ([canvasPx, over, shot, box, w, h, shots]) => {
+      const load = async (b64) => { const i = new Image(); i.src = 'data:image/png;base64,' + b64; await i.decode(); return i; };
+      const nat = document.createElement('canvas'); nat.width = w; nat.height = h;
+      const nx = nat.getContext('2d');
+      const bin = atob(canvasPx), arr = new Uint8ClampedArray(bin.length);
+      for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+      nx.putImageData(new ImageData(arr, w, h), 0, 0);
+      nx.drawImage(await load(over), 0, 0, w, h);
+      const pg = document.createElement('canvas'); pg.width = w; pg.height = h;
+      const px = pg.getContext('2d');
+      px.drawImage(await load(shot), 0, 0, w, h);
+      const A = nx.getImageData(0, 0, w, h).data, B = px.getImageData(0, 0, w, h).data;
+      const [x0, y0, x1, y1] = box;
+      let mad = 0, n = 0, inkA = 0, inkB = 0;
+      for (let y = y0; y < y1; y++) for (let x = x0; x < x1; x++) {
+        const i = (y * w + x) * 4;
+        mad += (Math.abs(A[i] - B[i]) + Math.abs(A[i + 1] - B[i + 1]) + Math.abs(A[i + 2] - B[i + 2])) / 3;
+        n++;
+        if (765 - A[i] - A[i + 1] - A[i + 2] > 96) inkA++;
+        if (765 - B[i] - B[i + 1] - B[i + 2] > 96) inkB++;
+      }
+      let urls = null;
+      if (shots) urls = [nat.toDataURL(), pg.toDataURL()];
+      return { mad: mad / Math.max(1, n), n, inkA, inkB, urls };
+    }, [canvasPx, over, shot, box, W, H, !!arg('shots')]);
+    if (res.urls) ['native', 'page'].forEach((k, i) => writeFileSync(join(arg('shots'), `nativepdf-${v.name}-${k}.png`), Buffer.from(res.urls[i].split(',')[1], 'base64')));
+    const missing = res.inkB > 1000 && res.inkA < res.inkB * 0.8;
+    const bad = res.mad > 0.02 * 255 || missing || shownByPage > 0;
+    if (bad) fails++;
+    console.log(`nativepdf ${v.name.padEnd(8)} ${String(v.zoomShown).padStart(4)}% mean abs difference ${res.mad.toFixed(2)} (${((100 * res.mad) / 255).toFixed(2)}%) over ${res.n} px, dark px canvas ${res.inkA} page ${res.inkB}${missing ? ', MISSING' : ''}, drawn by the page itself ${shownByPage}${bad ? '  FAIL' : ''}`);
+  }
+  const stats = meta(await rust('canvasStats', framed({})));
+  console.log(`nativepdf canvas pictures ${JSON.stringify(stats.pictures)}, errors ${stats.errors}${fails || stats.errors ? '  FAIL' : '  ok'}`);
+  if (fails || stats.errors) process.exitCode = 1;
+  await cpage.close();
+  shell.stdin.end();
+}
+
 // Not in the default run (run it alone: it installs a stand-in iOS shell with the native canvas and
 // the Rust camera): --native --only rustcamera [--record <file>]. rust/DECISIONS.md ADR-006: two
 // fingers move crates/viewport, the canvas follows at the display's rate, the page mirrors it. The

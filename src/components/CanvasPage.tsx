@@ -27,7 +27,7 @@ import { prewarmTools } from '../editor/prewarm';
 import { ShapeHandle, SnapAdjust, adjustSnappedShape, dragHandle, shapeHandles } from '../editor/shapeEdit';
 import { XY } from '../ink/spline';
 import { haptic } from '../platform';
-import { cameraFeed, canvasFellBack, canvasHealth, deskRgba, fallBackFromNativeCanvas, imageKey, mirrorLaser, rustCanvasImageStatus, rustGetCanvasStats, rustSetCanvasFrame, rustSetCanvasScene } from '../services/rustCore';
+import { cameraFeed, canvasFellBack, canvasHealth, deskRgba, fallBackFromNativeCanvas, forgetImage, imageKey, mirrorLaser, rustCanvasImageStatus, rustGetCanvasStats, rustSetCanvasFrame, rustSetCanvasScene } from '../services/rustCore';
 import { useCanvasPageStream, useSheetWindow } from '../services/canvasPages';
 import { GestureBus } from '../editor/gestures';
 import {
@@ -39,7 +39,7 @@ import { SheetBox, SurfaceLayout, sheetIndexAt } from '../editor/sheets';
 import { ZLayer, zLayers } from '../editor/zorder';
 import { useDragInk, usePinchInk } from '../editor/usePinchInk';
 import { frameRate } from '../services/frameRate';
-import { PdfBackground } from './PdfBackground';
+import { PdfBackground, PdfPicture } from './PdfBackground';
 
 const NO_IDS: ReadonlySet<string> = new Set();
 const NO_BLOCKS: ReadonlySet<ImageBlock> = new Set();
@@ -1274,7 +1274,33 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
    * draw yet: a PDF page or a picture in the web view would cover the native ink (N4).
    */
   const isNative = !!props.nativeCanvas && !printMode;
-  const hasImages = isNative && (page.imageBlocks?.length ?? 0) > 0;
+  // PDF pages are pictures of the canvas too (PdfBackground `native`): the scene with pictures.
+  const hasImages = isNative && ((page.imageBlocks?.length ?? 0) > 0 || layout.sheets.some((sh) => sh.pdf));
+  /**
+   * The PDF pages' drawings for the canvas (by `pdf:sheet:part`, in sheet px): placed from the
+   * layout as pictures under all of the page's ink, the whole page first, the sharp part in view
+   * over it.
+   */
+  const [pdfPictures, setPdfPictures] = useState<ReadonlyMap<string, { sheet: string; pic: PdfPicture }>>(() => new Map());
+  const pdfPictureSetters = useRef(new Map<string, (part: 'base' | 'sharp', pic: PdfPicture | null) => void>());
+  const pdfNative = (sheet: string) => {
+    let f = pdfPictureSetters.current.get(sheet);
+    if (!f) {
+      f = (part, pic) =>
+        setPdfPictures((prev) => {
+          const id = `pdf:${sheet}:${part}`;
+          const old = prev.get(id);
+          if (!pic && !old) return prev;
+          if (old && old.pic.dataUrl !== pic?.dataUrl) forgetImage(old.pic.dataUrl);
+          const next = new Map(prev);
+          if (pic) next.set(id, { sheet, pic });
+          else next.delete(id);
+          return next;
+        });
+      pdfPictureSetters.current.set(sheet, f);
+    }
+    return f;
+  };
   /** When the page sent the canvas its first frame (performance.now()): the health checks wait for it. */
   const firstFrameAt = useRef(0);
 
@@ -1413,10 +1439,20 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
   // dragged copy: a dragged picture is the page's own `<img>` while it moves (`nativeHidden`), as
   // dragged ink is the floating canvas's (hiddenIds).
   const nativeLayersRef = useRef<ZLayer[] | undefined>(undefined);
-  const nativeLayers = useMemo(
-    () => (hasImages ? (nativeLayersRef.current = zLayers({ ...page, strokes: shownStrokes }, nativeLayersRef.current)) : null),
-    [hasImages, page, shownStrokes]
-  );
+  const nativeLayers = useMemo(() => {
+    if (!hasImages) return null;
+    nativeLayersRef.current = zLayers({ ...page, strokes: shownStrokes }, nativeLayersRef.current);
+    if (!pdfPictures.size) return nativeLayersRef.current;
+    const sheetAt = new Map(layout.sheets.map((sh) => [sh.id, sh]));
+    const pdf: ZLayer[] = [];
+    for (const part of [':base', ':sharp'])
+      for (const [id, { sheet, pic }] of pdfPictures) {
+        const sh = sheetAt.get(sheet);
+        if (!sh || !id.endsWith(part)) continue;
+        pdf.push({ kind: 'image', key: id, block: { id, x: sh.left + pic.x, y: sh.top + pic.y, width: pic.w, height: pic.h, dataUrl: pic.dataUrl, createdAt: 0 } });
+      }
+    return [...pdf, ...nativeLayersRef.current];
+  }, [hasImages, page, shownStrokes, pdfPictures, layout.sheets]);
   const [nativeHidden, setNativeHidden] = useState<ReadonlySet<string>>(NO_IDS);
   /** Pictures the canvas draws (its scene has them and their files are decoded): the page hides its own. */
   const [nativeImages, setNativeImages] = useState<ReadonlySet<ImageBlock>>(NO_BLOCKS);
@@ -3245,7 +3281,7 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
           }}
         >
           {sh.pdf && (
-            <PdfBackground pdf={sh.pdf} width={sh.width} height={sh.height} zoom={zoom} baseZoom={pageZoom} scrollRoot={scrollRoot ?? null} paper={paperHex(sh.paperColor)} printMode={printMode} printBare={printMode && printBare} />
+            <PdfBackground pdf={sh.pdf} width={sh.width} height={sh.height} zoom={zoom} baseZoom={pageZoom} scrollRoot={scrollRoot ?? null} paper={paperHex(sh.paperColor)} printMode={printMode} printBare={printMode && printBare} native={isNative ? pdfNative(sh.id) : undefined} />
           )}
           {sh.bookmarked && !printMode && (
             // A bookmarked page's ribbon (not printed or exported).

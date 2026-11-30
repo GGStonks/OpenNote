@@ -1349,6 +1349,12 @@ pub fn canvas_scene_bin(meta: &str, data: &[u8]) -> Result<(String, Vec<u8>), St
         .get_or_insert_with(Default::default)
         .insert(r.page.clone(), ops);
     put_scene(&r.page, Some(scene));
+    // A scene with pictures may leave files no scene shows any more: a PDF page drawn again at
+    // another zoom replaces the earlier drawing (docs/native-editor.md S1). They go now, not when
+    // the note closes.
+    if r.z.is_some() {
+        collect_pictures();
+    }
     let dropped = evict_for_memory(&r.page);
     let attached = attached();
     Ok((json!({ "ok": attached, "capsules": count, "attached": attached, "strokes": strokes, "built": built, "dropped": dropped, "missingImages": missing_images }).to_string(), Vec::new()))

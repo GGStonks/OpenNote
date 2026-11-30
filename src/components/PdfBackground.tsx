@@ -14,7 +14,32 @@ import { tileWork } from '../editor/tileWork';
  * Nothing is drawn while two fingers zoom (tileWork.paused).
  * For print: the whole page sharp enough to print; `printBare` (the PDF export lays the original
  * page under the printed one, pdfExport.ts) draws nothing.
+ * Under the native canvas (`native`): the same drawings, opaque on the paper, are handed to the
+ * canvas as pictures (a JPEG each, the canvas's memory given back at once) and nothing is shown
+ * here: the canvas draws them under the sheet's ink (docs/native-editor.md S1).
  */
+
+/** A drawing of the page for the native canvas: a JPEG data URL and its box in sheet px. */
+export interface PdfPicture {
+  dataUrl: string;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+/** The canvas's pixels as a JPEG data URL (opaque: drawn on the paper), its memory given back. */
+async function pictureOf(c: HTMLCanvasElement): Promise<string | null> {
+  const blob = await new Promise<Blob | null>((res) => c.toBlob(res, 'image/jpeg', 0.92));
+  c.width = c.height = 0;
+  if (!blob) return null;
+  return new Promise((res) => {
+    const fr = new FileReader();
+    fr.onload = () => res(typeof fr.result === 'string' ? fr.result : null);
+    fr.onerror = () => res(null);
+    fr.readAsDataURL(blob);
+  });
+}
 
 /**
  * Largest canvas drawn for a whole page or for the part in view (px; WebKit's GPU canvas limit is
@@ -57,9 +82,11 @@ interface Props {
   paper: string;
   printMode?: boolean;
   printBare?: boolean;
+  /** The native canvas draws the page: its drawings go here (null: none of that part now). */
+  native?: (part: 'base' | 'sharp', pic: PdfPicture | null) => void;
 }
 
-export const PdfBackground = React.memo(function PdfBackground({ pdf, width: W, height: H, zoom, baseZoom, scrollRoot, paper, printMode, printBare }: Props) {
+export const PdfBackground = React.memo(function PdfBackground({ pdf, width: W, height: H, zoom, baseZoom, scrollRoot, paper, printMode, printBare, native }: Props) {
   const holderRef = useRef<HTMLDivElement>(null);
   const baseRef = useRef<HTMLCanvasElement>(null);
   const sharpRef = useRef<HTMLCanvasElement>(null);
@@ -71,6 +98,21 @@ export const PdfBackground = React.memo(function PdfBackground({ pdf, width: W, 
   const key = `${pdf.file}|${pdf.page}|${Math.round(W)}x${Math.round(H)}`;
   const slot = useRef(`${key}|${Math.random().toString(36).slice(2)}`).current;
   const dpr = Math.min(window.devicePixelRatio || 1, 3);
+  const nativeRef = useRef(native);
+  nativeRef.current = native;
+  const isNative = !!native && !printMode;
+  // Under the canvas: the preview until the page is drawn; nothing of this page once it goes.
+  useEffect(() => {
+    if (!isNative || !preview || baseDrawn) return;
+    nativeRef.current?.('base', { dataUrl: preview, x: 0, y: 0, w: W, h: H });
+  }, [isNative, preview, baseDrawn, W, H]);
+  useEffect(
+    () => () => {
+      nativeRef.current?.('base', null);
+      nativeRef.current?.('sharp', null);
+    },
+    []
+  );
 
   useEffect(() => {
     let live = true;
@@ -134,9 +176,22 @@ export const PdfBackground = React.memo(function PdfBackground({ pdf, width: W, 
     if (!printMode && !near) {
       c.width = c.height = 0;
       setBaseDrawn(false);
+      if (isNative) nativeRef.current?.('base', null);
       return;
     }
     let live = true;
+    if (isNative) {
+      void drawPdfRegion(`${slot}|base`, pdf, { w: W, h: H }, { x0: 0, y0: 0, x1: W, y1: H }, baseRatio, c, paper)
+        .then((ok) => (ok ? pictureOf(c) : null))
+        .then((url) => {
+          if (!live || !url) return;
+          nativeRef.current?.('base', { dataUrl: url, x: 0, y: 0, w: W, h: H });
+          setBaseDrawn(true);
+        });
+      return () => {
+        live = false;
+      };
+    }
     void drawPdfRegion(`${slot}|base`, pdf, { w: W, h: H }, { x0: 0, y0: 0, x1: W, y1: H }, baseRatio, c).then((ok) => {
       if (!live || !ok) return;
       // Shown in the same task as its pixels.
@@ -146,7 +201,7 @@ export const PdfBackground = React.memo(function PdfBackground({ pdf, width: W, 
     return () => {
       live = false;
     };
-  }, [near, printMode, printBare, baseRatio, key]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [near, printMode, printBare, baseRatio, key, isNative]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // The part in view, zoomed in.
   const [sharp, setSharp] = useState<PdfRegion | null>(null);
@@ -155,6 +210,7 @@ export const PdfBackground = React.memo(function PdfBackground({ pdf, width: W, 
     if (printMode || !near || !c || zoom * dpr <= baseRatio * 1.05) {
       if (c) c.width = c.height = 0;
       setSharp(null);
+      if (isNative) nativeRef.current?.('sharp', null);
       return;
     }
     let timer: ReturnType<typeof setTimeout> | null = null;
@@ -197,6 +253,16 @@ export const PdfBackground = React.memo(function PdfBackground({ pdf, width: W, 
       const target = region;
       // Opaque, on the paper's colour: over the stretched base page, a see-through part let its
       // blurred text show around the sharp text (a soft halo).
+      if (isNative) {
+        void drawPdfRegion(`${slot}|sharp`, pdf, { w: W, h: H }, target, r, c, paper)
+          .then((ok) => (ok ? pictureOf(c) : null))
+          .then((url) => {
+            if (!url) return;
+            drawnFor = { region: target, r };
+            nativeRef.current?.('sharp', { dataUrl: url, x: target.x0, y: target.y0, w: target.x1 - target.x0, h: target.y1 - target.y0 });
+          });
+        return;
+      }
       void drawPdfRegion(`${slot}|sharp`, pdf, { w: W, h: H }, target, r, c, paper).then((ok) => {
         if (!ok) return;
         drawnFor = { region: target, r };
@@ -219,7 +285,7 @@ export const PdfBackground = React.memo(function PdfBackground({ pdf, width: W, 
       target.removeEventListener('scroll', later);
       window.removeEventListener('resize', later);
     };
-  }, [zoom, near, printMode, baseRatio, key, scrollRoot, paper]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [zoom, near, printMode, baseRatio, key, scrollRoot, paper, isNative]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const fill: React.CSSProperties = { position: 'absolute', left: 0, top: 0, width: W, height: H };
   return (
@@ -228,14 +294,14 @@ export const PdfBackground = React.memo(function PdfBackground({ pdf, width: W, 
         !printBare && printUrl && <img src={printUrl} alt="" draggable={false} style={{ ...fill, maxWidth: 'none' }} />
       ) : (
         <>
-          {preview && !baseDrawn && <img src={preview} alt="" draggable={false} style={{ ...fill, objectFit: 'contain', maxWidth: 'none' }} />}
-          <canvas ref={baseRef} style={{ ...fill, visibility: baseDrawn ? 'visible' : 'hidden' }} />
+          {preview && !baseDrawn && !isNative && <img src={preview} alt="" draggable={false} style={{ ...fill, objectFit: 'contain', maxWidth: 'none' }} />}
+          <canvas ref={baseRef} style={{ ...fill, visibility: baseDrawn && !isNative ? 'visible' : 'hidden' }} />
         </>
       )}
       {!printMode && (
         <canvas
           ref={sharpRef}
-          style={sharp ? { position: 'absolute', left: sharp.x0, top: sharp.y0, width: sharp.x1 - sharp.x0, height: sharp.y1 - sharp.y0 } : { display: 'none' }}
+          style={sharp && !isNative ? { position: 'absolute', left: sharp.x0, top: sharp.y0, width: sharp.x1 - sharp.x0, height: sharp.y1 - sharp.y0 } : { display: 'none' }}
         />
       )}
     </div>

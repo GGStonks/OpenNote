@@ -319,6 +319,17 @@ export const imageKey = (dataUrl: string) => {
 };
 /** The picture keys whose file the canvas holds (sent with `canvasImage`). */
 const imagesHeld = new Set<number>();
+/**
+ * A picture the page will not show again (a PDF page's drawing replaced by one at another zoom):
+ * its data URL leaves the page's keys. The canvas lets the file go with the next scene that no
+ * longer shows it.
+ */
+export function forgetImage(dataUrl: string): void {
+  const k = imageKeys.get(dataUrl);
+  if (k === undefined) return;
+  imageKeys.delete(dataUrl);
+  imagesHeld.delete(k);
+}
 
 /** Sends the files of `blocks` the canvas does not hold yet (each once: the block's data URL). */
 async function sendImages(blocks: ImageBlock[], force: ReadonlySet<number> = new Set()): Promise<void> {
@@ -514,15 +525,16 @@ export async function rustGetCanvasStats(): Promise<Record<string, unknown> | nu
 
 /**
  * Whether the native canvas draws this note (the one decision App, Editor and CanvasPage share:
- * the desk and pages are see-through exactly when the canvas draws what is under them). Not for
- * notes with PDF pages: those, in the web view, would cover the native ink (N4, C3). Pictures are
+ * the desk and pages are see-through exactly when the canvas draws what is under them). Notes with
+ * PDF pages too since S1 (docs/native-editor.md): their pages are the canvas's pictures. Pictures are
  * the canvas's since C2 (crates/canvas picture.rs). Made separately, a note with a picture got a
  * see-through desk over a canvas nobody drew: black.
  */
 export function nativeCanvasFor(note?: Pick<NoteDocument, 'sheets' | 'pages'> | null): boolean {
   if (!note || !hasNativeCanvas() || canvasFallback) return false;
-  const sheets = note.sheets ?? [];
-  return !sheets.some((s) => s?.pdf);
+  // PDF pages too: drawn by pdf.js at rest and handed to the canvas as pictures under their
+  // sheet's ink (PdfBackground `native`, docs/native-editor.md S1).
+  return true;
 }
 
 /**

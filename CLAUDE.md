@@ -130,7 +130,7 @@ the next app version, after a run that ended while the canvas drew in front (`Op
 `drawing` marker, cleared when the surface goes, so background kills do not count; that tablet's
 end left no exit record naming a native crash) or in a native crash (until 3.0.7 any abnormal
 end, the system's background kills included, switched it to GLES for good: most devices drew on
-the far slower GLES); the page draws notes with PDF pages, the browser,
+the far slower GLES); the page draws the browser,
 and whenever the canvas fails, `canvas-fallback`) none of this applies:
 two fingers move the Rust camera (`crates/viewport`, a port of useViewport.ts's gestures and
 viewportMath.ts, rust/DECISIONS.md ADR-006), handed the fingers by the shells (iOS `ONWindow
@@ -193,6 +193,12 @@ Smoothness lives in the camera, which the DOM and the canvas share; never in one
   its content while the camera moves (useViewport `out`; a touch on it places it first).
   `a_page_that_does_not_follow_is_neither_waited_for_nor_pushed_each_frame`; `--native --only
   rustcamera` (without `--latex`: the page hidden while moving, exact at rest; with it: follows).
+  PDF pages are the canvas's since S1: PdfBackground draws as before (the whole page at the fit
+  zoom, the part in view at the zoom once the view rests) but hands each drawing to the canvas as
+  a picture (`native`: a JPEG on the paper, its canvas given back) placed under the sheet's ink
+  (CanvasPage `pdfPictures`); a replaced drawing leaves the page's keys (`forgetImage`) and the
+  canvas's files with the next scene (`collect_pictures`). `--native --only nativepdf [--shots
+  <dir>]` (fit and zoomed: the canvas against the page's own pdf.js drawing).
 - Three fingers or more (a palm, the three-finger redo tap, the system's gestures) leave the
   content still: no pan, no glide (crates/viewport `moved` and useViewport's onMove alike;
   `three_fingers_or_more_leave_the_page_still`). A gesture whose camera moved less than
