@@ -3872,11 +3872,45 @@ if (ONLY.has('textlayout')) {
       color: '#111827', lineHeight: lhs[i % lhs.length], bold, italic, createdAt: 1700000000000 + i });
     fam[`tl_${i}`] = families[(i >> 2) % families.length];
   }
+  // Rich boxes (S3 step 2): paragraphs in lists (bullets, numbers, letters, checkboxes; levels 0-3,
+  // a number given), aligned left / center / right (the box's or their own), and runs of the text
+  // in bold, italic, other sizes and typefaces. Seeded: the same boxes every run.
+  let seed = 7;
+  const rnd = (n) => ((seed = (seed * 1103515245 + 12345) % 2147483648) % n);
+  const spanFonts = { sans: 'Noto Sans', serif: 'Liberation Serif', mono: 'Liberation Mono', verdana: 'DejaVu Sans' };
+  const lists = [undefined, 'bullet', 'number', 'letter', 'check'];
+  for (let i = 308; i < 508; i++) {
+    const n = 2 + rnd(4);
+    const parts = Array.from({ length: n }, () => texts[rnd(texts.length)].split('\n')[0]);
+    const text = parts.join('\n');
+    const paras = parts.map(() => {
+      const list = lists[rnd(lists.length)], q = {};
+      if (list) q.list = list;
+      if (rnd(3)) q.level = rnd(4);
+      if (list === 'check' && rnd(2)) q.checked = true;
+      if (list === 'number' && rnd(6) === 0) q.num = 1 + rnd(30);
+      if (rnd(4) === 0) q.align = ['left', 'center', 'right'][rnd(3)];
+      return q;
+    });
+    const spans = [];
+    for (let k = rnd(4); k > 0; k--) {
+      const a = rnd(text.length), b = Math.min(text.length, a + 1 + rnd(40));
+      const sp = { start: a, end: b };
+      if (rnd(2)) sp.bold = !!rnd(2);
+      if (rnd(3) === 0) sp.italic = true;
+      if (rnd(3) === 0) sp.size = [10, 14, 22, 30][rnd(4)];
+      if (rnd(4) === 0) sp.font = Object.keys(spanFonts)[rnd(4)];
+      spans.push(sp);
+    }
+    textBlocks.push({ id: `tl_${i}`, x: 30 + (i % 2) * 380, y: 30 + Math.floor(i / 2) * 18, width: [180, 260, 333, 420][rnd(4)], text, paras, spans, fontSize: [14, 16, 20][rnd(3)],
+      color: '#111827', lineHeight: lhs[rnd(3)], align: rnd(3) === 0 ? ['center', 'right'][rnd(2)] : undefined, createdAt: 1700000000000 + i });
+    fam[`tl_${i}`] = families[rnd(families.length)];
+  }
   const note = { id: 'doc_textlayout', title: 'Text layout note', createdAt: Date.now(), updatedAt: Date.now(), paperStyle: 'blank', paperColor: 'white', schemaVersion: 3,
     pages: [{ id: 'page_tl', pageNumber: 1, strokes: [], latexBlocks: [], textBlocks, imageBlocks: [] }] };
   const io = join(arg('io', join(root, 'node_modules/.cache')), 'textprobe');
   execFileSync('mkdir', ['-p', io]);
-  writeFileSync(join(io, 'in.json'), JSON.stringify({ note, fonts, families: fam }));
+  writeFileSync(join(io, 'in.json'), JSON.stringify({ note, fonts, families: fam, spanFamilies: spanFonts }));
   const engines = arg('engine', 'both') === 'both' ? ['chromium', 'webkit'] : [arg('engine')];
   const url = `http://localhost:${PORT}`;
   const probe = (engine, args) => {
@@ -3924,15 +3958,19 @@ if (ONLY.has('textlayout')) {
     const out = join(io, `${engine}.json`);
     probe(engine, ['--in', join(io, 'in.json'), '--out', out]);
     const got = JSON.parse(readFileSync(out, 'utf8'));
-    const laid = rust('textLayout', { fonts: fonts.map((f) => f.path), boxes: got.boxes.map((m, i) => ({ text: textBlocks[i].text, width: m.width, fontSize: m.fontSize, lineHeight: m.lineHeight, family: m.family, weight: m.weight, italic: m.italic })) }).boxes;
+    const laid = rust('textLayout', { fonts: fonts.map((f) => f.path), boxes: got.boxes.map((m, i) => {
+      const t = textBlocks[i];
+      return { text: t.text, width: m.width, fontSize: m.fontSize, lineHeight: m.lineHeight, family: m.family, weight: m.weight, italic: m.italic, align: t.align ?? null,
+        paras: t.paras ?? [], spans: (t.spans ?? []).map((sp) => ({ ...sp, font: undefined, family: sp.font ? spanFonts[sp.font] : undefined })) };
+    }) }).boxes;
     let same = 0, lines = 0, lineSame = 0;
     const differ = [], byFamily = {};
     got.boxes.forEach((m, i) => {
       const r = laid[i];
-      const ok = JSON.stringify(r.lines) === JSON.stringify(m.lines);
+      const ok = JSON.stringify(r.lines) === JSON.stringify(m.lines) && JSON.stringify(r.markers) === JSON.stringify(m.markers);
       const f = (byFamily[m.family] ??= { boxes: 0, same: 0, found: r.font === m.family });
       f.boxes++;
-      if (ok) { same++; f.same++; } else differ.push({ i, text: i % texts.length, family: m.family, size: m.fontSize, width: m.width, weight: m.weight, italic: m.italic, page: m.lines, rust: r.lines });
+      if (ok) { same++; f.same++; } else differ.push({ i, text: i < 308 ? i % texts.length : 'rich', markers: JSON.stringify(r.markers) === JSON.stringify(m.markers) || [m.markers, r.markers], family: m.family, size: m.fontSize, width: m.width, weight: m.weight, italic: m.italic, page: m.lines, rust: r.lines });
       m.lines.forEach((pl, j) => { lines += pl.length; const rl = r.lines[j] ?? []; lineSame += pl.filter((x, q) => rl[q] === x).length; });
     });
     console.log(`textlayout ${engine} ${got.version}: ${same} of ${got.boxes.length} boxes laid out by Rust exactly as the page, ${lineSame} of ${lines} line starts the same`);

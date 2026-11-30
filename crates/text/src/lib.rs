@@ -30,6 +30,31 @@ use serde::{Deserialize, Serialize};
 use std::sync::{Mutex, OnceLock};
 
 /// One box to lay out, as the page sizes it.
+/// A run of the text with its own style (TextSpan: offsets in UTF-16 code units of the box's
+/// text, as the page counts them; the typeface already resolved to a family name).
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpanStyle {
+    pub start: usize,
+    pub end: usize,
+    pub bold: Option<bool>,
+    pub italic: Option<bool>,
+    pub size: Option<f32>,
+    pub family: Option<String>,
+}
+
+/// A paragraph's list and alignment (TextPara).
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ParaStyle {
+    /// bullet, number, letter, check.
+    pub list: Option<String>,
+    pub level: Option<u8>,
+    pub checked: Option<bool>,
+    pub num: Option<u32>,
+    pub align: Option<String>,
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BoxText {
@@ -46,6 +71,13 @@ pub struct BoxText {
     pub weight: u16,
     #[serde(default)]
     pub italic: bool,
+    /// The box's alignment (its paragraphs' unless their own).
+    #[serde(default)]
+    pub align: Option<String>,
+    #[serde(default)]
+    pub paras: Vec<ParaStyle>,
+    #[serde(default)]
+    pub spans: Vec<SpanStyle>,
 }
 
 fn normal_weight() -> u16 {
@@ -58,6 +90,11 @@ fn normal_weight() -> u16 {
 #[serde(rename_all = "camelCase")]
 pub struct Laid {
     pub lines: Vec<Vec<usize>>,
+    /// Each paragraph's list marker (richText.ts listMarkers: '' for none and for checkboxes).
+    pub markers: Vec<String>,
+    /// Paragraphs whose inline marker (a list aligned center or right) stands alone on the line
+    /// above their text: their first word did not fit beside it.
+    pub marker_alone: Vec<bool>,
     pub font: String,
     /// Each line's width, its hanging spaces left out (CSS px): to tell a rule from a measure
     /// when a line breaks elsewhere than the page's.
@@ -137,11 +174,87 @@ fn opportunities(p: &str) -> Vec<usize> {
     out
 }
 
+fn letters(mut n: u32, upper: bool) -> String {
+    let mut s = Vec::new();
+    while n > 0 {
+        s.push(char::from(if upper { b'A' } else { b'a' } + ((n - 1) % 26) as u8));
+        n = (n - 1) / 26;
+    }
+    s.iter().rev().collect()
+}
+
+/// Each paragraph's list marker, as richText.ts `listMarkers` numbers them: bullets by level
+/// (• ◦ ▪), numbers counting up within a list (1. at the first level, A. and a. indented), letters
+/// (a.), checkboxes '' (drawn); a paragraph out of any list ends the list.
+pub fn list_markers(paras: &[ParaStyle]) -> Vec<String> {
+    let mut counters: Vec<u32> = Vec::new();
+    paras
+        .iter()
+        .map(|p| {
+            let level = p.level.unwrap_or(0).min(8) as usize;
+            let Some(list) = p.list.as_deref() else {
+                counters.clear();
+                return String::new();
+            };
+            match list {
+                "bullet" => ["•", "◦", "▪"][level % 3].to_string(),
+                "check" => String::new(),
+                _ => {
+                    counters.resize(level + 1, 0);
+                    counters[level] = p.num.unwrap_or(counters[level] + 1);
+                    let n = counters[level];
+                    if list == "letter" {
+                        format!("{}.", letters(n, false))
+                    } else {
+                        match level % 3 {
+                            0 => format!("{n}."),
+                            1 => format!("{}.", letters(n, true)),
+                            _ => format!("{}.", letters(n, false)),
+                        }
+                    }
+                }
+            }
+        })
+        .collect()
+}
+
+/// Where a paragraph's text starts and how its marker sits (RICH_TEXT_CSS): its left padding
+/// (2.1 em a level; a list's marker 1.7 em, a bullet's 1.25 em, beside the text), or, in a list
+/// aligned center or right, the marker inline before the text: (padding, inline marker width).
+fn para_geometry(p: &ParaStyle, box_align: Option<&str>, em: f32, marker_w: f32) -> (f32, f32) {
+    let ind = 2.1 * em * f32::from(p.level.unwrap_or(0).min(8));
+    let Some(list) = p.list.as_deref() else {
+        return (ind, 0.0);
+    };
+    let own = p.align.as_deref();
+    let inline = matches!(own, Some("center") | Some("right")) || (own != Some("left") && matches!(box_align, Some("center") | Some("right")));
+    if inline {
+        let w = if list == "check" { 1.1 * em } else { marker_w.max(em) };
+        return (ind, w + 0.45 * em);
+    }
+    (ind + if list == "bullet" { 1.25 * em } else { 1.7 * em }, 0.0)
+}
+
 /// Where a paragraph's lines start (byte offsets), given each byte boundary's x (`x_at`).
-fn break_lines(p: &str, width: f32, x_at: &dyn Fn(usize) -> f32) -> (Vec<usize>, Vec<f32>) {
+/// A paragraph's lines: where each starts (bytes), each one's width, and whether an inline marker
+/// stands on a line of its own above them.
+struct Broken {
+    starts: Vec<usize>,
+    widths: Vec<f32>,
+    marker_alone: bool,
+}
+
+fn break_lines(p: &str, width: f32, first_less: f32, x_at: &dyn Fn(usize) -> f32) -> Broken {
     let opps = opportunities(p);
     let content_end = |s: usize, o: usize| s + p[s..o].trim_end_matches([' ', '\t']).len();
-    let fits = |s: usize, e: usize| x_at(e) - x_at(s) <= width + FIT_EPS;
+    // An inline marker (an atomic inline) may be broken after: when the text's first word does not
+    // fit beside it, the marker keeps the first line to itself and the text starts full width
+    // below (rather than breaking the word to fit).
+    let first_word = opps.first().copied().unwrap_or(p.len());
+    let marker_alone = first_less > 0.0 && !p.is_empty() && x_at(content_end(0, first_word)) - x_at(0) > width - first_less + FIT_EPS;
+    let first_less = if marker_alone { 0.0 } else { first_less };
+    // The first line shares its width with an inline marker.
+    let fits = |s: usize, e: usize| x_at(e) - x_at(s) <= width - if s == 0 { first_less } else { 0.0 } + FIT_EPS;
     let mut starts = vec![0];
     let mut s = 0;
     while s < p.len() {
@@ -184,50 +297,109 @@ fn break_lines(p: &str, width: f32, x_at: &dyn Fn(usize) -> f32) -> (Vec<usize>,
             x_at(content_end(a, e)) - x_at(a)
         })
         .collect();
-    (starts, widths)
+    Broken { starts, widths, marker_alone }
+}
+
+/// UTF-16 offset to byte offset in `s` (clamped).
+fn byte_offset(s: &str, u16: usize) -> usize {
+    let mut n = 0;
+    for (b, c) in s.char_indices() {
+        if n >= u16 {
+            return b;
+        }
+        n += c.len_utf16();
+    }
+    s.len()
 }
 
 /// Lays `b` out (see the crate's notes).
 pub fn lay_out(b: &BoxText) -> Laid {
     let mut fs = fonts().lock().unwrap_or_else(|e| e.into_inner());
     let metrics = Metrics::new(b.font_size, b.font_size * b.line_height);
-    let attrs = Attrs::new()
+    let base = Attrs::new()
         .family(Family::Name(&b.family))
         .weight(Weight(b.weight))
         .style(if b.italic { Style::Italic } else { Style::Normal });
-    let mut lines = Vec::new();
-    let mut widths = Vec::new();
-    let mut font = String::new();
-    for p in b.text.split('\n') {
-        // Shaped on one line (no wrapping): each glyph's place along it.
-        let mut buf = Buffer::new(&mut fs, metrics);
+    let n_paras = b.text.split('\n').count();
+    let paras: Vec<ParaStyle> = (0..n_paras).map(|i| b.paras.get(i).cloned().unwrap_or_default()).collect();
+    let markers = list_markers(&paras);
+    // Shapes one line's text in runs (no wrapping): each glyph's (start, x, x + w).
+    let shape = |fs: &mut FontSystem, runs: &[(&str, Attrs)], font: &mut String| -> (Vec<(usize, f32, f32)>, f32) {
+        let mut buf = Buffer::new(fs, metrics);
         buf.set_wrap(Wrap::None);
         buf.set_size(None, None);
-        buf.set_text(p, &attrs, Shaping::Advanced, None);
-        buf.shape_until_scroll(&mut fs, false);
+        buf.set_rich_text(runs.iter().map(|(t, a)| (*t, a.clone())), &base, Shaping::Advanced, None);
+        buf.shape_until_scroll(fs, false);
         let mut glyphs: Vec<(usize, f32, f32)> = Vec::new();
         for run in buf.layout_runs() {
             for g in run.glyphs.iter() {
                 glyphs.push((g.start, g.x, g.x + g.w));
                 if font.is_empty() {
                     if let Some(face) = fs.db().face(g.font_id) {
-                        font = face.families.first().map(|f| f.0.clone()).unwrap_or_default();
+                        *font = face.families.first().map(|f| f.0.clone()).unwrap_or_default();
                     }
                 }
             }
         }
         glyphs.sort_by(|a, c| a.0.cmp(&c.0).then(a.1.total_cmp(&c.1)));
         let end = glyphs.iter().map(|g| g.2).fold(0.0f32, f32::max);
-        // A boundary's x: where the first glyph at or after it starts (the line's end past them).
+        (glyphs, end)
+    };
+    let mut lines = Vec::new();
+    let mut widths = Vec::new();
+    let mut marker_alone = Vec::new();
+    let mut font = String::new();
+    let mut at16 = 0usize;
+    for (i, p) in b.text.split('\n').enumerate() {
+        let p16 = p.encode_utf16().count();
+        // The paragraph's runs: its slices of the spans, each with the box's style overridden.
+        let mut cuts = vec![0, p.len()];
+        for sp in &b.spans {
+            for o in [sp.start, sp.end] {
+                if o > at16 && o < at16 + p16 {
+                    cuts.push(byte_offset(p, o - at16));
+                }
+            }
+        }
+        cuts.sort_unstable();
+        cuts.dedup();
+        let runs: Vec<(&str, Attrs)> = cuts
+            .windows(2)
+            .map(|w| {
+                let mid16 = at16 + utf16_offset(p, w[0]);
+                let mut a = base.clone();
+                // Later spans over earlier ones (the page nests them in their order).
+                for sp in b.spans.iter().filter(|sp| sp.start <= mid16 && mid16 < sp.end) {
+                    if let Some(bold) = sp.bold {
+                        a = a.weight(Weight(if bold { 700 } else { 400 }));
+                    }
+                    if let Some(it) = sp.italic {
+                        a = a.style(if it { Style::Italic } else { Style::Normal });
+                    }
+                    if let Some(z) = sp.size {
+                        a = a.metrics(Metrics::new(z, z * b.line_height));
+                    }
+                    if let Some(f) = &sp.family {
+                        a = a.family(Family::Name(f));
+                    }
+                }
+                (&p[w[0]..w[1]], a)
+            })
+            .collect();
+        let (glyphs, end) = shape(&mut fs, &runs, &mut font);
         let x_at = |at: usize| -> f32 {
-            let i = glyphs.partition_point(|g| g.0 < at);
-            glyphs.get(i).map_or(end, |g| g.1)
+            let k = glyphs.partition_point(|g| g.0 < at);
+            glyphs.get(k).map_or(end, |g| g.1)
         };
-        let (starts, w) = break_lines(p, b.width.max(1.0), &x_at);
-        lines.push(starts.into_iter().map(|o| utf16_offset(p, o)).collect());
-        widths.push(w);
+        let marker_w = if markers[i].is_empty() { 0.0 } else { shape(&mut fs, &[(&markers[i], base.clone())], &mut String::new()).1 };
+        let (pad, inline) = para_geometry(&paras[i], b.align.as_deref(), b.font_size, marker_w);
+        let br = break_lines(p, (b.width - pad).max(1.0), inline, &x_at);
+        lines.push(br.starts.into_iter().map(|o| utf16_offset(p, o)).collect());
+        widths.push(br.widths);
+        marker_alone.push(br.marker_alone);
+        at16 += p16 + 1;
     }
-    Laid { lines, font, widths }
+    Laid { lines, markers, marker_alone, font, widths }
 }
 
 #[cfg(test)]
@@ -244,7 +416,7 @@ mod tests {
     #[test]
     fn wraps_at_spaces_breaks_long_words_and_keeps_paragraphs() {
         let f = family();
-        let b = BoxText { text: "one two three four five six seven\n\nsupercalifragilisticexpialidocious".into(), width: 80.0, font_size: 16.0, line_height: 1.35, family: f, weight: 400, italic: false };
+        let b = BoxText { text: "one two three four five six seven\n\nsupercalifragilisticexpialidocious".into(), width: 80.0, font_size: 16.0, line_height: 1.35, family: f, weight: 400, italic: false, align: None, paras: vec![], spans: vec![] };
         let l = lay_out(&b);
         assert_eq!(l.lines.len(), 3, "{l:?}");
         assert!(l.lines[0].len() >= 3, "wrapped at spaces: {l:?}");
@@ -256,5 +428,13 @@ mod tests {
         // A word longer than the line is broken (overflow-wrap: break-word).
         assert!(l.lines[2].len() >= 2, "{l:?}");
         assert!(!l.font.is_empty());
+    }
+
+    #[test]
+    fn markers_number_as_the_page_does() {
+        let p = |list: Option<&str>, level: u8| ParaStyle { list: list.map(Into::into), level: Some(level), ..Default::default() };
+        let paras = vec![p(Some("number"), 0), p(Some("number"), 1), p(Some("number"), 1), p(Some("number"), 2), p(Some("number"), 0), p(Some("bullet"), 1), p(Some("check"), 0), p(None, 0), p(Some("number"), 0), p(Some("letter"), 0)];
+        assert_eq!(list_markers(&paras), ["1.", "A.", "B.", "a.", "2.", "◦", "", "", "1.", "b."]);
+        assert_eq!(letters(27, true), "AA");
     }
 }

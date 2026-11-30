@@ -108,8 +108,10 @@ replacement has shipped and matched it.
   1. (in) Plain boxes laid out by Rust as WebKit lays them out, line for line (crates/text,
      `--only textlayout`: 308 of 308 boxes, every line start, in WebKit 26.5 and Chromium 156,
      with the same font files): cosmic-text shapes, WebKit's line-breaking procedure breaks.
-  2. Styled words (spans: weight, slant, size, typeface), lists and their markers, checkboxes,
-     alignment, padding, the box's height; the same bench extended.
+  2. (lines in) Styled words (spans: weight, slant, size, typeface), lists and their markers,
+     checkboxes, alignment: 508 of 508 boxes (200 rich) line for line as WebKit, markers as the
+     page numbers them. Still to do: the box's height (line boxes with mixed sizes, a checkbox
+     list's padding, a marker alone on its line), padding and background.
   3. The devices' fonts: the system's (iOS: CoreText's font files; Android: /system/fonts) given
      to Rust as the page's font stacks resolve them; checked on the devices.
   4. Drawn by the canvas (glyphs rasterised by swash into its atlas) in place of the pictures of

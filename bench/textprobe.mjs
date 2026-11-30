@@ -58,12 +58,17 @@ await page.getByText(input.note.title).first().click();
 const ids = input.note.pages[0].textBlocks.map((t) => t.id);
 await page.waitForSelector(`[data-text-id="${ids[ids.length - 1]}"]`, { timeout: 30000 });
 const faces = input.fonts.map((f) => ({ ...f, data: readFileSync(f.path).toString('base64') }));
-const out = await page.evaluate(async ({ faces, families, ids }) => {
+const out = await page.evaluate(async ({ faces, families, spanFamilies, ids }) => {
   const css = faces.map((f) => `@font-face{font-family:'${f.family}';font-weight:${f.weight};font-style:${f.style};src:url(data:font/ttf;base64,${f.data}) format('truetype')}`).join('\n');
   const st = document.createElement('style');
   st.textContent = css;
   document.head.appendChild(st);
-  for (const id of ids) document.querySelector(`[data-text-id="${id}"]`).style.fontFamily = `'${families[id]}'`;
+  for (const id of ids) {
+    const box = document.querySelector(`[data-text-id="${id}"]`);
+    box.style.fontFamily = `'${families[id]}'`;
+    // A run in another typeface: its test font.
+    for (const sp of box.querySelectorAll('[data-f]')) sp.style.fontFamily = `'${spanFamilies[sp.dataset.f]}'`;
+  }
   await Promise.all(faces.map((f) => document.fonts.load(`${f.style} ${f.weight} 16px '${f.family}'`)));
   await document.fonts.ready;
   await new Promise((r) => setTimeout(r, 500));
@@ -106,9 +111,9 @@ const out = await page.evaluate(async ({ faces, families, ids }) => {
       return starts;
     });
     const fs = parseFloat(cs.fontSize);
-    return { id, family: families[id], width: paras[0] ? parseFloat(getComputedStyle(paras[0]).width) : 0, // exact (clientWidth rounds: a 137.5 px box read 138)
+    return { id, family: families[id], markers: paras.map((p) => p.dataset.marker ?? ''), width: paras[0] ? parseFloat(getComputedStyle(paras[0].parentElement).width) : 0, // exact (clientWidth rounds: a 137.5 px box read 138)
       fontSize: fs, lineHeight: parseFloat(cs.lineHeight) / fs, weight: Number(cs.fontWeight) || 400, italic: cs.fontStyle !== 'normal', lines, widths };
   });
-}, { faces, families: input.families, ids });
+}, { faces, families: input.families, spanFamilies: input.spanFamilies ?? {}, ids });
 writeFileSync(arg('out'), JSON.stringify({ engine, version: browser.version(), boxes: out }));
 await browser.close();

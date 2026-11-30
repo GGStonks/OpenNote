@@ -246,6 +246,14 @@ Smoothness lives in the camera, which the DOM and the canvas share; never in one
   WebKit's libraries are not CachyOS's), bench/textprobe.mjs measuring. Read box widths exactly
   (getComputedStyle: clientWidth rounds, a 137.5 px box read 138). In the app only behind the
   native crate's `text` feature (the bench's stand-in shell), not yet in the shells' builds.
+  Rich text too (step 2): runs shaped in their own weight, slant, size and typeface, list
+  markers numbered as richText.ts `listMarkers` (checked against the page's `data-marker`),
+  paragraphs indented by RICH_TEXT_CSS (2.1 em a level; 1.7 em beside a number, letter or
+  checkbox, 1.25 em beside a bullet); in a list aligned center or right the marker is inline
+  (its width, at least 1 em, a checkbox 1.1 em, + 0.45 em) and, an atomic inline, may be broken
+  after: when the first word does not fit beside it the marker stands alone (`markerAlone`).
+  `--only textlayout`: 508 boxes (200 rich, seeded): WebKit 508 / 508; Chromium 507 (one line of
+  math signs Chromium measures narrower than WebKit and Rust).
 - Three fingers or more (a palm, the three-finger redo tap, the system's gestures) leave the
   content still: no pan, no glide (crates/viewport `moved` and useViewport's onMove alike;
   `three_fingers_or_more_leave_the_page_still`). A gesture whose camera moved less than
