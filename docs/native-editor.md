@@ -80,6 +80,18 @@ replacement has shipped and matched it.
   receives the changes to save them (IndexedDB stays the storage in this stage).
 - **Acceptance**: the tool benches (`penhold`, `toolhold`, `endhandles`, `resize8`, `boxes`,
   `selshots`) reproduced against the Rust tools; pen-to-ink latency unchanged or lower.
+- Steps (each checked on the PC through the stand-in shell; shell code marked for the devices):
+  1. The open note's document in Rust (crates/native `document`): the page hands it the note's
+     pages when it opens and each commit's changed items (binary points, as the canvas's scenes);
+     Rust answers the lasso and rectangle selections (crates/shapes `lasso_select_page`, checked
+     against the page's `selectInLasso` on the recordings). The page still owns undo and saving.
+  2. The pen's finished stroke made in Rust from the shell's own samples (live.rs already has the
+     page's points): the stored stroke (points, pen end, hold to snap through crates/shapes), put
+     in the canvas's scene at the lift and handed to the page to save; the shell's live line is
+     replaced by it in the same frame. Devices: ONInkView, InkOverlay.
+  3. Erasers (stroke, precision: crates/ink) and the highlighter the same way.
+  4. Undo / redo and z-order in Rust; the page only saves what Rust changed.
+  5. Shapes, the Draw tool, text placement, the laser; selection moves (crates/shapes).
 
 ### S3. Text in Rust
 
