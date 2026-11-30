@@ -28,6 +28,10 @@
  *                                                 rh) and page size (w, h), nativePencil's clock
  *                                                 offset, the stroke's first sample's time, the
  *                                                 view transform, drawn width, variable width at all
+ *                                                 then, for a pen, its style and stored width: the
+ *                                                 shell shows the finished line itself at the lift
+ *                                                 (opennote_live_finished), before "f"; a "d" for
+ *                                                 the stroke (it snapped) ends that
  *   f,id,x,y,r,...                                the pen lifted: stroke id's line is now exactly
  *                                                 these points (the stroke the page saves and draws
  *                                                 next: strokeGeometry, with its pen end): the
@@ -91,6 +95,12 @@ export interface ShellLine {
   offset: number;
   start: number;
   variable: boolean;
+  /**
+   * The pen's style and stored width: the shell makes the finished line itself at the lift
+   * (crates/native `opennote_live_finished`, the page's `f` numbers) and shows it at once.
+   */
+  penStyle?: string;
+  penWidth?: number;
 }
 
 /** The shell computes the live line from its own samples (iOS: OpenNoteShell.m; Android: OpenNoteInkPlugin). */
@@ -171,6 +181,8 @@ export class NativeInk {
         const s = shell!;
         // Exact numbers (String: the shortest form that reads back as the same double).
         const exact = [s.left, s.top, s.w, s.rw, s.h, s.rh, s.offset, s.start, tf.ox, tf.oy, tf.k, style.width, s.variable ? 1 : 0].map(String);
+        // Then (older shells read 13 and leave the rest) the pen's style and stored width.
+        if (s.penStyle && s.penWidth !== undefined) exact.push(s.penStyle, String(s.penWidth));
         send!(['r', ...head, ...exact].join(','));
       } else send!(['b', ...head].join(','));
       this.shown = true;

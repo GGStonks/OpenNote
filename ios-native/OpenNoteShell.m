@@ -160,6 +160,7 @@ static UIColor *ONLaunchColor(void) {
 - (void)pencilBegan;
 - (void)pencilSampleX:(double)x y:(double)y force:(double)force time:(double)t;
 - (void)pencilBatchDone;
+- (void)pencilEnded;
 @end
 
 // The Rust camera (crates/native viewport_service.rs): fingers in, the camera out for the page.
@@ -319,6 +320,8 @@ static void ONAppendTouch(NSMutableString *js, UITouch *t, UIView *view) {
                               time:ONAsSent("%.5f", t.timestamp)];
         }
         [liveInk pencilBatchDone];
+        // The Pencil lifted: the finished line, made here from the same samples (Rust), at once.
+        if (phase == 2) [liveInk pencilEnded];
         // No predictedTouches: the web app's ink engine (src/ink/nib.ts) predicts the pen itself.
         [js appendString:@"],[])"];
         [view evaluateJavaScript:js completionHandler:nil];
@@ -369,6 +372,7 @@ extern LiveHandle *opennote_live_new(const double *params, size_t n);
 extern bool opennote_live_add(LiveHandle *h, double x, double y, double force, double t);
 extern const double *opennote_live_update(LiveHandle *h, size_t *fresh, size_t *n);
 extern void opennote_live_free(LiveHandle *h);
+extern const double *opennote_live_finished(LiveHandle *h, const char *pen_style, double width, size_t *n);
 
 // Native GPU Canvas (crates/canvas, crates/native canvas_service.rs). The library owns the canvas:
 // the shell holds no handle, only whether it is attached.
@@ -810,6 +814,9 @@ static void ONArc(CGMutablePathRef p, CGFloat cx, CGFloat cy, CGFloat r, CGFloat
     NSMutableData *_touch;
     /** The stroke's line computed here ("r"), from those samples; NULL: the page sends it ("u"). */
     LiveHandle *_live;
+    /** The pen's style and stored width from "r" (nil: the page's "f" ends the stroke). */
+    NSString *_finishStyle;
+    double _finishWidth;
 }
 
 /**
@@ -859,6 +866,28 @@ static const double kInkHoldSeconds = 0.06;
     if (_live && !opennote_live_add(_live, x, y, force, t)) [self endLive];
 }
 
+/**
+ * The Pencil lifted: the stroke's finished line (what the page's "f" brings a frame or two later,
+ * the same numbers before their rounding: crates/native opennote_live_finished) replaces the live
+ * line now, as "f" does; "f" then replaces it with itself. Not for a stroke without a style from
+ * "r", nor one a drawing ("d": it snapped) already ended.
+ */
+- (void)pencilEnded {
+    if (!_live || !_active || !_finishStyle) return;
+    size_t n = 0;
+    const double *v = opennote_live_finished(_live, _finishStyle.UTF8String, _finishWidth, &n);
+    if (!v || !n) return;
+    NSMutableData *pts = [NSMutableData dataWithLength:n * sizeof(ONInkPt)];
+    ONInkPt *q = pts.mutableBytes;
+    for (size_t i = 0; i < n; i++) q[i] = (ONInkPt){ v[i * 3], v[i * 3 + 1], v[i * 3 + 2] };
+    [self endLive];
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    [self clear];
+    _active = YES;
+    [self applyFresh:n points:q count:n];
+    [CATransaction commit];
+}
 - (void)pencilBatchDone {
     if (_live && _active) [self liveApply];
 }
@@ -1119,6 +1148,9 @@ static const double kInkHoldSeconds = 0.06;
             double params[13];
             for (int i = 0; i < 13; i++) params[i] = strtod(f[11 + i].UTF8String, NULL);
             _live = opennote_live_new(params, 13);
+            // Then the pen's style and stored width (pages since 3.0.14): the finished line at the lift.
+            _finishStyle = f.count >= 26 ? f[24] : nil;
+            _finishWidth = f.count >= 26 ? strtod(f[25].UTF8String, NULL) : 0;
             // From the stroke's first sample: the one whose page time is `start`.
             const double *s = _touch.bytes;
             NSUInteger n = _touch.length / (4 * sizeof(double)), from = n;

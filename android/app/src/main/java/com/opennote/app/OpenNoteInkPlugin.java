@@ -255,6 +255,9 @@ public class OpenNoteInkPlugin extends Plugin {
         private int touchCount = 0;
         /** The stroke's line computed here ("r", Rust: crates/native/src/live.rs); 0: the page sends it. */
         private long live = 0;
+        /** The pen's style and stored width from "r" (null: the page's "f" ends the stroke). */
+        private String finishStyle = null;
+        private double finishWidth = 0;
 
         void endLive() {
             if (live != 0) OpenNoteRustPlugin.liveFree(live);
@@ -275,6 +278,24 @@ public class OpenNoteInkPlugin extends Plugin {
             if (live != 0 && !OpenNoteRustPlugin.liveAdd(live, x, y, force, t)) endLive();
         }
 
+        /**
+         * The stylus lifted: the stroke's finished line (what the page's "f" brings a frame or two
+         * later, the same numbers before their rounding) replaces the live line now, as "f" does.
+         * Not for a stroke without a style from "r", nor one a drawing ("d": it snapped) ended.
+         */
+        void pencilEnded() {
+            if (live == 0 || !active || finishStyle == null) return;
+            double[] v = OpenNoteRustPlugin.liveFinished(live, finishStyle, finishWidth);
+            if (v == null || v.length < 3) return;
+            int total = v.length / 3;
+            float[] pts = new float[total * 3];
+            for (int i = 0; i < total * 3; i++) pts[i] = (float) v[i];
+            endLive();
+            clear();
+            active = true;
+            applyFresh(total, pts, total);
+            invalidate();
+        }
         void pencilBatchDone() {
             if (live != 0 && active) {
                 liveApply();
@@ -303,6 +324,9 @@ public class OpenNoteInkPlugin extends Plugin {
             if (from < 0 && touchCount > 0) from = 0; // fallback to start of current touch
             if (from < 0) return; // not this touch's stroke: the page's ink only
             live = OpenNoteRustPlugin.liveNew(p);
+            // Then the pen's style and stored width (pages since 3.0.14): the finished line at the lift.
+            finishStyle = f.length >= 26 ? f[24] : null;
+            finishWidth = f.length >= 26 ? Double.parseDouble(f[25]) : 0;
             for (int i = from; live != 0 && i < touchCount; i++) {
                 if (!OpenNoteRustPlugin.liveAdd(live, touch[i * 4], touch[i * 4 + 1], touch[i * 4 + 2], touch[i * 4 + 3])) endLive();
             }
@@ -748,6 +772,8 @@ public class OpenNoteInkPlugin extends Plugin {
             if (ink != null) ink.pencilSample(Double.parseDouble(sx), Double.parseDouble(sy), Double.parseDouble(sf), Double.parseDouble(st));
         }
         if (ink != null) ink.pencilBatchDone();
+        // The stylus lifted: the finished line, made here from the same samples (Rust), at once.
+        if (phase == 2 && ink != null) ink.pencilEnded();
         js.append("],[])");
         if (phase >= 2) stylusId = -1;
         view.evaluateJavascript(js.toString(), null);

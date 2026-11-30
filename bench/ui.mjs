@@ -3826,7 +3826,7 @@ if (ONLY.has('rustlive') && process.argv.includes('--native')) {
     await page.evaluate(([d, now]) => window.__opennotePencil(2, now, d, []), [[lx, ly, 0, (t0 + T + 4) / 1000, 1.2, 0.5], (t0 + T + 4) / 1000]);
     await mouse('mouseReleased', lx, ly, 0);
     await sleep(800);
-    return { msgs, sent };
+    return { msgs, sent, all: await page.evaluate(() => window.__allInk) };
   };
   // The page's line: the last b's stroke, its u messages (settled points kept, the rest replaced).
   const fromU = (msgs) => {
@@ -3849,7 +3849,8 @@ if (ONLY.has('rustlive') && process.argv.includes('--native')) {
   const uAfterR = b.msgs.slice(b.msgs.lastIndexOf(r)).filter((m) => m.startsWith('u,')).length;
   let verdict = 'FAIL: no r message';
   if (r) {
-    const params = r.split(',').slice(11).map(Number);
+    // The 13 numbers (then, since 3.0.14, the pen's style and width).
+    const params = r.split(',').slice(11, 24).map(Number);
     const reply = rust('liveReplay', { params, samples: b.sent.map((q) => [q[0], q[1], q[2], q[3]]) });
     if (reply.error) throw new Error(`liveReplay: ${reply.error}`);
     const rustLine = reply.line;
@@ -3864,15 +3865,26 @@ if (ONLY.has('rustlive') && process.argv.includes('--native')) {
       const strokes = notes.flatMap((n) => (n.pages ?? []).flatMap((p) => p.strokes ?? []));
       const s = strokes.sort((a, b) => a.createdAt - b.createdAt).pop();
       if (!s) return null;
-      if (s.points) return s.points.map((p) => [p.x, p.y, p.pressure, p.t]);
+      const style = { penStyle: s.penStyle, width: s.width };
+      if (s.points) return { style, pts: s.points.map((p) => [p.x, p.y, p.pressure, p.t]) };
       const out = [];
       for (let i = 0; i + 5 < s.pts.length; i += 6) out.push([s.pts[i], s.pts[i + 1], s.pts[i + 2], s.pts[i + 3]]);
-      return out;
-    });
+      return { style, pts: out };
+    }).then((x) => (x ? Object.assign(x.pts, { style: x.style }) : null));
+    // The finished line the page sent the shell at the lift (`f`), against Rust's from its session.
+    const fMsg = b.all.filter((m) => m.startsWith('f,')).pop();
+    const pageF = fMsg ? fMsg.split(',').slice(2).map(Number) : [];
+    // The pen's style and width as `r` carries them to the shell (fields 25, 26), the saved stroke's.
+    const rf = r.split(',');
+    const style = rf.length >= 26 ? { penStyle: rf[24], width: Number(rf[25]) } : null;
+    const styleOk = !!style && !!saved && style.penStyle === (saved.style.penStyle ?? 'fountain') && style.width === saved.style.width;
+    const fin = style ? rust('liveReplay', { params, samples: b.sent.map((q) => [q[0], q[1], q[2], q[3]]), ...style }).finished ?? [] : [];
+    let fWorst = pageF.length && pageF.length === fin.length * 3 ? 0 : Infinity;
+    for (let i = 0; fWorst < Infinity && i < fin.length; i++) for (let j = 0; j < 3; j++) fWorst = Math.max(fWorst, Math.abs(fin[i][j] - pageF[i * 3 + j]));
     let ptWorst = saved && saved.length === reply.points.length ? 0 : Infinity;
     for (let i = 0; saved && i < saved.length && ptWorst < Infinity; i++) ptWorst = Math.max(ptWorst, ...[0, 1, 2, 3].map((j) => Math.abs(saved[i][j] - reply.points[i][j])));
-    const ok = worst <= 0.0051 && uAfterR === 0 && ptWorst <= 1e-9;
-    verdict = `${ok ? 'ok' : 'FAIL'}: page ${pageLine.length} points, Rust ${rustLine.length}; largest difference ${worst.toFixed(4)} view units (u rounds to 0.01); u messages after r: ${uAfterR}; stroke saved ${saved?.length ?? 'none'} points, Rust's ${reply.points.length}, largest difference ${ptWorst}`;
+    const ok = worst <= 0.0051 && uAfterR === 0 && ptWorst <= 1e-9 && fWorst <= 0.0051 && styleOk;
+    verdict = `${ok ? 'ok' : 'FAIL'}: page ${pageLine.length} points, Rust ${rustLine.length}; largest difference ${worst.toFixed(4)} view units (u rounds to 0.01); u messages after r: ${uAfterR}; stroke saved ${saved?.length ?? 'none'} points, Rust's ${reply.points.length}, largest difference ${ptWorst}; r's pen ${JSON.stringify(style)}${styleOk ? '' : ' (not the saved stroke\'s)'}; finished line (f) page ${pageF.length / 3} points, Rust ${fin.length}, largest difference ${fWorst.toFixed(4)}`;
     if (!ok) process.exitCode = 1;
   } else process.exitCode = 1;
   console.log(`rustlive ${verdict}`);

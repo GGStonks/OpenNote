@@ -169,6 +169,11 @@ fn live_replay(meta: &str) -> Result<(String, Vec<u8>), String> {
     struct Req {
         params: Vec<f64>,
         samples: Vec<[f64; 4]>,
+        /// The pen's style and stored width: also the finished line (`f`).
+        #[serde(default, rename = "penStyle")]
+        pen_style: Option<PenStyle>,
+        #[serde(default)]
+        width: Option<f64>,
     }
     let r: Req = serde_json::from_str(meta).map_err(|e| format!("liveReplay request: {e}"))?;
     if r.params.len() < 13 {
@@ -198,7 +203,13 @@ fn live_replay(meta: &str) -> Result<(String, Vec<u8>), String> {
     let line: Vec<[f64; 3]> = out.chunks(3).map(|c| [c[0], c[1], c[2]]).collect();
     let points: Vec<[f64; 4]> = l.points().iter().map(|q| [q.x, q.y, q.pressure, q.t.unwrap_or(f64::NAN)]).collect();
     Ok((
-        json!({ "settled": settled, "line": line, "points": points }).to_string(),
+        json!({
+            "settled": settled,
+            "line": line,
+            "points": points,
+            "finished": r.pen_style.map(|ps| l.finished(ps, r.width.unwrap_or(2.0))),
+        })
+        .to_string(),
         Vec::new(),
     ))
 }
@@ -759,6 +770,41 @@ pub unsafe extern "C" fn opennote_live_update(
     }
 }
 
+/// The finished line at the lift (x, y, radius per point, view units: the page's `f` message's
+/// numbers before their rounding) for a pen of `pen_style` ("fountain", "ballpoint") and stored
+/// `width`: the shell shows it at once instead of waiting for `f` (docs/native-editor.md S2 step
+/// 2). `n` points; null on a bad call. The memory is the session's until its next call.
+///
+/// # Safety
+/// `h` must come from `opennote_live_new`; `pen_style` a valid C string; `n` writable.
+#[no_mangle]
+pub unsafe extern "C" fn opennote_live_finished(
+    h: *mut LiveHandle,
+    pen_style: *const std::os::raw::c_char,
+    width: f64,
+    n: *mut usize,
+) -> *const f64 {
+    let Some(h) = h.as_mut() else {
+        return std::ptr::null();
+    };
+    if pen_style.is_null() {
+        return std::ptr::null();
+    }
+    let name = std::ffi::CStr::from_ptr(pen_style).to_string_lossy().into_owned();
+    let Ok(ps) = serde_json::from_value::<PenStyle>(Value::String(name)) else {
+        return std::ptr::null();
+    };
+    let LiveHandle { live, out } = h;
+    match catch_unwind(AssertUnwindSafe(|| live.finished(ps, width))) {
+        Ok(line) if !line.is_empty() && width.is_finite() => {
+            out.clear();
+            out.extend(line.iter().flatten());
+            *n = line.len();
+            out.as_ptr()
+        }
+        _ => std::ptr::null(),
+    }
+}
 /// Ends a session.
 ///
 /// # Safety
@@ -852,6 +898,37 @@ mod android {
         } else {
             JNI_FALSE
         }
+    }
+
+    /// The finished line at the lift (opennote_live_finished): x, y, radius per point; null when
+    /// it cannot be made.
+    #[no_mangle]
+    pub extern "system" fn Java_com_opennote_app_OpenNoteRustPlugin_liveFinished<'l>(
+        mut env: JNIEnv<'l>,
+        _class: JClass<'l>,
+        h: jlong,
+        pen_style: JString<'l>,
+        width: jdouble,
+    ) -> jdoubleArray {
+        let Ok(name) = env.get_string(&pen_style).map(String::from) else {
+            return std::ptr::null_mut();
+        };
+        let Ok(c) = std::ffi::CString::new(name) else {
+            return std::ptr::null_mut();
+        };
+        let mut n = 0usize;
+        let p = unsafe { super::opennote_live_finished(h as *mut super::LiveHandle, c.as_ptr(), width, &mut n) };
+        if p.is_null() {
+            return std::ptr::null_mut();
+        }
+        let pts = unsafe { std::slice::from_raw_parts(p, n * 3) };
+        let Ok(arr) = env.new_double_array(pts.len() as i32) else {
+            return std::ptr::null_mut();
+        };
+        if env.set_double_array_region(&arr, 0, pts).is_err() {
+            return std::ptr::null_mut();
+        }
+        arr.into_raw()
     }
 
     /// [fresh, x, y, radius, ...] (view units), or null if the session broke.

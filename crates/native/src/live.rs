@@ -19,7 +19,7 @@
 //! (`ox + x * k`), radius `(width / 2) * k`.
 
 use ink::{SampleDensifier, SmoothLiveStroke};
-use model::Point;
+use model::{PenStyle, Point, Stroke};
 
 /// What the page sends with `r` (crates/native/src/lib.rs `opennote_live_new`).
 #[derive(Clone, Copy, Debug)]
@@ -114,6 +114,30 @@ impl Live {
     /// The stroke's points so far, as the page stores them.
     pub fn points(&self) -> &[Point] {
         &self.points
+    }
+
+    /// The finished stroke's line as the page's `f` message carries it (strokeGeometry of the
+    /// stroke it saves, in view units: x, y, radius), for a pen of `pen_style` and stored `width`:
+    /// what the shell shows from the lift without waiting for the page (docs/native-editor.md S2).
+    pub fn finished(&self, pen_style: PenStyle, width: f64) -> Vec<[f64; 3]> {
+        let s = Stroke {
+            tool: "pen".into(),
+            width,
+            opacity: 1.0,
+            points: self.points.clone(),
+            pen_style: Some(pen_style),
+            ..Default::default()
+        };
+        let g = ink::stroke_geometry(&s);
+        let p = &self.p;
+        g.pts
+            .iter()
+            .enumerate()
+            .map(|(i, q)| {
+                let w = g.widths.as_ref().and_then(|w| w.get(i).copied()).unwrap_or(g.width);
+                [p.ox + q.x * p.k, p.oy + q.y * p.k, (w / 2.0) * p.k]
+            })
+            .collect()
     }
 
     /// The line to draw, as a `u` message carries it: the settled points added since the last call

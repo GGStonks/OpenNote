@@ -86,7 +86,12 @@ lead. The page sends `r` once per stroke made of shell samples (`d.nativeSeen`) 
 size, nativePencil's clock offset and the stroke's first sample's time, as exact numbers; the shell
 feeds Rust the very numbers it sends the page (formatted, parsed back) and repeats the page's
 arithmetic (`toPoint`, `ingestSamples`), so its line is the page's (`--native --only rustlive`: the
-`u` line and the Rust line on the same samples, 1,011 points, equal to u's 0.01 rounding). Finger
+`u` line and the Rust line on the same samples, 1,011 points, equal to u's 0.01 rounding). Since
+3.0.14 `r` also carries the pen's style and stored width, and at the pen's lift the shells show
+the finished line themselves (`opennote_live_finished`: the session keeps the points the page
+stores, and the page's `f` numbers before their rounding), so it no longer waits a page frame for
+`f` (which then replaces it with itself); a `d` (a snapped stroke) ends the session first.
+`--native --only rustlive` also checks the saved stroke's points (exact) and `f` against Rust. Finger
 strokes, dashes and shapes keep `b` / `u` / `d`. `crates/native/tests/live.rs` (the session against
 the reference's live lines), `tests/jni/run.sh` (the Android entry points).
 Shapes being drawn (Draw tool, snapped strokes) are sent whole on every event (`d` messages,

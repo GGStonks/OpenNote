@@ -2754,6 +2754,7 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
       shell = {
         left: rect.left, top: rect.top, w: sizeRef.current.w, rw: rect.width, h: sizeRef.current.h, rh: rect.height,
         offset: nativePencil.clockOffset, start: d.start, variable: isVariableWidth(style),
+        penStyle: style.penStyle ?? 'fountain', penWidth: style.width,
       };
     }
     d.ink.update(d.model, { color: live.color, width: live.width, variable: live.variable }, d.inkTf, shell);

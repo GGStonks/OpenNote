@@ -71,6 +71,11 @@ public class OpenNoteRustPlugin extends Plugin {
     static native boolean liveAdd(long h, double x, double y, double force, double t);
     /** The line now: [fresh, x, y, radius, ...] (view units); null if broken. */
     static native double[] liveUpdate(long h);
+    /**
+     * The finished line at the lift (x, y, radius per point, view units: the page's "f" numbers
+     * before their rounding) for a pen of `penStyle` and stored `width`; null when it cannot be made.
+     */
+    static native double[] liveFinished(long h, String penStyle, double width);
     static native void liveFree(long h);
 
     // Native GPU Canvas (crates/canvas, crates/native canvas_service.rs). The library owns the
