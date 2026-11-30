@@ -78,6 +78,17 @@ pub struct GestureSummary {
     pub held_start: u64,
     /// The most fingers down at once: 1 a scroll or a fling, 2 a pinch.
     pub fingers: usize,
+    /// Ticks where the newest camera moved (`moving`), and the share of them the canvas drew
+    /// (`movingDrawnPct`): the frames that matter. A tick where the camera stood still has nothing
+    /// to draw; one where it moved and nothing was drawn is a refresh shown twice.
+    pub moving: u64,
+    pub moving_drawn_pct: f64,
+    /// Ticks where a finger moving (over 0.06 px/ms between its last two samples) had its newest
+    /// sample over three sampling intervals old: the camera holds such a finger still until its
+    /// samples come (they reach Rust through the main thread). `sampleAgeMax`: the oldest newest
+    /// sample of a finger down at a tick (ms).
+    pub stalled: u64,
+    pub sample_age_max: f64,
 }
 
 /// One gesture being recorded.
@@ -106,6 +117,12 @@ pub struct GestureRecorder {
     link_max: f64,
     lock_max: f64,
     held: u64,
+    /// Ticks the newest camera moved, and those of them the canvas drew.
+    moving: u64,
+    moving_drawn: u64,
+    moved_now: bool,
+    stalled: u64,
+    sample_age_max: f64,
     /// The camera at the first tick (content corner in view px, scale) and whether it has since
     /// moved past `MOVE_SLOP` (`moved`).
     from: Option<(f64, f64, f64)>,
@@ -144,6 +161,11 @@ impl GestureRecorder {
             link_max: 0.0,
             lock_max: 0.0,
             held: 0,
+            moving: 0,
+            moving_drawn: 0,
+            moved_now: false,
+            stalled: 0,
+            sample_age_max: 0.0,
             from: None,
             moved: false,
         }
@@ -217,6 +239,24 @@ impl GestureRecorder {
         if let Some(t) = self.per_tick.last_mut() {
             t.0 = true;
         }
+        if self.moved_now {
+            self.moving_drawn += 1;
+        }
+    }
+
+    /// The newest camera moved this tick (before `drew`).
+    pub fn camera_moved(&mut self, moved: bool) {
+        self.moved_now = moved;
+        self.moving += u64::from(moved);
+    }
+
+    /// The fingers' samples at a tick: the oldest newest sample (ms) and whether a moving finger
+    /// waited for samples over three intervals late.
+    pub fn samples(&mut self, age_ms: f64, stalled: bool) {
+        if age_ms.is_finite() {
+            self.sample_age_max = self.sample_age_max.max(age_ms);
+        }
+        self.stalled += u64::from(stalled);
     }
 
     /// `startFps`, `worstFps`, `worstAt`, `rampMs`, `heldStart` (GestureSummary) for a display of
@@ -344,6 +384,14 @@ impl GestureRecorder {
             ramp_ms: r(ramp_ms),
             held_start,
             fingers: self.max_fingers,
+            moving: self.moving,
+            moving_drawn_pct: if self.moving > 0 {
+                (self.moving_drawn as f64 * 1000.0 / self.moving as f64).round() / 10.0
+            } else {
+                0.0
+            },
+            stalled: self.stalled,
+            sample_age_max: (self.sample_age_max * 10.0).round() / 10.0,
             ms: r(t_ms - self.start),
             frames: gaps.len(),
             drawn: self.drawn,

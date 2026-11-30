@@ -697,8 +697,25 @@ pub(crate) fn draw_tick(t_ms: f64) -> Option<(f64, f64, f64)> {
         v.drawn_cam = Some((draw_cam_x, draw_cam_y, draw_cam_ez));
         v.tick_t = t_ms;
         v.drawn_t = draw_cam_t;
+        // The fingers' samples now: the oldest newest one, and a moving finger whose samples are
+        // late (over three intervals: `process` holds it still meanwhile).
+        let upto = t_ms - resample_lead;
+        let (mut age_max, mut stalled) = (f64::NAN, false);
+        for f in &v.fingers {
+            let age = upto - f.last.2;
+            age_max = if age_max.is_nan() { age } else { age_max.max(age) };
+            let dt = f.last.2 - f.prev.2;
+            let speed = if dt >= MIN_SAMPLE_MS {
+                (f.last.0 - f.prev.0).hypot(f.last.1 - f.prev.1) / dt
+            } else {
+                0.0
+            };
+            stalled |= speed > 0.06 && age > 3.0 * dt;
+        }
         if let Some(r) = v.rec.as_mut() {
             r.tick(t_ms, false);
+            r.camera_moved(moved_now);
+            r.samples(age_max, stalled);
             r.camera(c.x, c.y, c.ez);
             r.held(held);
             r.fingers(v.vp.fingers());
@@ -1343,6 +1360,46 @@ mod tests {
             pushes += usize::from(poll(t + period).is_some());
         }
         (newest, pushes)
+    }
+
+    /// A two-finger pan, samples every 8.33 ms reaching Rust in bursts of `burst` (a main thread
+    /// busy for that many intervals), then the lift and a second at rest: the gesture's record.
+    fn pan_in_bursts(burst: usize) -> GestureSummary {
+        reset();
+        viewport_layout(&layout()).unwrap();
+        let t0 = clock_ms() - 800.0;
+        let period = 1000.0 / 120.0;
+        let mut queued: Vec<(i32, f64, f64)> = Vec::new();
+        // The pan, then the glide after the lift until it rests (the record ends then).
+        for k in 0..800 {
+            let t = t0 + k as f64 * period;
+            let phase = if k == 0 { 0 } else if k == 90 { 2 } else { 1 };
+            if k <= 90 {
+                queued.push((phase, 700.0 - 0.6 * (k as f64 * period), t));
+            }
+            if queued.len() >= burst || k >= 90 {
+                for (phase, y, ts) in queued.drain(..) {
+                    touch(1, phase, 300.0, y + 50.0, Some(ts));
+                    touch(2, phase, 400.0, y + 50.0, Some(ts));
+                }
+            }
+            draw_tick(t + period);
+        }
+        with_view(|v| v.last.clone()).expect("a gesture recorded")
+    }
+
+    #[test]
+    fn late_finger_samples_show_in_the_gesture_record() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        let on_time = pan_in_bursts(1);
+        assert_eq!(on_time.stalled, 0, "{on_time:?}");
+        assert!(on_time.sample_age_max < 20.0, "{on_time:?}");
+        assert!(on_time.moving > 60, "{on_time:?}");
+        // Four intervals at a time (33 ms): the camera waits for them, and the record says so.
+        let late = pan_in_bursts(4);
+        assert!(late.stalled > 5, "{late:?}");
+        assert!(late.sample_age_max > 25.0, "{late:?}");
+        reset();
     }
 
     #[test]

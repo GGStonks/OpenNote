@@ -210,7 +210,11 @@ Smoothness lives in the camera, which the DOM and the canvas share; never in one
   fling was ever logged. Each entry says where its frames dropped: `startFps` (drawn fps over the
   first 200 ms), `worstFps` / `worstAt` (the worst 100 ms, ms into the gesture), `rampMs` (until
   the display link reached the display's best rate), `heldStart` (ticks of the first 200 ms where
-  the canvas waited for the page). The report keeps each session's 10 lowest `worstFps` gestures
+  the canvas waited for the page), `moving` / `movingDrawnPct` (ticks where the newest camera
+  moved, and the share of them drawn: a tick where it stood still has nothing to draw), `stalled`
+  / `sampleAgeMax` (a moving finger's samples over three intervals late, which the camera holds
+  still: they reach Rust through the main thread; `late_finger_samples_show_in_the_gesture_record`:
+  33 ms bursts cost 24 of 91 camera frames). The report keeps each session's 10 lowest `worstFps` gestures
   apart from the rolling crumbs (`fpsDrops`): read those first for "it ran at 60 fps". The iOS
   canvas link asks the display's best rate all the time, at rest too (`ONCanvasTicker`): relaxed at
   rest (0.5 s until 3.0.7, 5 s in 3.0.8 work), the next movement after 20 s or more could stay at
