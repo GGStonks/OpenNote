@@ -112,6 +112,8 @@ interface LatexBlockViewProps {
   onSilentUpdate: (patch: Partial<LatexBlock>) => void;
   /** False for read-only copies (print layout): no measuring, no TeX compile write-backs. */
   measure?: boolean;
+  /** The native canvas draws it (services/blockPictures.ts): kept for touches, not shown. */
+  native?: boolean;
 }
 
 export const LatexBlockView = React.memo<LatexBlockViewProps>(
@@ -130,7 +132,7 @@ export const LatexBlockView = React.memo<LatexBlockViewProps>(
  */
 const MATH_LAYOUT = 5;
 
-const MathBlockView: React.FC<LatexBlockViewProps> = ({ block, inkColor, interactive, selected, zoom, onSelect, onEdit, onDelete, onSilentUpdate, measure = true }) => {
+const MathBlockView: React.FC<LatexBlockViewProps> = ({ block, inkColor, interactive, selected, zoom, onSelect, onEdit, onDelete, onSilentUpdate, measure = true, native }) => {
   const rendered = useMemo(() => renderLatexContent(block.latexCode), [block.latexCode]);
   const textual = rendered.html.includes('<p>') || rendered.html.includes('on-h');
   const contentRef = useRef<HTMLDivElement>(null);
@@ -160,7 +162,7 @@ const MathBlockView: React.FC<LatexBlockViewProps> = ({ block, inkColor, interac
   return (
     <div
       className={`absolute ${interactive ? 'pointer-events-auto cursor-pointer' : 'pointer-events-none'} ${selected ? 'outline outline-2 outline-blue-500/80 outline-offset-4 rounded' : ''}`}
-      style={{ left: block.x, top: block.y, width: block.width, height: block.height, color: block.color ?? inkColor, ...rotationStyle(block.rotation) }}
+      style={{ left: block.x, top: block.y, width: block.width, height: block.height, color: block.color ?? inkColor, ...rotationStyle(block.rotation), opacity: native ? 0 : undefined }}
       onPointerDown={(e) => {
         if (!interactive) return;
         e.stopPropagation();
@@ -197,7 +199,7 @@ function svgAspect(svg: string): number | null {
   return w > 0 && h > 0 ? h / w : null;
 }
 
-const TikzBlockView: React.FC<LatexBlockViewProps> = ({ block, inkColor, darkPaper, interactive, selected, zoom, onSelect, onEdit, onDelete, onSilentUpdate, measure = true }) => {
+const TikzBlockView: React.FC<LatexBlockViewProps> = ({ block, inkColor, darkPaper, interactive, selected, zoom, onSelect, onEdit, onDelete, onSilentUpdate, measure = true, native }) => {
   const cachedOk = block.tikzSvg && block.tikzSvgSource === block.latexCode;
   const preview = useMemo(() => (cachedOk ? null : renderTikzPreview(block.latexCode)), [block.latexCode, cachedOk]);
   const [status, setStatus] = useState<'idle' | 'compiling' | 'error'>(cachedOk ? 'idle' : 'compiling');
@@ -257,7 +259,7 @@ const TikzBlockView: React.FC<LatexBlockViewProps> = ({ block, inkColor, darkPap
   return (
     <div
       className={`absolute ${interactive ? 'pointer-events-auto cursor-pointer' : 'pointer-events-none'} ${selected ? 'outline outline-2 outline-blue-500/80 outline-offset-4 rounded' : ''}`}
-      style={{ left: block.x, top: block.y, width: block.width, height: block.height, color: block.color ?? inkColor, ...rotationStyle(block.rotation) }}
+      style={{ left: block.x, top: block.y, width: block.width, height: block.height, color: block.color ?? inkColor, ...rotationStyle(block.rotation), opacity: native ? 0 : undefined }}
       onPointerDown={(e) => {
         if (!interactive) return;
         e.stopPropagation();
@@ -301,6 +303,8 @@ interface TextBlockViewProps {
   onToggleCheck?: (paragraph: number) => void;
   /** Resize handle dragged: 'start' and 'end' bracket one undo step, 'move' previews the box. */
   onResize?: (patch: Partial<Pick<TextBlock, 'x' | 'y' | 'width' | 'height' | 'fontSize'>>, phase: 'start' | 'move' | 'end') => void;
+  /** The native canvas draws it (services/blockPictures.ts): kept for touches, not shown. */
+  native?: boolean;
 }
 
 /** Narrowest a text box can be resized to (page px). */
@@ -349,7 +353,7 @@ function caretAtStart(p: HTMLElement, r: Range): boolean {
  * paragraph the indent; Tab / Shift-Tab indent; a tap on a checkbox ticks it; pasting inserts
  * plain text.
  */
-export const TextBlockView = React.memo<TextBlockViewProps>(function TextBlockView({ block, interactive, editing, selected, zoom, darkPaper, onStartEdit, onCommit, onDelete, onToggleCheck, onResize }) {
+export const TextBlockView = React.memo<TextBlockViewProps>(function TextBlockView({ block, interactive, editing, selected, zoom, darkPaper, onStartEdit, onCommit, onDelete, onToggleCheck, onResize, native }) {
   const edRef = useRef<HTMLDivElement>(null);
   const shownRef = useRef<HTMLDivElement>(null);
   const html = useMemo(() => textBlockHtml(block), [block.text, block.spans, block.paras, block.underline, block.strike]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -590,7 +594,7 @@ export const TextBlockView = React.memo<TextBlockViewProps>(function TextBlockVi
   return (
     <div
       className={`absolute ${interactive ? 'pointer-events-auto cursor-text' : 'pointer-events-none'} ${selected ? 'outline outline-2 outline-blue-500/80 outline-offset-4 rounded' : ''}`}
-      style={style}
+      style={native ? { ...style, opacity: 0 } : style}
       data-text-id={block.id}
       onPointerDown={(e) => {
         if (!interactive) return;

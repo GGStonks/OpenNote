@@ -40,6 +40,7 @@ import { ZLayer, zLayers } from '../editor/zorder';
 import { useDragInk, usePinchInk } from '../editor/usePinchInk';
 import { frameRate } from '../services/frameRate';
 import { PdfBackground, PdfPicture } from './PdfBackground';
+import { BlockLayer, BlockPicture, blockBox, blockScale, drawBlock } from '../services/blockPictures';
 
 const NO_IDS: ReadonlySet<string> = new Set();
 const NO_BLOCKS: ReadonlySet<ImageBlock> = new Set();
@@ -91,6 +92,11 @@ interface CanvasPageProps {
   printMode: boolean;
   /** The native canvas draws this page's ink and paper (services/rustCore.ts nativeCanvasFor). */
   nativeCanvas?: boolean;
+  /**
+   * Whether the canvas draws every text box, formula and TikZ near the view (services/
+   * blockPictures.ts): the page then need not follow the camera (Layout `follow`).
+   */
+  onBlocksNative?: (all: boolean) => void;
   /** White paper is shown dark (Settings: "Auto-adapt paper to dark mode", only under a dark UI theme). */
   adaptDarkPaper?: boolean;
   /**
@@ -1274,8 +1280,10 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
    * draw yet: a PDF page or a picture in the web view would cover the native ink (N4).
    */
   const isNative = !!props.nativeCanvas && !printMode;
-  // PDF pages are pictures of the canvas too (PdfBackground `native`): the scene with pictures.
-  const hasImages = isNative && ((page.imageBlocks?.length ?? 0) > 0 || layout.sheets.some((sh) => sh.pdf));
+  // PDF pages, text boxes, formulas and TikZ are pictures of the canvas too (PdfBackground
+  // `native`, services/blockPictures.ts): the scene with pictures.
+  const hasImages =
+    isNative && ((page.imageBlocks?.length ?? 0) > 0 || layout.sheets.some((sh) => sh.pdf) || (page.textBlocks?.length ?? 0) > 0 || page.latexBlocks.length > 0);
   /**
    * The PDF pages' drawings for the canvas (by `pdf:sheet:part`, in sheet px): placed from the
    * layout as pictures under all of the page's ink, the whole page first, the sharp part in view
@@ -1439,10 +1447,59 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
   // dragged copy: a dragged picture is the page's own `<img>` while it moves (`nativeHidden`), as
   // dragged ink is the floating canvas's (hiddenIds).
   const nativeLayersRef = useRef<ZLayer[] | undefined>(undefined);
+
+  /**
+   * Text boxes, formulas and TikZ as pictures of the canvas (services/blockPictures.ts), by block
+   * id: drawn near the view at the zoom it rests at, each standing in for its block in the scene
+   * while it shows that block as it is (same block, same ink colour).
+   */
+  const [blockPics, setBlockPics] = useState<ReadonlyMap<string, BlockPicture>>(() => new Map());
+  const blockPicsRef = useRef(blockPics);
+  blockPicsRef.current = blockPics;
+  /** Each picture's stand-in in the scene, one object per picture (the canvas's ready set is by object). */
+  const blockImages = useRef(new WeakMap<BlockPicture, ImageBlock>());
+  const blockInk = (l: BlockLayer) =>
+    l.kind === 'text' ? (darkAt(l.block.y) && l.block.color === '#111827' ? '#F3F4F6' : l.block.color) : (l.block.color ?? inkAt(l.block.y + l.block.height / 2));
+  /** What the canvas can draw: not a box being edited, a TikZ drawing only once rendered by TeX and on light paper (dark paper inverts it with a filter). */
+  const blockDrawable = (l: BlockLayer) =>
+    l.kind === 'text' ? l.block.id !== editingTextId : !l.block.isTikz || (!!l.block.tikzSvg && l.block.tikzSvgSource === l.block.latexCode && !darkAt(l.block.y + l.block.height / 2));
+  const blockSpan = (l: BlockLayer): [number, number] => [l.block.y, l.block.y + (l.kind === 'text' ? textHeight(l.block) : l.block.height)];
+  const blockNear = (l: BlockLayer) => {
+    const [y0, y1] = blockSpan(l);
+    return !sheetWin || (y1 >= winTop - 200 && y0 <= winBottom + 200);
+  };
+  const blockPicFor = (l: BlockLayer) => {
+    const p = blockPics.get(l.block.id);
+    return p && p.src === l.block && p.ink === blockInk(l) && blockDrawable(l) ? p : null;
+  };
+
+  const blockLayersRef = useRef<ZLayer[] | null>(null);
   const nativeLayers = useMemo(() => {
     if (!hasImages) return null;
     nativeLayersRef.current = zLayers({ ...page, strokes: shownStrokes }, nativeLayersRef.current);
-    if (!pdfPictures.size) return nativeLayersRef.current;
+    const imageOf = (p: BlockPicture, rotation: number | undefined): ZLayer => {
+      let im = blockImages.current.get(p);
+      if (!im) {
+        im = { id: `blk:${p.src.id}`, x: p.x, y: p.y, width: p.w, height: p.h, dataUrl: p.dataUrl, rotation, createdAt: 0 };
+        blockImages.current.set(p, im);
+      }
+      return { kind: 'image', key: `${im.id}:${p.scale}`, block: im };
+    };
+    const mapped = blockPics.size
+      ? nativeLayersRef.current.flatMap((l): ZLayer[] => {
+          if (l.kind !== 'text' && l.kind !== 'latex') return [l];
+          const p = blockPicFor(l);
+          if (!p) return [l];
+          // The picture it replaces under it until it is decoded (never a blank block meanwhile).
+          return p.prev ? [imageOf(p.prev, l.block.rotation), imageOf(p, l.block.rotation)] : [imageOf(p, l.block.rotation)];
+        })
+      : nativeLayersRef.current;
+    // The same layers as last time keep their array: the scene is sent again only on a change.
+    const prev = blockLayersRef.current;
+    const same = (a: ZLayer, b: ZLayer) => a === b || (a.kind === 'image' && b.kind === 'image' && a.block === b.block);
+    const layers = prev && prev.length === mapped.length && mapped.every((l, i) => same(l, prev[i])) ? prev : mapped;
+    blockLayersRef.current = layers;
+    if (!pdfPictures.size) return layers;
     const sheetAt = new Map(layout.sheets.map((sh) => [sh.id, sh]));
     const pdf: ZLayer[] = [];
     for (const part of [':base', ':sharp'])
@@ -1451,8 +1508,8 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
         if (!sh || !id.endsWith(part)) continue;
         pdf.push({ kind: 'image', key: id, block: { id, x: sh.left + pic.x, y: sh.top + pic.y, width: pic.w, height: pic.h, dataUrl: pic.dataUrl, createdAt: 0 } });
       }
-    return [...pdf, ...nativeLayersRef.current];
-  }, [hasImages, page, shownStrokes, pdfPictures, layout.sheets]);
+    return [...pdf, ...layers];
+  }, [hasImages, page, shownStrokes, pdfPictures, layout.sheets, blockPics, editingTextId, adaptDark]); // eslint-disable-line react-hooks/exhaustive-deps
   const [nativeHidden, setNativeHidden] = useState<ReadonlySet<string>>(NO_IDS);
   /** Pictures the canvas draws (its scene has them and their files are decoded): the page hides its own. */
   const [nativeImages, setNativeImages] = useState<ReadonlySet<ImageBlock>>(NO_BLOCKS);
@@ -1483,6 +1540,97 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
       live = false;
     };
   }, [hasImages, page.id, nativeLayers, nativeHidden]);
+
+  /** Blocks the canvas draws now (its picture in the scene and decoded): the page hides its own. */
+  const nativeBlocks = useMemo(() => {
+    const ids = new Set<string>();
+    for (const l of nativeLayers ?? []) if (l.kind === 'image' && l.block.id.startsWith('blk:') && nativeImages.has(l.block)) ids.add(l.block.id.slice(4));
+    return ids;
+  }, [nativeLayers, nativeImages]);
+
+  // The blocks near the view drawn for the canvas, again when one changes or the view rests at
+  // another zoom (a tenth off); those far from it let go. A slice at a time, after the view rests.
+  useEffect(() => {
+    if (!isNative || printMode) return;
+    const layers = zLayers(page).filter((l): l is BlockLayer => l.kind === 'text' || l.kind === 'latex');
+    const near = layers.filter(blockNear);
+    const want = zoom * (window.devicePixelRatio || 1);
+    /** A text box's height as the page laid it out (its element, unturned and unscaled). */
+    const shownHeight = (l: BlockLayer) =>
+      l.kind === 'text' ? (containerRef.current?.querySelector<HTMLElement>(`[data-text-id="${CSS.escape(l.block.id)}"]`)?.offsetHeight ?? undefined) : undefined;
+    const todo = near.filter((l) => {
+      if (!blockDrawable(l)) return false;
+      const p = blockPicsRef.current.get(l.block.id);
+      return !(p && p.src === l.block && p.ink === blockInk(l) && Math.abs(Math.log(p.scale / blockScale(l, want, shownHeight(l)))) < 0.1);
+    });
+    const keep = new Set(near.map((l) => l.block.id));
+    const gone = [...blockPicsRef.current.keys()].some((id) => !keep.has(id));
+    if (!todo.length && !gone) return;
+    let live = true;
+    const timer = setTimeout(async () => {
+      let next = new Map(blockPicsRef.current);
+      let changed = false;
+      for (const [id, p] of next)
+        if (!keep.has(id)) {
+          forgetImage(p.dataUrl);
+          next.delete(id);
+          changed = true;
+        }
+      let flushed = performance.now();
+      const t0 = performance.now();
+      let drawn = 0, slowest = 0;
+      for (const l of todo) {
+        if (!live) break;
+        const t1 = performance.now();
+        const pic = await drawBlock(l, blockInk(l), want, shownHeight(l));
+        slowest = Math.max(slowest, performance.now() - t1);
+        drawn++;
+        if (pic) {
+          const old = next.get(l.block.id);
+          if (old?.prev) forgetImage(old.prev.dataUrl);
+          // The same block at another zoom: the old picture shows until the new one is decoded.
+          if (old && old.src === pic.src && old.ink === pic.ink) {
+            old.prev = undefined;
+            pic.prev = old;
+          } else if (old) forgetImage(old.dataUrl);
+          next.set(l.block.id, pic);
+          changed = true;
+        } else crashLog.event('block-picture-failed', { kind: l.kind, tikz: l.kind === 'latex' && !!l.block.isTikz, box: blockBox(l).map(Math.round) });
+        if (changed && performance.now() - flushed > 150) {
+          setBlockPics(next);
+          next = new Map(next);
+          changed = false;
+          flushed = performance.now();
+        }
+      }
+      if (changed) setBlockPics(next);
+      // What drawing the blocks costs the page on the device (each one on its main thread).
+      if (drawn) crashLog.event('block-pictures', { drawn, of: todo.length, ms: Math.round(performance.now() - t0), slowestMs: Math.round(slowest), zoom: Math.round(zoom * 100) / 100 });
+    }, 150);
+    return () => {
+      live = false;
+      clearTimeout(timer);
+    };
+  }, [isNative, printMode, page, zoom, winTop, winBottom, editingTextId, adaptDark, layout.sheets]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // A picture decoded by the canvas: the one it replaced goes (same objects: still ready).
+  useEffect(() => {
+    const done = [...blockPics.values()].filter((p) => p.prev && nativeImages.has(blockImages.current.get(p)!));
+    if (!done.length) return;
+    for (const p of done) {
+      forgetImage(p.prev!.dataUrl);
+      p.prev = undefined;
+    }
+    setBlockPics((m) => new Map(m));
+  }, [blockPics, nativeImages]);
+
+  // Whether every block near the view is the canvas's (Editor: the page then need not follow).
+  const onBlocksNative = props.onBlocksNative;
+  useEffect(() => {
+    if (!onBlocksNative || !isNative || printMode) return;
+    const near = zLayers(page).filter((l): l is BlockLayer => (l.kind === 'text' || l.kind === 'latex') && blockNear(l));
+    onBlocksNative(near.every((l) => nativeBlocks.has(l.block.id)));
+  }, [onBlocksNative, isNative, printMode, page, nativeBlocks, winTop, winBottom]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // The note closed: its scene, the strokes' geometry and the pictures' files the canvas kept go.
   useEffect(() => {
@@ -3000,7 +3148,16 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
   const FLOAT_PAD = 24;
   const layerSel = drag?.sel ?? null;
   // Pictures being dragged are the page's own `<img>` (moved with the selection), not the canvas's.
-  useEffect(() => setNativeHidden(layerSel?.imageIds.length ? new Set(layerSel.imageIds) : NO_IDS), [layerSel]);
+  // So are text boxes, formulas and TikZ (their pictures `blk:` id).
+  useEffect(
+    () =>
+      setNativeHidden(
+        layerSel && layerSel.imageIds.length + layerSel.latexIds.length + layerSel.textIds.length
+          ? new Set([...layerSel.imageIds, ...layerSel.latexIds.map((id) => `blk:${id}`), ...layerSel.textIds.map((id) => `blk:${id}`)])
+          : NO_IDS
+      ),
+    [layerSel]
+  );
   const glowSel = !drag && selection && !printMode && !hiddenIds && selection.strokeIds.length ? selection : null;
   /**
    * The dragged ink and its glow, at the screen's resolution for this zoom and `k`, the scale the drag has reached (the canvas is CSS-scaled by
@@ -3357,6 +3514,7 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
               // writing its measured size into the block made the next copy scale it again (an
               // endless update loop that took the editor down: a black screen while resizing).
               measure={!printMode && !drag?.sel.latexIds.includes(b.id)}
+              native={nativeBlocks.has(b.id) && selectedBlockId !== b.id && !drag?.sel.latexIds.includes(b.id)}
               {...latexHandlers(b)}
             />
           );
@@ -3370,6 +3528,7 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
             interactive={blocksInteractive && !printMode}
             editing={editingTextId === t.id}
             selected={false}
+            native={nativeBlocks.has(t.id) && editingTextId !== t.id && !drag?.sel.textIds.includes(t.id)}
             zoom={zoom}
             darkPaper={darkAt(t.y)}
             onStartEdit={() => {

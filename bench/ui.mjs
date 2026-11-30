@@ -2231,6 +2231,155 @@ if (ONLY.has('nativepdf')) {
   shell.stdin.end();
 }
 
+// --native --only nativeblocks [--shots <dir>]. docs/native-editor.md S1: text boxes (a list, bold,
+// a background, one turned), a formula and a TikZ drawing drawn by the page itself (the native
+// canvas off) and by the native canvas (services/blockPictures.ts: each block a picture among the
+// ink), at the fit and zoomed in on the formula once the view rests. Over the page: the mean
+// absolute difference under 2% of 255, nothing missing, and the page shows none of the blocks.
+if (ONLY.has('nativeblocks')) {
+  const root = join(dirname(fileURLToPath(import.meta.url)), '..');
+  execFileSync('cargo', ['build', '--release', '-q', '-p', 'opennote_native', '--bin', 'opennote_native_cli'], { cwd: root, stdio: 'inherit' });
+  await cdp.send('Emulation.setCPUThrottlingRate', { rate: 1 });
+  const T = 1700000000000;
+  const line = (id, y0, t, color) => ({
+    id, tool: 'pen', color, width: 3, opacity: 1, penStyle: 'ballpoint', createdAt: t,
+    points: Array.from({ length: 60 }, (_, i) => ({ x: 40 + i * 12, y: y0 + 18 * Math.sin(i / 4), pressure: 0.5, t: i * 8 })),
+  });
+  const tikz = '\\begin{tikzpicture}\\draw (0,0) circle (1);\\end{tikzpicture}';
+  const tikzSvg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 60" width="100" height="60"><circle cx="50" cy="30" r="25" fill="none" stroke="currentColor" stroke-width="2"/><path d="M10 30H90" stroke="currentColor" stroke-width="2"/></svg>';
+  const note = {
+    id: 'doc_blocks', title: 'Blocks note', createdAt: Date.now(), updatedAt: Date.now(), paperStyle: 'ruled', paperColor: 'white', schemaVersion: 3,
+    pages: [{
+      id: 'page_blocks', pageNumber: 1, imageBlocks: [],
+      strokes: [line('ink_a', 120, T - 10, '#c01010'), line('ink_b', 520, T + 1000, '#103090')],
+      textBlocks: [
+        { id: 'tb_plain', x: 60, y: 160, width: 330, text: 'Plain text in a box, long enough to wrap onto a second line.', fontSize: 20, color: '#111827', createdAt: T + 1 },
+        { id: 'tb_list', x: 420, y: 150, width: 300, text: 'Bold heading\nfirst item\nsecond item', fontSize: 18, color: '#1d4ed8', createdAt: T + 2,
+          spans: [{ start: 0, end: 12, bold: true }], paras: [{}, { list: 'bullet' }, { list: 'check', checked: true }], background: '#fef3c7', radius: 8, padding: [8, 6] },
+        { id: 'tb_turned', x: 80, y: 600, width: 260, text: 'Turned text', fontSize: 24, color: '#047857', rotation: 15, createdAt: T + 3 },
+      ],
+      latexBlocks: [
+        { id: 'lx_int', x: 90, y: 330, width: 260, height: 70, latexCode: '\\int_0^1 x^2\\,dx = \\frac{1}{3}', createdAt: T + 4 },
+        { id: 'lx_tikz', x: 450, y: 330, width: 200, height: 120, isTikz: true, latexCode: tikz, tikzSvg, tikzSvgSource: tikz, createdAt: T + 5 },
+      ],
+    }],
+  };
+  await page.evaluate(async (n) => {
+    const db = await new Promise((res, rej) => { const r = indexedDB.open('OpenNote_Database'); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
+    await new Promise((res, rej) => { const tx = db.transaction('notes', 'readwrite'); tx.objectStore('notes').put(n); tx.oncomplete = res; tx.onerror = () => rej(tx.error); });
+  }, note);
+  const vp = page.viewportSize(), dpr = Number(arg('dpr', 2));
+  const W = vp.width * dpr, H = vp.height * dpr;
+  // The fit, and zoomed in with the keyboard (as nativepdf): the pictures drawn again at that zoom.
+  const views = [{ name: 'fit', steps: 0 }, { name: 'zoomed', steps: 4 }];
+  // The page's blocks still shown (not see-through).
+  const shownByPage = () => page.evaluate(() => [...document.querySelectorAll('[data-text-id], .on-math, .on-tikz')].filter((e) => {
+    for (let n = e; n; n = n.parentElement) if (n.style?.opacity === '0') return false;
+    return e.getBoundingClientRect().width > 0;
+  }).length);
+  const openAt = async (v, native, tick = async () => {}) => {
+    await page.reload();
+    // After the reload: leaving, the app saves the note's view (the last zoom) as it goes.
+    await page.evaluate(() => localStorage.setItem('opennote_note_views_v1', '{}'));
+    await page.getByText('Blocks note').first().click();
+    for (let t = 0; t < 1500; t += 300) { await tick(); await sleep(300); }
+    for (let i = 0; i < v.steps; i++) { await page.keyboard.press('Control+Equal'); await sleep(200); }
+    for (let t = 0; t < 900; t += 300) { await tick(); await sleep(300); }
+    v.zoomShown = await page.evaluate(() => document.body.innerText.match(/(\d+)%/)?.[1]);
+    // Native: until the canvas draws every block (the page hides its own).
+    for (let t = 0; native && t < 10000 && (await shownByPage()) > 0; t += 300) { await tick(); await sleep(300); }
+    for (let t = 0; t < 900; t += 300) { await tick(); await sleep(300); }
+  };
+  const region = () => page.evaluate((dpr) => {
+    const top = Math.max(...[...document.querySelectorAll('[data-editor-bar] > *')].map((e) => e.getBoundingClientRect().bottom), 0) + 4;
+    const dock = document.querySelector('[data-tool-dock]')?.getBoundingClientRect();
+    const bottom = (dock ? dock.top : innerHeight) - 4;
+    const sh = document.querySelector('[data-sheet="0"]').getBoundingClientRect();
+    const x0 = Math.max(sh.left, 0) + 2, x1 = Math.min(sh.right, innerWidth) - 2;
+    const y0 = Math.max(sh.top, top) + 2, y1 = Math.min(sh.bottom, bottom) - 2;
+    return [x0, y0, x1, y1].map((v) => Math.round(v * dpr));
+  }, dpr);
+  const pageShots = [];
+  for (const v of views) {
+    await openAt(v, false);
+    pageShots.push({ shot: (await page.screenshot()).toString('base64'), box: await region() });
+  }
+  const shell = spawn(join(root, 'target/release/opennote_native_cli'), ['--serve', String(W), String(H)], { stdio: ['pipe', 'pipe', 'inherit'] });
+  let buf = Buffer.alloc(0);
+  const waiting = [];
+  shell.stdout.on('data', (d) => {
+    buf = Buffer.concat([buf, d]);
+    while (buf.length >= 4 && buf.length >= 4 + buf.readUInt32LE(0)) {
+      const n = buf.readUInt32LE(0);
+      waiting.shift()(buf.subarray(4, 4 + n));
+      buf = buf.subarray(4 + n);
+    }
+  });
+  const rust = (method, req) => new Promise((res) => {
+    waiting.push(res);
+    const m = Buffer.from(method), a = Buffer.alloc(4), b = Buffer.alloc(4);
+    a.writeUInt32LE(m.length);
+    b.writeUInt32LE(req.length);
+    shell.stdin.write(Buffer.concat([a, m, b, req]));
+  });
+  const framed = (obj) => { const m = Buffer.from(JSON.stringify(obj)), h = Buffer.alloc(4); h.writeUInt32LE(m.length); return Buffer.concat([h, m]); };
+  const meta = (reply) => JSON.parse(reply.subarray(4, 4 + reply.readUInt32LE(0)).toString());
+  await page.route('**/__rust/*', async (route) => route.fulfill({
+    status: 200, contentType: 'application/octet-stream',
+    body: await rust(route.request().url().split('/__rust/')[1], route.request().postDataBuffer() ?? Buffer.alloc(0)),
+  }));
+  await page.addInitScript(() => {
+    window.OpenNoteNative = { platform: 'ios', version: 'bench', nativeCanvas: true };
+    window.webkit = { messageHandlers: { opennote: { postMessage: async (m) => (m.cmd === 'pendingFiles' ? { files: [] } : {}) } } };
+  });
+  const cpage = await ctx.newPage();
+  let fails = 0;
+  for (let vi = 0; vi < views.length; vi++) {
+    const v = views[vi];
+    await openAt(v, true, () => rust('canvasSnapshot', framed({})));
+    const byPage = await shownByPage();
+    if (process.env.BENCH_DEBUG) console.log('nativeblocks debug', await page.evaluate(() => JSON.stringify(Object.values(JSON.parse(localStorage.getItem('opennote_crashlog_v1') || '{}')).flatMap((x) => x?.crumbs ?? []).filter((c) => /block/.test(c.kind)).slice(-3))));
+    const failed = await page.evaluate(() => Object.values(JSON.parse(localStorage.getItem('opennote_crashlog_v1') || '{}')).flatMap((x) => x?.crumbs ?? []).filter((c) => c.kind === 'block-picture-failed').length);
+    const snap = await rust('canvasSnapshot', framed({}));
+    const canvasPx = Buffer.from(snap.subarray(4 + snap.readUInt32LE(0))).toString('base64');
+    const over = (await page.screenshot({ omitBackground: true })).toString('base64');
+    const { shot, box } = pageShots[vi];
+    const res = await cpage.evaluate(async ([canvasPx, over, shot, box, w, h, shots]) => {
+      const load = async (b64) => { const i = new Image(); i.src = 'data:image/png;base64,' + b64; await i.decode(); return i; };
+      const nat = document.createElement('canvas'); nat.width = w; nat.height = h;
+      const nx = nat.getContext('2d');
+      const bin = atob(canvasPx), arr = new Uint8ClampedArray(bin.length);
+      for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+      nx.putImageData(new ImageData(arr, w, h), 0, 0);
+      nx.drawImage(await load(over), 0, 0, w, h);
+      const pg = document.createElement('canvas'); pg.width = w; pg.height = h;
+      const px = pg.getContext('2d');
+      px.drawImage(await load(shot), 0, 0, w, h);
+      const A = nx.getImageData(0, 0, w, h).data, B = px.getImageData(0, 0, w, h).data;
+      const [x0, y0, x1, y1] = box;
+      let mad = 0, n = 0, inkA = 0, inkB = 0;
+      for (let y = y0; y < y1; y++) for (let x = x0; x < x1; x++) {
+        const i = (y * w + x) * 4;
+        mad += (Math.abs(A[i] - B[i]) + Math.abs(A[i + 1] - B[i + 1]) + Math.abs(A[i + 2] - B[i + 2])) / 3;
+        n++;
+        if (765 - A[i] - A[i + 1] - A[i + 2] > 96) inkA++;
+        if (765 - B[i] - B[i + 1] - B[i + 2] > 96) inkB++;
+      }
+      return { mad: mad / Math.max(1, n), n, inkA, inkB, urls: shots ? [nat.toDataURL(), pg.toDataURL()] : null };
+    }, [canvasPx, over, shot, box, W, H, !!arg('shots')]);
+    if (res.urls) ['native', 'page'].forEach((k, i) => writeFileSync(join(arg('shots'), `nativeblocks-${v.name}-${k}.png`), Buffer.from(res.urls[i].split(',')[1], 'base64')));
+    const missing = res.inkB > 1000 && res.inkA < res.inkB * 0.8;
+    const bad = res.mad > 0.02 * 255 || missing || byPage > 0 || failed > 0;
+    if (bad) fails++;
+    console.log(`nativeblocks ${v.name.padEnd(8)} ${String(v.zoomShown).padStart(4)}% mean abs difference ${res.mad.toFixed(2)} (${((100 * res.mad) / 255).toFixed(2)}%) over ${res.n} px, dark px canvas ${res.inkA} page ${res.inkB}${missing ? ', MISSING' : ''}, blocks shown by the page ${byPage}, pictures failed ${failed}${bad ? '  FAIL' : ''}`);
+  }
+  const stats = meta(await rust('canvasStats', framed({})));
+  console.log(`nativeblocks canvas pictures ${JSON.stringify(stats.pictures)}, errors ${stats.errors}${fails || stats.errors ? '  FAIL' : '  ok'}`);
+  if (fails || stats.errors) process.exitCode = 1;
+  await cpage.close();
+  shell.stdin.end();
+}
+
 // Not in the default run (run it alone: it installs a stand-in iOS shell with the native canvas and
 // the Rust camera): --native --only rustcamera [--record <file>]. rust/DECISIONS.md ADR-006: two
 // fingers move crates/viewport, the canvas follows at the display's rate, the page mirrors it. The

@@ -6,8 +6,11 @@ open note: WebKit keeps the library, settings and dialogs, and nothing else.
 
 Progress: S1 step 1 (a page that shows nothing the canvas does not draw stays out of gestures:
 Layout `follow`) and step 2 (PDF pages drawn by the canvas: pdf.js renders at rest, the canvas
-shows them as pictures; notes with PDF pages are no longer the page's) are in. Formulas, TikZ,
-text and the selection come next, each one widening the notes that leave WebKit's gestures.
+shows them as pictures; notes with PDF pages are no longer the page's) are in (3.0.12). Step 3:
+text boxes, formulas and TikZ drawn by the canvas as pictures the page renders at rest from the
+SVG export's own markup (services/blockPictures.ts; not the system's web-view snapshot, which
+would catch the toolbar over a block): every note leaves WebKit's gestures unless a box is
+edited or a selection is up. The selection frame and handles come next.
 
 ## Why
 

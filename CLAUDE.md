@@ -199,6 +199,15 @@ Smoothness lives in the camera, which the DOM and the canvas share; never in one
   (CanvasPage `pdfPictures`); a replaced drawing leaves the page's keys (`forgetImage`) and the
   canvas's files with the next scene (`collect_pictures`). `--native --only nativepdf [--shots
   <dir>]` (fit and zoomed: the canvas against the page's own pdf.js drawing).
+  Text boxes, formulas and TikZ are the canvas's too (services/blockPictures.ts): each block near
+  the view is written as the SVG export writes it (`layerSvg`), drawn into a PNG at the zoom the
+  view rests at and placed in its z-order as a picture (`blk:` ids, turned as the block); the page
+  keeps the element for touches with opacity 0 (Blocks `native`) once the canvas has decoded it,
+  and follows the camera only while a block near the view has no picture (CanvasPage
+  `onBlocksNative`), a box is edited or a selection is up. A picture drawn again at a new zoom
+  keeps the old one under it until decoded (`prev`: never a blank block). TikZ on dark paper (a
+  CSS filter) stays the page's. Each batch logs `block-pictures` (drawn, ms, slowestMs).
+  `--native --only nativeblocks [--shots <dir>]`.
 - Three fingers or more (a palm, the three-finger redo tap, the system's gestures) leave the
   content still: no pan, no glide (crates/viewport `moved` and useViewport's onMove alike;
   `three_fingers_or_more_leave_the_page_still`). A gesture whose camera moved less than

@@ -370,9 +370,12 @@ export const Editor: React.FC<EditorProps> = ({ note, settings, setSettings, onS
   const [selectedBlockId, setSelectedBlockId] = useState<string | null>(null);
   const [editingTextId, setEditingTextId] = useState<string | null>(null);
   // The page follows the camera only while it shows what the canvas does not draw: text boxes,
-  // formulas and TikZ (anywhere in the note: one coming into view mid-fling is there), a
-  // selection, a box being edited (docs/native-editor.md S1).
-  rustLayoutRef.current.follow = (surface.textBlocks?.length ?? 0) > 0 || surface.latexBlocks.length > 0 || !!selection || !!editingTextId;
+  // formulas and TikZ the canvas has no picture of yet, a selection, a box being edited
+  // (docs/native-editor.md S1).
+  // Text boxes, formulas and TikZ near the view are pictures of the canvas once drawn
+  // (services/blockPictures.ts, CanvasPage `onBlocksNative`): until then the page follows.
+  const [blocksNative, setBlocksNative] = useState(false);
+  rustLayoutRef.current.follow = ((surface.textBlocks?.length ?? 0) + surface.latexBlocks.length > 0 && !blocksNative) || !!selection || !!editingTextId;
   const editingText = editingTextId ? (surface.textBlocks ?? []).find((t) => t.id === editingTextId) ?? null : null;
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
   const [zenMode, setZenMode] = useState(false);
@@ -1532,6 +1535,7 @@ export const Editor: React.FC<EditorProps> = ({ note, settings, setSettings, onS
                     onEditLatex={onEditLatex}
                     printMode={false}
                     nativeCanvas={nativeCanvasFor(note)}
+                    onBlocksNative={setBlocksNative}
                     adaptDarkPaper={adaptDarkPaper}
                     scrollRoot={scrollEl}
                   />
