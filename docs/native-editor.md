@@ -115,6 +115,11 @@ replacement has shipped and matched it.
 
 ## Decisions for the owner
 
+Decided 2026-11-30: 1 yes (ADR-011); 2 platform views (UIKit / SwiftUI, Android Views); 3
+cosmic-text, the system's fonts; 4 a hidden web view kept as the formula and TikZ renderer (KaTeX
+and TikZJax as today, pictures for the canvas); 5 storage last, in a release of its own with a
+proven rollback.
+
 1. **Replace ADR-001** for the open note: WebKit leaves the editor; it keeps library, settings,
    dialogs.
 2. **Native chrome (S4)**: platform views (UIKit / SwiftUI and Android Views / Compose: two

@@ -175,3 +175,8 @@ is placed once at rest (a touch on it meanwhile places it first).
 Consequences: handwriting notes leave WebKit out of every gesture now; notes with text or
 formulas keep ADR-008 until the canvas draws those (the next steps of S1). Page numbers and
 bookmark ribbons fade while such a note moves.
+
+Decided with it (2026-11-30, docs/native-editor.md "Decisions for the owner"): native chrome as
+platform views (UIKit / SwiftUI, Android Views), not drawn by Rust; text boxes laid out and drawn
+with cosmic-text on the system's fonts; formulas and TikZ rendered by a hidden web view kept for
+that alone (the same look as today); the move to SQLite last, alone, with a proven rollback.
