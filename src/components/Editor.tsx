@@ -370,12 +370,13 @@ export const Editor: React.FC<EditorProps> = ({ note, settings, setSettings, onS
   const [selectedBlockId, setSelectedBlockId] = useState<string | null>(null);
   const [editingTextId, setEditingTextId] = useState<string | null>(null);
   // The page follows the camera only while it shows what the canvas does not draw: text boxes,
-  // formulas and TikZ the canvas has no picture of yet, a selection, a box being edited
-  // (docs/native-editor.md S1).
+  // formulas and TikZ the canvas has no picture of yet, a box being edited (its caret and
+  // keyboard). A selection's frame, handles and glow are the page's: hidden while the view moves
+  // (as the lasso bar), placed again at rest (docs/native-editor.md S1).
   // Text boxes, formulas and TikZ near the view are pictures of the canvas once drawn
   // (services/blockPictures.ts, CanvasPage `onBlocksNative`): until then the page follows.
   const [blocksNative, setBlocksNative] = useState(false);
-  rustLayoutRef.current.follow = ((surface.textBlocks?.length ?? 0) + surface.latexBlocks.length > 0 && !blocksNative) || !!selection || !!editingTextId;
+  rustLayoutRef.current.follow = ((surface.textBlocks?.length ?? 0) + surface.latexBlocks.length > 0 && !blocksNative) || !!editingTextId;
   const editingText = editingTextId ? (surface.textBlocks ?? []).find((t) => t.id === editingTextId) ?? null : null;
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
   const [zenMode, setZenMode] = useState(false);

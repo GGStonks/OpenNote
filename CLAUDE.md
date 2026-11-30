@@ -204,7 +204,8 @@ Smoothness lives in the camera, which the DOM and the canvas share; never in one
   view rests at and placed in its z-order as a picture (`blk:` ids, turned as the block); the page
   keeps the element for touches with opacity 0 (Blocks `native`) once the canvas has decoded it,
   and follows the camera only while a block near the view has no picture (CanvasPage
-  `onBlocksNative`), a box is edited or a selection is up. A picture drawn again at a new zoom
+  `onBlocksNative`) or a box is edited (a selection's frame, handles and glow hide while the view
+  moves, as the lasso bar). A picture drawn again at a new zoom
   keeps the old one under it until decoded (`prev`: never a blank block). TikZ on dark paper (a
   CSS filter) stays the page's. Each batch logs `block-pictures` (drawn, ms, slowestMs).
   `--native --only nativeblocks [--shots <dir>]`.
