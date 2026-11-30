@@ -3097,6 +3097,11 @@ if (ONLY.has('cameracoherence')) {
       const openMs = await s.open();
       const name0 = `${String(nt.sheets.length).padStart(5)} pages`;
       console.log(`cameracoherence long note ${name0} open ${openMs.toFixed(0)} ms (formula shown), open to ink ${f2(s.openInk())} ms`);
+      // Rust's copy of the note sent whole on open (rustCore documentStart, `doc-page`).
+      // (On the session's own page: the bench's main page is not this note's.)
+      await sleep(1500);
+      const docPages = await s.p.evaluate(() => (window.__opennoteDocPage ? [window.__opennoteDocPage] : []));
+      console.log(`cameracoherence long note ${name0} Rust's copy sent whole: ${docPages.map((c) => `${c.strokes} strokes, ${c.points} points: ${(c.bytes / 1e6).toFixed(1)} MB of points made ready in ${c.encodeMs} ms on the page, ${c.ms} ms to Rust's reply through the bench's stand-in`).join('') || 'none'}`);
       for (const [name, samples, end] of pathsFor(1024, 1366).filter(([n]) => n !== 'long pinch')) {
         await s.call('viewportSet', { op: 'fitWidth' });
         await s.call('viewportSet', { op: 'scrollTo', y: 0 });

@@ -353,7 +353,56 @@ let docPending: { to: NoteDocument } | null = null;
 let docTimer: ReturnType<typeof setTimeout> | null = null;
 let docCheckWhole = false;
 const docImage = (im: ImageBlock) => ({ ...im, dataUrl: '' });
-const docPage = (p: NotePage) => ({ ...p, imageBlocks: (p.imageBlocks ?? []).map(docImage) });
+
+/**
+ * Strokes on their way to Rust: each stroke's fields without its points (read without touching
+ * `points`, which unpacks a stored stroke) and their number `n`; the points, 6 numbers each (x, y,
+ * pressure, t, alt, az; NaN when absent: storage/packedPoints.ts's layout, copied as it is from a
+ * stroke still packed), in the call's data in the order the strokes are listed.
+ */
+class DocPoints {
+  private parts: Float64Array[] = [];
+  private total = 0;
+
+  stroke(s: Stroke): Record<string, unknown> {
+    const meta: Record<string, unknown> = {};
+    for (const k of Object.keys(s)) if (k !== 'points') meta[k] = (s as unknown as Record<string, unknown>)[k];
+    const packed = Object.getOwnPropertyDescriptor(s, 'points')?.get ? packedPoints.get(s) : undefined;
+    let pts: Float64Array;
+    if (packed) pts = packed.length % PACKED_STRIDE ? packed.subarray(0, packed.length - (packed.length % PACKED_STRIDE)) : packed;
+    else {
+      const src = s.points;
+      pts = new Float64Array(src.length * 6);
+      src.forEach((q, i) => {
+        const o = i * 6;
+        pts[o] = q.x;
+        pts[o + 1] = q.y;
+        pts[o + 2] = q.pressure;
+        pts[o + 3] = q.t ?? NaN;
+        pts[o + 4] = q.alt ?? NaN;
+        pts[o + 5] = q.az ?? NaN;
+      });
+    }
+    this.parts.push(pts);
+    this.total += pts.length;
+    meta.n = pts.length / 6;
+    return meta;
+  }
+
+  page(p: NotePage): Record<string, unknown> {
+    return { ...p, strokes: p.strokes.map((s) => this.stroke(s)), imageBlocks: (p.imageBlocks ?? []).map(docImage) };
+  }
+
+  bytes(): Uint8Array {
+    const out = new Float64Array(this.total);
+    let at = 0;
+    for (const q of this.parts) {
+      out.set(q, at);
+      at += q.length;
+    }
+    return new Uint8Array(out.buffer);
+  }
+}
 
 /** The ordered edit from `prev` to `next` (by object), null when equal, 'reorder' when kept items changed order. */
 function listEdit<T extends Listed>(prev: readonly T[] | undefined, next: readonly T[] | undefined, strip?: (x: T) => unknown): ListEdit | null | 'reorder' {
@@ -389,9 +438,20 @@ export function docDigest(p: NotePage): string {
 async function docSendWhole(pages: readonly NotePage[], only: boolean): Promise<void> {
   let first = only;
   for (const p of pages) {
-    await rustCall('documentPage', { page: docPage(p), only: first });
+    const t0 = performance.now();
+    const pts = new DocPoints();
+    const meta = { page: pts.page(p), only: first };
+    const data = pts.bytes();
+    // The page's own work (its main thread): the fields and points made ready (the fields' JSON
+    // is made in rustCall).
+    const encodeMs = Math.round((performance.now() - t0) * 10) / 10;
+    await rustCall('documentPage', meta, data);
     docHeld.set(p.id, p);
     first = false;
+    // What sending a page whole costs (on open): its strokes and points, the time to the reply.
+    const cost = { strokes: p.strokes.length, points: data.length / 48, bytes: data.length, encodeMs, ms: Math.round(performance.now() - t0) };
+    crashLog.event('doc-page', cost);
+    (window as unknown as { __opennoteDocPage?: unknown }).__opennoteDocPage = cost;
   }
 }
 
@@ -399,6 +459,7 @@ async function docSendWhole(pages: readonly NotePage[], only: boolean): Promise<
 async function docSendChange(kind: DocKind, to: NoteDocument): Promise<void> {
   const edits: Record<string, unknown>[] = [];
   const whole: NotePage[] = [];
+  const pts = new DocPoints();
   for (const p of to.pages) {
     const held = docHeld.get(p.id);
     if (!held || held === p) continue;
@@ -410,14 +471,15 @@ async function docSendChange(kind: DocKind, to: NoteDocument): Promise<void> {
     }
     docHeld.set(p.id, p);
     const e: Record<string, unknown> = { pageId: p.id };
-    if (s) e.strokes = s;
+    // Added strokes as fields and points (in this order: the data follows the edits).
+    if (s && s !== 'reorder') e.strokes = { remove: s.remove, add: s.add.map(([i, x]) => [i, pts.stroke(x as Stroke)]) };
     if (l) e.latexBlocks = l;
     if (t) e.textBlocks = t;
     if (i) e.imageBlocks = i;
     if (s || l || t || i) edits.push(e);
   }
   if (edits.length || kind !== 'preview') {
-    const { meta } = await rustCall('documentChange', { kind, pages: edits });
+    const { meta } = await rustCall('documentChange', { kind, pages: edits }, pts.bytes());
     if (meta.missing) whole.push(...to.pages.filter((p) => docHeld.has(p.id)));
     if (meta.historyReset) crashLog.event('doc-history', { reset: 'silent', kind });
   }
@@ -479,7 +541,9 @@ export function documentMirror(kind: DocKind, to?: NoteDocument, push?: boolean)
     const pages = (to?.pages ?? []).filter((p) => docHeld.has(p.id));
     void docQueue(async () => {
       const digest = Object.fromEntries(pages.map((p) => [p.id, docDigest(p)]));
-      const { meta } = await rustCall('documentChange', { kind, digest, ...(docCheckWhole ? { full: pages.map(docPage) } : {}) });
+      const pts = new DocPoints();
+      const full = docCheckWhole ? pages.map((p) => pts.page(p)) : undefined;
+      const { meta } = await rustCall('documentChange', { kind, digest, ...(full ? { full } : {}) }, pts.bytes());
       pages.forEach((p) => docHeld.set(p.id, p));
       if (!meta.same || docCheckWhole) crashLog.event('doc-history', { kind, same: !!meta.same, checks: meta.checks, differ: meta.differ });
       if (meta.missing) await docSendWhole(pages, true);

@@ -14,13 +14,154 @@
 //! are done here and then checked against the page's own result (ids in order, and the whole page
 //! when the page asks): a difference resets the copy from the page and clears the history, and is
 //! reported. Until the history has proven itself, the page's stays the one that counts.
+//!
+//! Points travel and are kept packed (`DocStroke`): the stroke's other fields as JSON with its
+//! point count `n`, every point as 6 little-endian f64 (x, y, pressure, t, alt, az; NaN when
+//! absent: the layout of the app's storage, storage/packedPoints.ts) in the call's data, in the
+//! order the strokes come. A 2,000-page note as JSON was 272 MB and 1.2 s to encode on a desktop
+//! PC; kept as `Stroke`s, every point a struct. Kept packed with its bounds, a stroke is turned
+//! back into a `Stroke` only when a lasso or rectangle meets its bounds.
 
-use model::{ImageBlock, LatexBlock, NotePage, Stroke, TextBlock};
+use model::{ImageBlock, LatexBlock, NotePage, Point, Stroke, TextBlock};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+
+/// Numbers per point in the call's data (storage/packedPoints.ts `PACKED_STRIDE`).
+pub const STRIDE: usize = 6;
+/// Room around a stroke's points for the line it draws (its smoothing, a curve's overshoot) when
+/// a lasso's bounds are met against it, besides its width.
+const SELECT_PAD: f64 = 24.0;
+
+/// A stroke as kept here: its fields without points, its points packed, their bounds.
+#[derive(Clone, Debug)]
+struct DocStroke {
+    meta: Stroke,
+    pts: Arc<[f64]>,
+    bounds: [f64; 4],
+}
+
+impl PartialEq for DocStroke {
+    fn eq(&self, o: &Self) -> bool {
+        // Bit for bit (NaN is "absent" and equal to itself here).
+        self.meta == o.meta && self.pts.len() == o.pts.len() && self.pts.iter().zip(o.pts.iter()).all(|(a, b)| a.to_bits() == b.to_bits())
+    }
+}
+
+impl DocStroke {
+    fn new(mut meta: Stroke, pts: &[f64]) -> DocStroke {
+        meta.points.clear();
+        let mut b = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+        for q in pts.chunks_exact(STRIDE) {
+            if q[0].is_finite() && q[1].is_finite() {
+                b = [b[0].min(q[0]), b[1].min(q[1]), b[2].max(q[0]), b[3].max(q[1])];
+            }
+        }
+        DocStroke { meta, pts: pts.into(), bounds: b }
+    }
+
+    fn stroke(&self) -> Stroke {
+        let opt = |v: f64| v.is_finite().then_some(v);
+        let mut s = self.meta.clone();
+        s.points = self
+            .pts
+            .chunks_exact(STRIDE)
+            .map(|q| Point { x: q[0], y: q[1], pressure: q[2], t: opt(q[3]), alt: opt(q[4]), az: opt(q[5]), ..Default::default() })
+            .collect();
+        s
+    }
+
+    /// Whether the line it draws can reach into `r` (min x, min y, max x, max y).
+    fn may_meet(&self, r: [f64; 4]) -> bool {
+        let pad = self.meta.width.max(0.0) + SELECT_PAD;
+        self.bounds[0] - pad <= r[2] && self.bounds[2] + pad >= r[0] && self.bounds[1] - pad <= r[3] && self.bounds[3] + pad >= r[1]
+    }
+}
+
+/// A page as kept here.
+#[derive(Clone, Debug, PartialEq)]
+struct DocPage {
+    id: String,
+    page_number: usize,
+    strokes: Vec<DocStroke>,
+    latex: Vec<LatexBlock>,
+    text: Vec<TextBlock>,
+    image: Vec<ImageBlock>,
+}
+
+impl DocPage {
+    /// The page for crates/shapes, with only the strokes that may meet `r` (all blocks).
+    fn page_for(&self, r: [f64; 4]) -> NotePage {
+        NotePage {
+            id: self.id.clone(),
+            page_number: self.page_number,
+            strokes: self.strokes.iter().filter(|s| s.may_meet(r)).map(DocStroke::stroke).collect(),
+            latex_blocks: self.latex.clone(),
+            text_blocks: Some(self.text.clone()),
+            image_blocks: Some(self.image.clone()),
+        }
+    }
+}
+
+/// A stroke's fields as the page sends them: without points, with their number.
+#[derive(Deserialize)]
+struct StrokeMeta {
+    #[serde(flatten)]
+    s: Stroke,
+    n: usize,
+}
+
+/// A page as the page sends it (strokes without points).
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PageMeta {
+    id: String,
+    #[serde(default)]
+    page_number: usize,
+    #[serde(default)]
+    strokes: Vec<StrokeMeta>,
+    #[serde(default)]
+    latex_blocks: Vec<LatexBlock>,
+    #[serde(default)]
+    text_blocks: Option<Vec<TextBlock>>,
+    #[serde(default)]
+    image_blocks: Option<Vec<ImageBlock>>,
+}
+
+/// The call's data as f64s, taken in order by the strokes that come.
+struct Points<'a> {
+    data: &'a [u8],
+    at: usize,
+}
+
+impl<'a> Points<'a> {
+    fn take(&mut self, n: usize) -> Result<Vec<f64>, String> {
+        let bytes = n * STRIDE * 8;
+        let end = self.at + bytes;
+        let chunk = self.data.get(self.at..end).ok_or_else(|| format!("points: {} bytes short", end - self.data.len().min(end)))?;
+        self.at = end;
+        Ok(chunk.chunks_exact(8).map(|b| f64::from_le_bytes(b.try_into().unwrap_or([0; 8]))).collect())
+    }
+
+    fn stroke(&mut self, m: StrokeMeta) -> Result<DocStroke, String> {
+        let pts = self.take(m.n)?;
+        Ok(DocStroke::new(m.s, &pts))
+    }
+
+    fn page(&mut self, m: PageMeta) -> Result<DocPage, String> {
+        let strokes = m.strokes.into_iter().map(|s| self.stroke(s)).collect::<Result<Vec<_>, _>>()?;
+        Ok(DocPage {
+            id: m.id,
+            page_number: m.page_number,
+            strokes,
+            latex: m.latex_blocks,
+            text: m.text_blocks.unwrap_or_default(),
+            image: m.image_blocks.unwrap_or_default(),
+        })
+    }
+}
 
 /// The editor's (useNoteEditor.ts `HISTORY_LIMIT`).
 pub const HISTORY_LIMIT: usize = 200;
@@ -31,6 +172,11 @@ trait Item: Clone + PartialEq {
 impl Item for Stroke {
     fn id(&self) -> &str {
         &self.id
+    }
+}
+impl Item for DocStroke {
+    fn id(&self) -> &str {
+        &self.meta.id
     }
 }
 impl Item for LatexBlock {
@@ -98,11 +244,64 @@ fn replay<T: Item>(v: &mut Vec<T>, d: &Diff<T>, back: bool) -> Result<(), String
     apply_list(v, &ids, inn).map(|_| ())
 }
 
-/// Items replaced in place by a silent change (same id out and in): patched into a step.
-fn patch<T: Item>(d: &mut Diff<T>, by_id: &HashMap<String, T>) {
+/// What a silent change set on an item (by id): the fields it changed and their new values, as
+/// the editor's updater sets them on each snapshot's copy (`{ ...x, ...patch }`), the item's other
+/// fields (its place in that snapshot) kept.
+type Fields = HashMap<String, serde_json::Map<String, serde_json::Value>>;
+
+trait Patchable: Sized {
+    fn patched(&self, f: &serde_json::Map<String, serde_json::Value>) -> Option<Self>;
+}
+
+impl<T: Item + serde::Serialize + DeserializeOwned> Patchable for T {
+    fn patched(&self, f: &serde_json::Map<String, serde_json::Value>) -> Option<Self> {
+        let mut v = serde_json::to_value(self).ok()?;
+        let o = v.as_object_mut()?;
+        for (k, x) in f {
+            o.insert(k.clone(), x.clone());
+        }
+        serde_json::from_value(v).ok()
+    }
+}
+
+impl Patchable for DocStroke {
+    fn patched(&self, f: &serde_json::Map<String, serde_json::Value>) -> Option<Self> {
+        // A stroke's points never change silently (a stroke with new points is a new object).
+        Some(DocStroke { meta: self.meta.patched(f)?, ..self.clone() })
+    }
+}
+
+/// The fields a silent change set on each item it replaced in place (same id out and in).
+fn changed_fields<T: Item + serde::Serialize>(x: &Diff<T>) -> Option<Fields> {
+    let out: HashMap<&str, &T> = x.removed.iter().map(|(_, v)| (v.id(), v)).collect();
+    let inn: HashSet<&str> = x.added.iter().map(|(_, v)| v.id()).collect();
+    if out.len() != inn.len() || !inn.iter().all(|id| out.contains_key(id)) {
+        return None;
+    }
+    let mut f = Fields::new();
+    for (_, n) in &x.added {
+        let (Ok(serde_json::Value::Object(a)), Ok(serde_json::Value::Object(b))) = (serde_json::to_value(out[n.id()]), serde_json::to_value(n)) else {
+            return None;
+        };
+        let mut m = serde_json::Map::new();
+        for (k, v) in &b {
+            if a.get(k) != Some(v) {
+                m.insert(k.clone(), v.clone());
+            }
+        }
+        // A field the change removed: not a patch the editor's updaters make.
+        if a.keys().any(|k| !b.contains_key(k)) {
+            return None;
+        }
+        f.insert(n.id().to_string(), m);
+    }
+    Some(f)
+}
+
+fn patch<T: Item + Patchable>(d: &mut Diff<T>, f: &Fields) {
     for (_, x) in d.removed.iter_mut().chain(d.added.iter_mut()) {
-        if let Some(n) = by_id.get(x.id()) {
-            *x = n.clone();
+        if let Some(p) = f.get(x.id()).and_then(|m| x.patched(m)) {
+            *x = p;
         }
     }
 }
@@ -110,7 +309,7 @@ fn patch<T: Item>(d: &mut Diff<T>, by_id: &HashMap<String, T>) {
 #[derive(Clone, Debug)]
 struct Change {
     page: String,
-    strokes: Diff<Stroke>,
+    strokes: Diff<DocStroke>,
     latex: Diff<LatexBlock>,
     text: Diff<TextBlock>,
     image: Diff<ImageBlock>,
@@ -127,7 +326,7 @@ type Step = Vec<Change>;
 
 #[derive(Default)]
 struct Doc {
-    pages: HashMap<String, NotePage>,
+    pages: HashMap<String, DocPage>,
     undo: Vec<Step>,
     redo: Vec<Step>,
     /// A gesture's changes so far (begin .. end).
@@ -146,13 +345,8 @@ fn with_doc<R>(f: impl FnOnce(&mut Doc) -> R) -> R {
     f(g.get_or_insert_with(Doc::default))
 }
 
-fn list_mut<'a>(p: &'a mut NotePage) -> (&'a mut Vec<Stroke>, &'a mut Vec<LatexBlock>, &'a mut Vec<TextBlock>, &'a mut Vec<ImageBlock>) {
-    (
-        &mut p.strokes,
-        &mut p.latex_blocks,
-        p.text_blocks.get_or_insert_with(Vec::new),
-        p.image_blocks.get_or_insert_with(Vec::new),
-    )
+fn list_mut(p: &mut DocPage) -> (&mut Vec<DocStroke>, &mut Vec<LatexBlock>, &mut Vec<TextBlock>, &mut Vec<ImageBlock>) {
+    (&mut p.strokes, &mut p.latex, &mut p.text, &mut p.image)
 }
 
 fn replay_change(d: &mut Doc, c: &Change, back: bool) -> Result<(), String> {
@@ -170,7 +364,7 @@ fn replay_change(d: &mut Doc, c: &Change, back: bool) -> Result<(), String> {
 
 /// The ids of a page's four lists in order, hashed (FNV-1a over UTF-16 code units, as
 /// rustCore.ts `docDigest` computes it on the page): `count:hash` per list.
-fn digest(p: &NotePage) -> String {
+fn digest(p: &DocPage) -> String {
     fn one<'a>(ids: impl Iterator<Item = &'a str>) -> String {
         let (mut h, mut n) = (0x811c_9dc5u32, 0usize);
         for id in ids {
@@ -182,35 +376,34 @@ fn digest(p: &NotePage) -> String {
         }
         format!("{n}:{h:08x}")
     }
-    let empty_t: Vec<TextBlock> = Vec::new();
-    let empty_i: Vec<ImageBlock> = Vec::new();
     [
-        one(p.strokes.iter().map(|x| x.id.as_str())),
-        one(p.latex_blocks.iter().map(|x| x.id.as_str())),
-        one(p.text_blocks.as_ref().unwrap_or(&empty_t).iter().map(|x| x.id.as_str())),
-        one(p.image_blocks.as_ref().unwrap_or(&empty_i).iter().map(|x| x.id.as_str())),
+        one(p.strokes.iter().map(|x| x.meta.id.as_str())),
+        one(p.latex.iter().map(|x| x.id.as_str())),
+        one(p.text.iter().map(|x| x.id.as_str())),
+        one(p.image.iter().map(|x| x.id.as_str())),
     ]
     .join("|")
 }
 
 #[derive(Deserialize)]
 struct PageReq {
-    page: NotePage,
+    page: PageMeta,
     /// Pages of other notes go (one note is open at a time), and the history with them.
     #[serde(default)]
     only: bool,
 }
 
-/// `documentPage`: a page as it is now (on open, or when the copy lost track): the history is
-/// cleared (its steps no longer apply).
-pub fn document_page(meta: &str) -> Result<(String, Vec<u8>), String> {
+/// `documentPage`: a page as it is now (on open, or when the copy lost track), its points in the
+/// data: the history is cleared (its steps no longer apply).
+pub fn document_page(meta: &str, data: &[u8]) -> Result<(String, Vec<u8>), String> {
     let r: PageReq = serde_json::from_str(meta).map_err(|e| format!("documentPage: {e}"))?;
-    let n = r.page.strokes.len();
+    let page = Points { data, at: 0 }.page(r.page)?;
+    let n = page.strokes.len();
     with_doc(|d| {
         if r.only {
             d.pages.clear();
         }
-        d.pages.insert(r.page.id.clone(), r.page);
+        d.pages.insert(page.id.clone(), page);
         d.undo.clear();
         d.redo.clear();
         d.gesture = None;
@@ -232,7 +425,7 @@ struct ListEdit<T> {
 #[serde(rename_all = "camelCase")]
 struct PageEdit {
     page_id: String,
-    strokes: Option<ListEdit<Stroke>>,
+    strokes: Option<ListEdit<StrokeMeta>>,
     latex_blocks: Option<ListEdit<LatexBlock>>,
     text_blocks: Option<ListEdit<TextBlock>>,
     image_blocks: Option<ListEdit<ImageBlock>>,
@@ -247,20 +440,22 @@ struct ChangeReq {
     /// After undo / redo: the page's own result, ids in order (`digest`) and, when checked whole,
     /// the pages themselves.
     digest: Option<HashMap<String, String>>,
-    full: Option<Vec<NotePage>>,
+    full: Option<Vec<PageMeta>>,
     /// `end`: whether the editor made the gesture an undo step (it changed the document, also
     /// where no page held here changed).
     push: Option<bool>,
 }
 
-fn edit_page(d: &mut Doc, e: &PageEdit) -> Result<Change, String> {
+fn edit_page(d: &mut Doc, e: PageEdit, pts: &mut Points) -> Result<Change, String> {
+    // The added strokes' points, in the order they come (also for an edit that fails after).
+    let (remove, add) = match e.strokes {
+        Some(x) => (x.remove, x.add.into_iter().map(|(i, m)| pts.stroke(m).map(|s| (i, s))).collect::<Result<Vec<_>, _>>()?),
+        None => (Vec::new(), Vec::new()),
+    };
     let p = d.pages.get_mut(&e.page_id).ok_or("missing")?;
     let (s, l, t, i) = list_mut(p);
     let (mut s2, mut l2, mut t2, mut i2) = (s.clone(), l.clone(), t.clone(), i.clone());
-    let strokes = match &e.strokes {
-        Some(x) => apply_list(&mut s2, &x.remove, &x.add)?,
-        None => Diff::default(),
-    };
+    let strokes = apply_list(&mut s2, &remove, &add)?;
     let latex = match &e.latex_blocks {
         Some(x) => apply_list(&mut l2, &x.remove, &x.add)?,
         None => Diff::default(),
@@ -281,12 +476,16 @@ fn edit_page(d: &mut Doc, e: &PageEdit) -> Result<Change, String> {
 /// editor patches its undo snapshots and its gesture base, not its redo ones). A silent change
 /// that adds or removes items cannot be patched in: the history is cleared (`reset`).
 fn patch_history(d: &mut Doc, c: &Change) -> bool {
-    fn replaced<T: Item>(x: &Diff<T>) -> Option<HashMap<String, T>> {
-        let out: HashSet<&str> = x.removed.iter().map(|(_, v)| v.id()).collect();
-        let inn: HashSet<&str> = x.added.iter().map(|(_, v)| v.id()).collect();
-        (out == inn).then(|| x.added.iter().map(|(_, v)| (v.id().to_string(), v.clone())).collect())
-    }
-    let (Some(s), Some(l), Some(t), Some(i)) = (replaced(&c.strokes), replaced(&c.latex), replaced(&c.text), replaced(&c.image)) else {
+    // A stroke's fields (its points kept: a stroke with other points is a new stroke).
+    let strokes = {
+        let as_meta = |x: &Diff<DocStroke>| Diff {
+            removed: x.removed.iter().map(|(i, s)| (*i, s.meta.clone())).collect(),
+            added: x.added.iter().map(|(i, s)| (*i, s.meta.clone())).collect(),
+        };
+        let same_points = c.strokes.added.iter().all(|(_, n)| c.strokes.removed.iter().any(|(_, o)| o.meta.id == n.meta.id && o.pts == n.pts));
+        changed_fields(&as_meta(&c.strokes)).filter(|_| same_points)
+    };
+    let (Some(s), Some(l), Some(t), Some(i)) = (strokes, changed_fields(&c.latex), changed_fields(&c.text), changed_fields(&c.image)) else {
         return false;
     };
     for step in d.undo.iter_mut().chain(d.gesture.iter_mut()) {
@@ -308,11 +507,13 @@ fn push_undo(d: &mut Doc, step: Step) {
     d.redo.clear();
 }
 
-/// `documentChange`: one change of the editor, with its kind. Replies `{"missing": true}` when
-/// the copy cannot follow (a page not held, an edit that does not fit): the page then sends it
-/// whole (`documentPage`). After undo / redo: `{"same": bool}`, the copy reset when not.
-pub fn document_change(meta: &str) -> Result<(String, Vec<u8>), String> {
+/// `documentChange`: one change of the editor, with its kind; the added strokes' points (or,
+/// after undo / redo, the whole pages' given in `full`) in the data. Replies `{"missing": true}`
+/// when the copy cannot follow (a page not held, an edit that does not fit): the page then sends
+/// it whole (`documentPage`). After undo / redo: `{"same": bool}`, the copy reset when not.
+pub fn document_change(meta: &str, data: &[u8]) -> Result<(String, Vec<u8>), String> {
     let r: ChangeReq = serde_json::from_str(meta).map_err(|e| format!("documentChange: {e}"))?;
+    let mut pts = Points { data, at: 0 };
     let out = with_doc(|d| {
         match r.kind.as_str() {
             "begin" => {
@@ -348,8 +549,11 @@ pub fn document_change(meta: &str) -> Result<(String, Vec<u8>), String> {
                 if let Some(want) = &r.digest {
                     ok &= want.iter().all(|(id, h)| d.pages.get(id).is_some_and(|p| &digest(p) == h));
                 }
-                if let Some(full) = &r.full {
-                    ok &= full.iter().all(|p| d.pages.get(&p.id) == Some(p));
+                if let Some(full) = r.full {
+                    for m in full {
+                        let page = pts.page(m);
+                        ok &= page.is_ok_and(|p| d.pages.get(&p.id) == Some(&p));
+                    }
                     d.whole += 1;
                 }
                 d.checks += 1;
@@ -366,12 +570,13 @@ pub fn document_change(meta: &str) -> Result<(String, Vec<u8>), String> {
             _ => {}
         }
         let mut changes = Vec::new();
-        for e in &r.pages {
-            match edit_page(d, e) {
+        for e in r.pages {
+            let id = e.page_id.clone();
+            match edit_page(d, e, &mut pts) {
                 Ok(c) if !c.is_empty() => changes.push(c),
                 Ok(_) => {}
                 Err(err) => {
-                    d.pages.remove(&e.page_id);
+                    d.pages.remove(&id);
                     d.undo.clear();
                     d.redo.clear();
                     d.gesture = None;
@@ -424,11 +629,13 @@ pub fn document_select(meta: &str) -> Result<(String, Vec<u8>), String> {
         if r.strokes.is_some_and(|n| n != p.strokes.len()) {
             return json!({ "stale": true, "strokes": p.strokes.len() });
         }
+        // Only the strokes whose bounds the lasso's (or the rectangle's) meet become strokes.
         let sel = if let Some(l) = &r.lasso {
             let pts: Vec<nib::geometry::XY> = l.iter().map(|q| nib::geometry::XY { x: q[0], y: q[1] }).collect();
-            shapes::selection::lasso_select_page(&pts, p)
+            let b = pts.iter().fold([f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY], |b, q| [b[0].min(q.x), b[1].min(q.y), b[2].max(q.x), b[3].max(q.y)]);
+            shapes::selection::lasso_select_page(&pts, &p.page_for(b))
         } else if let Some(rect) = r.rect {
-            shapes::selection::rect_select_page(rect, p)
+            shapes::selection::rect_select_page(rect, &p.page_for([rect.min_x, rect.min_y, rect.max_x, rect.max_y]))
         } else {
             return json!({ "error": "no lasso or rect" });
         };
@@ -457,111 +664,150 @@ mod tests {
     use serde_json::Value;
 
     static LOCK: Mutex<()> = Mutex::new(());
-
-    fn stroke(id: &str, x0: f64, y: f64) -> Value {
-        json!({ "id": id, "tool": "pen", "color": "#000", "width": 2, "opacity": 1, "createdAt": 1,
-            "points": (0..10).map(|i| json!({ "x": x0 + i as f64 * 5.0, "y": y, "pressure": 0.5, "t": i })).collect::<Vec<_>>() })
+    fn lock() -> std::sync::MutexGuard<'static, ()> {
+        LOCK.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn call(f: fn(&str) -> Result<(String, Vec<u8>), String>, v: Value) -> Value {
-        serde_json::from_str(&f(&v.to_string()).unwrap().0).unwrap()
+    /// A stroke as the page sends it: fields with `n`, and its points (10, along x at y).
+    fn stroke(id: &str, x0: f64, y: f64) -> (Value, Vec<f64>) {
+        let meta = json!({ "id": id, "tool": "pen", "color": "#000", "width": 2, "opacity": 1, "createdAt": 1, "n": 10 });
+        let pts = (0..10).flat_map(|i| [x0 + i as f64 * 5.0, y, 0.5, i as f64, f64::NAN, f64::NAN]).collect();
+        (meta, pts)
+    }
+
+    fn bytes(pts: &[f64]) -> Vec<u8> {
+        pts.iter().flat_map(|v| v.to_le_bytes()).collect()
+    }
+
+    fn call(f: fn(&str, &[u8]) -> Result<(String, Vec<u8>), String>, v: Value, data: &[f64]) -> Value {
+        serde_json::from_str(&f(&v.to_string(), &bytes(data)).unwrap().0).unwrap()
+    }
+
+    fn select(v: Value) -> Value {
+        serde_json::from_str(&document_select(&v.to_string()).unwrap().0).unwrap()
+    }
+
+    fn status() -> Value {
+        serde_json::from_str(&document_status("{}").unwrap().0).unwrap()
     }
 
     fn ids() -> Vec<String> {
-        with_doc(|d| d.pages["p"].strokes.iter().map(|s| s.id.clone()).collect())
+        with_doc(|d| d.pages["p"].strokes.iter().map(|s| s.meta.id.clone()).collect())
     }
 
-    fn change(kind: &str, remove: Value, add: Value) -> Value {
-        call(document_change, json!({ "kind": kind, "pages": [{ "pageId": "p", "strokes": { "remove": remove, "add": add } }] }))
+    /// A change of strokes: `remove` [[index, id]], `add` (index, stroke).
+    fn change(kind: &str, remove: Value, add: Vec<(usize, (Value, Vec<f64>))>) -> Value {
+        let pts: Vec<f64> = add.iter().flat_map(|(_, (_, p))| p.clone()).collect();
+        let add: Vec<Value> = add.into_iter().map(|(i, (m, _))| json!([i, m])).collect();
+        call(document_change, json!({ "kind": kind, "pages": [{ "pageId": "p", "strokes": { "remove": remove, "add": add } }] }), &pts)
     }
 
-    fn setup() {
-        let page = json!({ "id": "p", "pageNumber": 1, "strokes": [stroke("a", 10.0, 10.0), stroke("b", 10.0, 200.0), stroke("c", 10.0, 400.0)], "latexBlocks": [] });
-        call(document_page, json!({ "page": page, "only": true }));
+    fn kind(k: &str) -> Value {
+        call(document_change, json!({ "kind": k }), &[])
+    }
+
+    fn setup(strokes: Vec<(Value, Vec<f64>)>, extra: Value) {
+        let pts: Vec<f64> = strokes.iter().flat_map(|(_, p)| p.clone()).collect();
+        let mut page = json!({ "id": "p", "pageNumber": 1, "strokes": strokes.iter().map(|(m, _)| m.clone()).collect::<Vec<_>>(), "latexBlocks": [] });
+        if let Value::Object(e) = extra {
+            page.as_object_mut().unwrap().extend(e);
+        }
+        call(document_page, json!({ "page": page, "only": true }), &pts);
+    }
+
+    fn abc() {
+        setup(vec![stroke("a", 10.0, 10.0), stroke("b", 10.0, 200.0), stroke("c", 10.0, 400.0)], json!({}));
     }
 
     #[test]
     fn edits_keep_the_order_and_the_lasso_answers_from_the_copy() {
-        let _g = LOCK.lock().unwrap();
-        setup();
+        let _g = lock();
+        abc();
         // b erased, d written: in their places.
-        change("commit", json!([[1, "b"]]), json!([[2, stroke("d", 20.0, 30.0)]]));
+        change("commit", json!([[1, "b"]]), vec![(2, stroke("d", 20.0, 30.0))]);
         assert_eq!(ids(), ["a", "c", "d"]);
         let around_top = [[0.0, 0.0], [100.0, 0.0], [100.0, 50.0], [0.0, 50.0]];
-        let sel = call(document_select, json!({ "pageId": "p", "lasso": around_top, "strokes": 3 }));
+        let sel = select(json!({ "pageId": "p", "lasso": around_top, "strokes": 3 }));
         assert_eq!(sel["strokeIds"], json!(["a", "d"]));
+        // A stroke far from the lasso is not even turned back into a stroke; the rectangle too.
+        let sel = select(json!({ "pageId": "p", "rect": { "minX": 0, "minY": 390, "maxX": 100, "maxY": 410 } }));
+        assert_eq!(sel["strokeIds"], json!(["c"]));
+        // Its points come back bit for bit (absent t / alt / az included).
+        with_doc(|d| {
+            let s = d.pages["p"].strokes[0].stroke();
+            assert_eq!((s.points.len(), s.points[3].x, s.points[3].t, s.points[3].alt), (10, 25.0, Some(3.0), None));
+        });
         // An edit that does not fit (b is gone): the page must send it whole.
-        let r = change("commit", json!([[1, "b"]]), json!([]));
+        let r = change("commit", json!([[1, "b"]]), vec![]);
         assert_eq!(r["missing"], json!(true));
+        // Points short of what the strokes announce: refused.
+        let short = document_page(&json!({ "page": { "id": "q", "strokes": [stroke("z", 0.0, 0.0).0] } }).to_string(), &bytes(&[1.0; 6]));
+        assert!(short.is_err());
     }
 
     #[test]
     fn undo_and_redo_follow_the_editor_and_are_checked() {
-        let _g = LOCK.lock().unwrap();
-        setup();
-        change("commit", json!([]), json!([[3, stroke("d", 0.0, 0.0)]]));
+        let _g = lock();
+        abc();
+        change("commit", json!([]), vec![(3, stroke("d", 0.0, 0.0))]);
         // A gesture erasing a and c over two previews: one step.
-        call(document_change, json!({ "kind": "begin" }));
-        change("preview", json!([[0, "a"]]), json!([]));
-        change("preview", json!([[1, "c"]]), json!([]));
-        call(document_change, json!({ "kind": "end" }));
+        kind("begin");
+        change("preview", json!([[0, "a"]]), vec![]);
+        change("preview", json!([[1, "c"]]), vec![]);
+        kind("end");
         assert_eq!(ids(), ["b", "d"]);
-        // A preview outside a gesture and a cancelled gesture leave no step.
-        call(document_change, json!({ "kind": "begin" }));
-        change("preview", json!([[0, "b"]]), json!([]));
-        change("cancel", json!([]), json!([[0, stroke("b", 10.0, 200.0)]]));
-        let st = call(document_status, json!({}));
-        assert_eq!(st["undo"], json!(2));
-        // Undo the gesture: a and c back in their places; the page's digest agrees.
-        let want = with_doc(|d| {
+        // A cancelled gesture leaves no step.
+        kind("begin");
+        change("preview", json!([[0, "b"]]), vec![]);
+        change("cancel", json!([]), vec![(0, stroke("b", 10.0, 200.0))]);
+        assert_eq!(status()["undo"], json!(2));
+        // Undo the gesture: a and c back in their places; the page's result, whole, agrees.
+        let want = [stroke("a", 10.0, 10.0), stroke("b", 10.0, 200.0), stroke("c", 10.0, 400.0), stroke("d", 0.0, 0.0)];
+        let pts: Vec<f64> = want.iter().flat_map(|(_, p)| p.clone()).collect();
+        let full = json!([{ "id": "p", "pageNumber": 1, "strokes": want.iter().map(|(m, _)| m.clone()).collect::<Vec<_>>(), "latexBlocks": [], "textBlocks": [], "imageBlocks": [] }]);
+        let dg = with_doc(|d| {
             let mut p = d.pages["p"].clone();
-            p.strokes = vec![
-                serde_json::from_value(stroke("a", 10.0, 10.0)).unwrap(),
-                serde_json::from_value(stroke("b", 10.0, 200.0)).unwrap(),
-                serde_json::from_value(stroke("c", 10.0, 400.0)).unwrap(),
-                serde_json::from_value(stroke("d", 0.0, 0.0)).unwrap(),
-            ];
-            p
+            p.strokes = want.iter().map(|(m, q)| DocStroke::new(serde_json::from_value::<StrokeMeta>(m.clone()).unwrap().s, q)).collect();
+            digest(&p)
         });
-        let r = call(document_change, json!({ "kind": "undo", "digest": { "p": digest(&want) }, "full": [want] }));
+        let r = call(document_change, json!({ "kind": "undo", "digest": { "p": dg }, "full": full }), &pts);
         assert_eq!(r["same"], json!(true), "{r}");
         assert_eq!(ids(), ["a", "b", "c", "d"]);
-        let r = call(document_change, json!({ "kind": "undo" }));
-        assert_eq!(r["same"], json!(true));
+        assert_eq!(kind("undo")["same"], json!(true));
         assert_eq!(ids(), ["a", "b", "c"]);
-        call(document_change, json!({ "kind": "redo" }));
-        call(document_change, json!({ "kind": "redo" }));
+        kind("redo");
+        kind("redo");
         assert_eq!(ids(), ["b", "d"]);
-        // A new commit clears redo.
-        call(document_change, json!({ "kind": "undo" }));
-        change("commit", json!([]), json!([[4, stroke("e", 0.0, 0.0)]]));
-        assert_eq!(call(document_status, json!({}))["redo"], json!(0));
+        // A new commit clears redo; a commit no held page shows is a step too.
+        kind("undo");
+        change("commit", json!([]), vec![]);
+        assert_eq!(status()["redo"], json!(0));
+        // The editor's stack then: d's commit, the empty one (the gesture went with redo).
+        assert_eq!(status()["undo"], json!(2));
         // The page's result differs: the copy is reset and the difference counted.
-        let r = call(document_change, json!({ "kind": "undo", "digest": { "p": "0:00000000|0:811c9dc5|0:811c9dc5|0:811c9dc5" } }));
+        let r = call(document_change, json!({ "kind": "undo", "digest": { "p": "0:00000000|0:811c9dc5|0:811c9dc5|0:811c9dc5" } }), &[]);
         assert_eq!(r["same"], json!(false));
         assert_eq!(r["missing"], json!(true));
     }
 
     #[test]
     fn a_silent_change_is_patched_into_the_undo_steps() {
-        let _g = LOCK.lock().unwrap();
-        setup();
-        let page = json!({ "id": "p", "pageNumber": 1, "strokes": [], "latexBlocks": [{ "id": "f", "x": 0, "y": 0, "width": 10, "height": 10, "latexCode": "x", "createdAt": 1 }] });
-        call(document_page, json!({ "page": page, "only": true }));
+        let _g = lock();
+        setup(vec![], json!({ "latexBlocks": [{ "id": "f", "x": 0, "y": 0, "width": 10, "height": 10, "latexCode": "x", "createdAt": 1 }] }));
         // The formula moved (a commit), then its measured size (silent): undoing the move brings it
         // back to its place with the measured size, as the editor's patched snapshot does.
         let moved = json!({ "id": "f", "x": 50, "y": 0, "width": 10, "height": 10, "latexCode": "x", "createdAt": 1 });
-        call(document_change, json!({ "kind": "commit", "pages": [{ "pageId": "p", "latexBlocks": { "remove": [[0, "f"]], "add": [[0, moved]] } }] }));
+        call(document_change, json!({ "kind": "commit", "pages": [{ "pageId": "p", "latexBlocks": { "remove": [[0, "f"]], "add": [[0, moved]] } }] }), &[]);
         let measured = json!({ "id": "f", "x": 50, "y": 0, "width": 42, "height": 17, "latexCode": "x", "createdAt": 1 });
-        let r = call(document_change, json!({ "kind": "silent", "pages": [{ "pageId": "p", "latexBlocks": { "remove": [[0, "f"]], "add": [[0, measured]] } }] }));
+        let r = call(document_change, json!({ "kind": "silent", "pages": [{ "pageId": "p", "latexBlocks": { "remove": [[0, "f"]], "add": [[0, measured]] } }] }), &[]);
         assert!(r.get("historyReset").is_none(), "{r}");
-        call(document_change, json!({ "kind": "undo" }));
+        kind("undo");
         with_doc(|d| {
-            let f = &d.pages["p"].latex_blocks[0];
-            assert_eq!((f.x, f.width), (50.0, 42.0));
+            let f = &d.pages["p"].latex[0];
+            assert_eq!((f.x, f.width), (0.0, 42.0));
         });
         // A silent change that adds an item cannot be patched in: the history goes.
-        let r = change("silent", json!([]), json!([[0, stroke("t", 0.0, 0.0)]]));
+        let r = change("silent", json!([]), vec![(0, stroke("t", 0.0, 0.0))]);
         assert_eq!(r["historyReset"], json!(true));
     }
 }

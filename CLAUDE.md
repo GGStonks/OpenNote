@@ -219,7 +219,12 @@ Smoothness lives in the camera, which the DOM and the canvas share; never in one
   preview, end, cancel, silent, undo, redo; CanvasPage `documentStart` when the note opens in the
   native canvas), each page whole once, then ordered edits of its four lists (items removed at
   their old indices, added at their new ones, by object; a reorder sends the page whole; pictures
-  without pixels; a gesture's previews coalesced). Rust's history follows the editor's rules (a
+  without pixels; a gesture's previews coalesced). Points travel and are kept packed (6 f64 per
+  point in the call's data, storage/packedPoints.ts's layout, copied as it is from a stroke still
+  packed; the fields as JSON with `n`): as JSON a 2,000-page note was 272 MB and 1.2 s to encode
+  on this PC; packed, the bench's 2,000-page note (16,000 strokes) is made ready in 17 ms
+  (`doc-page`, `--native --only cameracoherence --big 2000`). Rust keeps each stroke packed with
+  its bounds (48 bytes a point) and turns into `Stroke`s only those a lasso's bounds meet. Rust's history follows the editor's rules (a
   step per commit, even one no held page shows; a gesture one step; silent sizes patched into the
   undo steps as the editor patches its snapshots), and after each undo / redo Rust's result is
   checked against the page's (ids in order; whole with `opennote_doc_check`): a difference resets
