@@ -78,7 +78,8 @@ const out = await page.evaluate(async ({ faces, families, spanFamilies, ids }) =
     const cs = getComputedStyle(paras[0] ?? box);
     // Per paragraph: where lines start, and each line's width (its characters' extent, spaces
     // at its end left out), in CSS px of the box (unscaled by the view's zoom).
-    const scale = box.getBoundingClientRect().width / box.offsetWidth || 1;
+    // The view's zoom: the box's drawn width over its exact one (offsetWidth rounds).
+    const scale = box.getBoundingClientRect().width / parseFloat(getComputedStyle(box).width) || 1;
     const widths = [];
     const lines = paras.map((p) => {
       const starts = [0];
@@ -111,7 +112,10 @@ const out = await page.evaluate(async ({ faces, families, spanFamilies, ids }) =
       return starts;
     });
     const fs = parseFloat(cs.fontSize);
-    return { id, family: families[id], markers: paras.map((p) => p.dataset.marker ?? ''), width: paras[0] ? parseFloat(getComputedStyle(paras[0].parentElement).width) : 0, // exact (clientWidth rounds: a 137.5 px box read 138)
+    // Each paragraph's height and the box's content (CSS px of the box).
+    const heights = paras.map((p) => p.getBoundingClientRect().height / scale);
+    const height = (paras[0]?.parentElement.getBoundingClientRect().height ?? 0) / scale;
+    return { id, family: families[id], heights, height, markers: paras.map((p) => p.dataset.marker ?? ''), width: paras[0] ? parseFloat(getComputedStyle(paras[0].parentElement).width) : 0, // exact (clientWidth rounds: a 137.5 px box read 138)
       fontSize: fs, lineHeight: parseFloat(cs.lineHeight) / fs, weight: Number(cs.fontWeight) || 400, italic: cs.fontStyle !== 'normal', lines, widths };
   });
 }, { faces, families: input.families, spanFamilies: input.spanFamilies ?? {}, ids });

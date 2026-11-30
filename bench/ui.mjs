@@ -3974,6 +3974,17 @@ if (ONLY.has('textlayout')) {
       m.lines.forEach((pl, j) => { lines += pl.length; const rl = r.lines[j] ?? []; lineSame += pl.filter((x, q) => rl[q] === x).length; });
     });
     console.log(`textlayout ${engine} ${got.version}: ${same} of ${got.boxes.length} boxes laid out by Rust exactly as the page, ${lineSame} of ${lines} line starts the same`);
+    // Heights (S3 step 2): each paragraph's and the box's, where the lines are the same.
+    let hBoxes = 0, hSame = 0, hMax = 0, hWorst = null;
+    got.boxes.forEach((m, i) => {
+      const r = laid[i];
+      if (JSON.stringify(r.lines) !== JSON.stringify(m.lines) || !m.heights) return;
+      hBoxes++;
+      const d = Math.max(Math.abs(r.height - m.height), ...m.heights.map((h, j) => Math.abs((r.heights[j] ?? 0) - h)));
+      if (d <= 0.05) hSame++;
+      if (d > hMax) { hMax = d; hWorst = { i, rich: i >= 308, page: m.heights.map((x) => +x.toFixed(3)), rust: r.heights.map((x) => +x.toFixed(3)), size: m.fontSize, lh: m.lineHeight, family: m.family, paras: textBlocks[i].paras, spans: textBlocks[i].spans?.length ?? 0 }; }
+    });
+    console.log(`textlayout ${engine}   heights: ${hSame} of ${hBoxes} boxes within 0.05 px (paragraphs and box), largest difference ${hMax.toFixed(3)} px${hWorst ? ` ${JSON.stringify(hWorst)}` : ''}`);
     for (const [name, f] of Object.entries(byFamily)) console.log(`textlayout   ${name.padEnd(18)} ${f.same}/${f.boxes}${f.found ? '' : '  (Rust used another font)'}`);
     const byText = {};
     for (const d of differ) byText[d.text] = (byText[d.text] ?? 0) + 1;

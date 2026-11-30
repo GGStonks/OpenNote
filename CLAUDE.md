@@ -253,7 +253,12 @@ Smoothness lives in the camera, which the DOM and the canvas share; never in one
   (its width, at least 1 em, a checkbox 1.1 em, + 0.45 em) and, an atomic inline, may be broken
   after: when the first word does not fit beside it the marker stands alone (`markerAlone`).
   `--only textlayout`: 508 boxes (200 rich, seeded): WebKit 508 / 508; Chromium 507 (one line of
-  math signs Chromium measures narrower than WebKit and Rust).
+  math signs Chromium measures narrower than WebKit and Rust). Heights as WebKit computes them:
+  each line as tall as its inline boxes around their baseline, each box from its run's first font
+  (a fallback glyph does not make the line taller), in 1/64 px (`LayoutUnit`: the line height
+  truncated to it, ascent and descent rounded to whole px, half the leading truncated); the
+  paragraph's min-height and a checkbox's 0.18 em on the same grid: 508 of 508 boxes, every
+  paragraph and the box, 0.000 px off.
 - Three fingers or more (a palm, the three-finger redo tap, the system's gestures) leave the
   content still: no pan, no glide (crates/viewport `moved` and useViewport's onMove alike;
   `three_fingers_or_more_leave_the_page_still`). A gesture whose camera moved less than

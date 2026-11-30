@@ -110,8 +110,9 @@ replacement has shipped and matched it.
      with the same font files): cosmic-text shapes, WebKit's line-breaking procedure breaks.
   2. (lines in) Styled words (spans: weight, slant, size, typeface), lists and their markers,
      checkboxes, alignment: 508 of 508 boxes (200 rich) line for line as WebKit, markers as the
-     page numbers them. Still to do: the box's height (line boxes with mixed sizes, a checkbox
-     list's padding, a marker alone on its line), padding and background.
+     page numbers them; every paragraph's height and the box's as WebKit's to the 1/64 px
+     (mixed sizes, checkboxes, a marker alone on its line). Padding and background come with
+     the drawing.
   3. The devices' fonts: the system's (iOS: CoreText's font files; Android: /system/fonts) given
      to Rust as the page's font stacks resolve them; checked on the devices.
   4. Drawn by the canvas (glyphs rasterised by swash into its atlas) in place of the pictures of

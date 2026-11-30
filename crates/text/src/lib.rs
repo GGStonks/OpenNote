@@ -99,6 +99,12 @@ pub struct Laid {
     /// Each line's width, its hanging spaces left out (CSS px): to tell a rule from a measure
     /// when a line breaks elsewhere than the page's.
     pub widths: Vec<Vec<f32>>,
+    /// Each paragraph's height and the box's (its paragraphs', CSS px): each line as tall as the
+    /// inline boxes on it stand around their common baseline (each its font's ascent and descent
+    /// with half its leading above and below: the line height a factor of its size), the
+    /// paragraph's own (its strut) among them; a checkbox paragraph 0.18 em more above and below.
+    pub heights: Vec<f32>,
+    pub height: f32,
 }
 
 /// The system's fonts, loaded once (scanning them takes a while).
@@ -300,6 +306,43 @@ fn break_lines(p: &str, width: f32, first_less: f32, x_at: &dyn Fn(usize) -> f32
     Broken { starts, widths, marker_alone }
 }
 
+/// A shaped glyph: where its text starts (bytes), its x and right edge, its font, size, weight.
+type Glyph = (usize, f32, f32, cosmic_text::fontdb::ID, f32, Weight);
+
+/// The extent of an inline box of `font` at `size` around the baseline (above, below: CSS px):
+/// its ascent and descent, half its leading (line height `lh` x size, less both) on each side.
+///
+/// In WebKit's units, as it lays lines out: lengths in 1/64 px (`LayoutUnit`), the line height
+/// truncated to them, the font's ascent and descent rounded to whole px (`FontMetrics::ascent`),
+/// half the leading the rest divided (truncated); the box's bottom what the line height leaves.
+fn inline_extent(fs: &mut FontSystem, font: cosmic_text::fontdb::ID, weight: Weight, size: f32, lh: f32) -> (f32, f32) {
+    let lu = |px: f32| (px * 64.0).floor() as i64;
+    let line = lu(lh * size);
+    let Some(f) = fs.get_font(font, weight) else {
+        return ((line / 2) as f32 / 64.0, (line - line / 2) as f32 / 64.0);
+    };
+    let m = f.metrics();
+    let upem = f32::from(m.units_per_em.max(1));
+    let (a, d) = ((m.ascent * size / upem).round() as i64 * 64, (-m.descent * size / upem).round() as i64 * 64);
+    let half = (line - (a + d)) / 2;
+    let up = a + half;
+    (up as f32 / 64.0, (line - up) as f32 / 64.0)
+}
+
+/// The first font a run's style finds (its family, weight and slant): its inline box's metrics.
+fn primary_font(fs: &mut FontSystem, attrs: &Attrs, cache: &mut Vec<(String, (cosmic_text::fontdb::ID, Weight))>) -> Option<(cosmic_text::fontdb::ID, Weight)> {
+    let key = format!("{:?}|{:?}|{:?}", attrs.family, attrs.weight, attrs.style);
+    if let Some((_, f)) = cache.iter().find(|(k, _)| *k == key) {
+        return Some(*f);
+    }
+    let mut buf = Buffer::new(fs, Metrics::new(16.0, 16.0));
+    buf.set_text("x", attrs, Shaping::Advanced, None);
+    buf.shape_until_scroll(fs, false);
+    let f = buf.layout_runs().next().and_then(|r| r.glyphs.first().map(|g| (g.font_id, g.font_weight)))?;
+    cache.push((key, f));
+    Some(f)
+}
+
 /// UTF-16 offset to byte offset in `s` (clamped).
 fn byte_offset(s: &str, u16: usize) -> usize {
     let mut n = 0;
@@ -324,16 +367,16 @@ pub fn lay_out(b: &BoxText) -> Laid {
     let paras: Vec<ParaStyle> = (0..n_paras).map(|i| b.paras.get(i).cloned().unwrap_or_default()).collect();
     let markers = list_markers(&paras);
     // Shapes one line's text in runs (no wrapping): each glyph's (start, x, x + w).
-    let shape = |fs: &mut FontSystem, runs: &[(&str, Attrs)], font: &mut String| -> (Vec<(usize, f32, f32)>, f32) {
+    let shape = |fs: &mut FontSystem, runs: &[(&str, Attrs)], font: &mut String| -> (Vec<Glyph>, f32) {
         let mut buf = Buffer::new(fs, metrics);
         buf.set_wrap(Wrap::None);
         buf.set_size(None, None);
         buf.set_rich_text(runs.iter().map(|(t, a)| (*t, a.clone())), &base, Shaping::Advanced, None);
         buf.shape_until_scroll(fs, false);
-        let mut glyphs: Vec<(usize, f32, f32)> = Vec::new();
+        let mut glyphs: Vec<Glyph> = Vec::new();
         for run in buf.layout_runs() {
             for g in run.glyphs.iter() {
-                glyphs.push((g.start, g.x, g.x + g.w));
+                glyphs.push((g.start, g.x, g.x + g.w, g.font_id, g.font_size, g.font_weight));
                 if font.is_empty() {
                     if let Some(face) = fs.db().face(g.font_id) {
                         *font = face.families.first().map(|f| f.0.clone()).unwrap_or_default();
@@ -348,6 +391,9 @@ pub fn lay_out(b: &BoxText) -> Laid {
     let mut lines = Vec::new();
     let mut widths = Vec::new();
     let mut marker_alone = Vec::new();
+    let mut heights = Vec::new();
+    let mut strut_font: Option<Option<(cosmic_text::fontdb::ID, Weight)>> = None;
+    let mut primaries = Vec::new();
     let mut font = String::new();
     let mut at16 = 0usize;
     for (i, p) in b.text.split('\n').enumerate() {
@@ -363,11 +409,15 @@ pub fn lay_out(b: &BoxText) -> Laid {
         }
         cuts.sort_unstable();
         cuts.dedup();
+        // Each run's size when it lies in a span (an inline element of its own), None in the
+        // paragraph's own text (its strut stands for it).
+        let mut run_sizes: Vec<Option<f32>> = Vec::new();
         let runs: Vec<(&str, Attrs)> = cuts
             .windows(2)
             .map(|w| {
                 let mid16 = at16 + utf16_offset(p, w[0]);
                 let mut a = base.clone();
+                let mut size = None;
                 // Later spans over earlier ones (the page nests them in their order).
                 for sp in b.spans.iter().filter(|sp| sp.start <= mid16 && mid16 < sp.end) {
                     if let Some(bold) = sp.bold {
@@ -379,10 +429,12 @@ pub fn lay_out(b: &BoxText) -> Laid {
                     if let Some(z) = sp.size {
                         a = a.metrics(Metrics::new(z, z * b.line_height));
                     }
+                    size = Some(sp.size.unwrap_or(size.unwrap_or(b.font_size)));
                     if let Some(f) = &sp.family {
                         a = a.family(Family::Name(f));
                     }
                 }
+                run_sizes.push(size);
                 (&p[w[0]..w[1]], a)
             })
             .collect();
@@ -391,15 +443,61 @@ pub fn lay_out(b: &BoxText) -> Laid {
             let k = glyphs.partition_point(|g| g.0 < at);
             glyphs.get(k).map_or(end, |g| g.1)
         };
+        // The paragraph's strut: its own font (the box's style) at the box's size.
+        let strut = strut_font.get_or_insert_with(|| {
+            let (g, _) = shape(&mut fs, &[("x", base.clone())], &mut String::new());
+            g.first().map(|g| (g.3, g.5))
+        });
         let marker_w = if markers[i].is_empty() { 0.0 } else { shape(&mut fs, &[(&markers[i], base.clone())], &mut String::new()).1 };
         let (pad, inline) = para_geometry(&paras[i], b.align.as_deref(), b.font_size, marker_w);
         let br = break_lines(p, (b.width - pad).max(1.0), inline, &x_at);
+        // Each line's height: the inline boxes on it (the strut and each run's font and size).
+        let lh = b.line_height;
+        let strut_ext = strut.map_or((lh * b.font_size / 2.0, lh * b.font_size / 2.0), |(id, w)| inline_extent(&mut fs, id, w, b.font_size, lh));
+        let mut para_h = 0.0;
+        for (k, &a) in br.starts.iter().enumerate() {
+            let e = br.starts.get(k + 1).copied().unwrap_or(p.len());
+            // The runs on the line, each an inline box of its first font (a glyph another font
+            // stands in for does not make its line taller: CSS, the line height being set).
+            let (mut up, mut down) = strut_ext;
+            for (k2, w) in cuts.windows(2).enumerate() {
+                if w[1] <= a || w[0] >= e || run_sizes[k2].is_none() {
+                    continue;
+                }
+                let (size, attrs) = (run_sizes[k2].unwrap_or(b.font_size), &runs[k2].1);
+                let primary = primary_font(&mut fs, attrs, &mut primaries);
+                if let Some((id, wt)) = primary {
+                    let (u, d) = inline_extent(&mut fs, id, wt, size, lh);
+                    up = up.max(u);
+                    down = down.max(d);
+                }
+            }
+            para_h += up + down;
+        }
+        if br.marker_alone {
+            // The marker's own line: as tall as the strut (a checkbox: its 1.1 em box lowered 0.2 em).
+            let (mut up, mut down) = strut_ext;
+            if paras[i].list.as_deref() == Some("check") {
+                up = up.max(0.9 * b.font_size);
+                down = down.max(0.2 * b.font_size);
+            }
+            para_h += up + down;
+        }
+        // A paragraph is at least one line high (an empty one holds a line break); lengths in
+        // WebKit's 1/64 px (truncated).
+        let lu = |px: f32| (px * 64.0).floor() / 64.0;
+        para_h = para_h.max(lu(lh * b.font_size));
+        if paras[i].list.as_deref() == Some("check") {
+            para_h += 2.0 * lu(0.18 * b.font_size);
+        }
+        heights.push(para_h);
         lines.push(br.starts.into_iter().map(|o| utf16_offset(p, o)).collect());
         widths.push(br.widths);
         marker_alone.push(br.marker_alone);
         at16 += p16 + 1;
     }
-    Laid { lines, markers, marker_alone, font, widths }
+    let height = heights.iter().sum();
+    Laid { lines, markers, marker_alone, font, widths, heights, height }
 }
 
 #[cfg(test)]
