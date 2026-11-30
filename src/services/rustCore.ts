@@ -657,6 +657,12 @@ export interface RustViewportLayout {
   owned: boolean;
   /** window.visualViewport: offsetLeft, offsetTop, scale (the shells' points are the web view's). */
   vv: [number, number, number];
+  /**
+   * The page shows something the canvas does not draw (text boxes, formulas, TikZ, a selection):
+   * it follows the camera while it moves. Without it the page stays out of gestures (no
+   * per-frame push, no wait, no rebase) and is placed once at rest (docs/native-editor.md S1).
+   */
+  follow: boolean;
 }
 
 export type RustViewportOp =

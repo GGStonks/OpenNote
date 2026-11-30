@@ -1,0 +1,133 @@
+# The native editor: WebKit out of the open note
+
+Status: approved (2026-11-30, rust/DECISIONS.md ADR-011). It extends docs/rust-native-canvas.md
+(N4-N7) and replaces rust/DECISIONS.md ADR-001 ("finish the hybrid, not a pure Rust UI") for the
+open note: WebKit keeps the library, settings and dialogs, and nothing else.
+
+Progress: S1 step 1 (a page that shows nothing the canvas does not draw stays out of gestures:
+Layout `follow`) is in; the canvas drawing PDF pages, formulas, TikZ, text and the selection
+comes next, each one widening the notes it covers.
+
+## Why
+
+The owner's iPad report of 2026-11-29 (3.0.9) shows the Rust canvas is not the bottleneck: a
+frame costs it about 1 ms of an 8.3 ms budget. The frames lost while scrolling and pinching come
+from WebKit being in the loop:
+
+- **Held frames** (126 in 35 gestures) and the **trail** (11-18 ms behind the fingers): the
+  canvas waits for the page so the page's text, formulas and selection stay on the ink (ADR-008).
+- **A camera at 60 Hz with a moving finger** (scrolls 19, 23: half the refreshes drawn at 110-136
+  finger events a second): finger samples reach Rust through the main thread, which WebKit keeps
+  busy following the camera; a finger whose newest sample is over three intervals old is held
+  still, then jumps.
+- **Drawables at 60 Hz for a whole gesture** (11, 22, 87, 94, 941: every frame waited a refresh
+  or more, `workP95` 8.4-17 ms, `gpuLate` 0): the system presented the canvas at 60 Hz or less
+  while the page laid out under it.
+- **Rebases** (1-3 per long pinch): React lays the page out again mid-pinch so its text is sharp.
+
+Every one of these exists because something on the page is still drawn or decided by WebKit.
+
+## What WebKit does in an open note today
+
+| Part | Where | Already in Rust |
+|---|---|---|
+| Paper, ink, fills, arrowheads, pictures | crates/canvas | yes (drawn) |
+| Camera: scroll, pinch, glide, rubber band | crates/viewport | yes (leads; the page mirrors it) |
+| Live pen line | shells + crates/native `live.rs` | yes |
+| Text boxes (rich text, lists, checkboxes, editing) | richText.ts, Blocks.tsx, contenteditable | no |
+| Formulas (KaTeX), TikZ (TikZJax) | latexRender.ts, tikzEngine.ts | no |
+| PDF pages | pdf.js, PdfBackground.tsx | no (whole note falls back to the page) |
+| Tools: pen logic, highlighter, erasers, lasso, shapes, hold to snap, text, laser | CanvasPage.tsx (3,500 lines) | logic ported in crates/shapes, crates/ink; not wired |
+| Selection: frame, handles, move, resize, rotate, glow | CanvasPage.tsx, Blocks.tsx | selection maths in crates/shapes; not wired |
+| Undo / redo, edits, autosave | useNoteEditor.ts, db.ts (IndexedDB) | crates/store (SQLite), not used by the app |
+| Conversion (server), export, print, import | Editor.tsx, services/ | crates/svg, crates/import partly |
+| Toolbar, lasso bar, popovers, menus | Toolbar.tsx, SelectionBar.tsx | crates/ui (components, unwired) |
+
+## The stages
+
+Each stage is a release of its own, shippable and measured on the owner's iPad (crash report)
+and an Android tablet before the next begins. Nothing is removed from the page until its
+replacement has shipped and matched it.
+
+### S1. WebKit out of gestures (first, biggest gain for the frames)
+
+- The canvas draws everything on the page: PDF pages from the platform (PDFKit on iOS,
+  PdfRenderer on Android: rust-native-canvas.md N4), text boxes, formulas and TikZ from
+  snapshots of the page's own elements taken at rest by the system's web-view snapshot
+  (WKWebView `takeSnapshot`, Android `WebView.draw`), the selection frame and handles natively.
+- While a pan, pinch or glide runs, the page does not follow: its layers are hidden, the canvas
+  never waits (no hold, no trail), no rebases. At rest the page is placed once and editing and
+  hit-testing continue as today.
+- The camera does not stop for late samples of a finger that is clearly moving.
+- The crash report counts frames over moving ticks only and records how late finger samples
+  arrived.
+- Cost: text and formulas are slightly soft while zooming in (snapshots scaled), sharp at rest.
+- **Acceptance** (iPad Pro 120 Hz): `held` 0, `rebases` 0, drawn / moving ticks ≥ 0.96,
+  `worstFps` ≥ 100 on scrolls and pinches; `cameracoherence` and `rustcamera` at rest as today;
+  PDF notes drawn by the canvas (`pdfimport` shots match).
+
+### S2. Input and tools in Rust
+
+- The shells hand pen and finger samples to Rust for every tool, not only the camera and the live
+  pen line: stroke building, erasers, lasso and hit-testing, shapes and hold to snap (already
+  ported, checked against the page: crates/shapes, crates/ink), the laser.
+- The document of record for the open note lives in Rust: edits, undo / redo, z-order. The page
+  receives the changes to save them (IndexedDB stays the storage in this stage).
+- **Acceptance**: the tool benches (`penhold`, `toolhold`, `endhandles`, `resize8`, `boxes`,
+  `selshots`) reproduced against the Rust tools; pen-to-ink latency unchanged or lower.
+
+### S3. Text in Rust
+
+- Text boxes laid out, shaped and drawn by Rust (a text crate: decision 3), rich text as the
+  page has it (spans, lists, checkboxes, alignment, padding); a native input proxy for the
+  keyboard (UITextInput on iOS, an InputConnection on Android) for typing, IME, dictation,
+  autocorrect, paste.
+- Formulas and TikZ rendered off the hot path (decision 4) into textures, laid out at
+  `MATH_LAYOUT` as today.
+- **Acceptance**: `richtext`, `boxes`, `latexshift` against the page; the owner's notes open and
+  look the same as their PDF exports; old notes load unchanged (the stored format does not change).
+
+### S4. Native chrome
+
+- Toolbar, tool popovers, lasso bar, page indicator and zoom, conversion progress: native
+  (decision 2). The web view no longer shows anything over an open note.
+- **Acceptance**: `header`, `popups`, `selbar` equivalents on the native views; back gesture and
+  safe areas as today.
+
+### S5. Storage in Rust
+
+- crates/store (SQLite) becomes the storage; the app's IndexedDB data is migrated once, kept
+  read-only until the owner confirms, and exportable both ways (rollback). Backups and
+  `.opennote` files keep their format.
+- **Acceptance**: every note of the owner's library migrated and compared stroke for stroke
+  (the storage round-trip test, run on the real data); a rollback release proven before it.
+
+### S6. WebKit detached from the open note
+
+- Opening a note hides and pauses the web view; it is used for the library, settings and dialogs
+  only. Export, print and import move to the native side or run off the hot path.
+- The page's rendering is retired (rust-native-canvas.md N7), CLAUDE.md rewritten.
+
+## Decisions for the owner
+
+1. **Replace ADR-001** for the open note: WebKit leaves the editor; it keeps library, settings,
+   dialogs.
+2. **Native chrome (S4)**: platform views (UIKit / SwiftUI and Android Views / Compose: two
+   codebases, the systems' own glass and gestures) or drawn by Rust in the canvas (one codebase,
+   crates/ui; accessibility and text input built by us).
+3. **Text engine (S3)**: cosmic-text (shaping, wrapping, editing helpers) or parley (layout of
+   rich text, the Linebender stack); both pure Rust. The fonts: the system's (as today) or bundled.
+4. **Formulas and TikZ (S3)**: a hidden web view kept only as a renderer (KaTeX and TikZJax as
+   today, off the hot path, exact same look), or a Rust math layout (no WebKit at all, a new look
+   to check formula by formula).
+5. **Storage (S5)**: when to move the library to SQLite (the one stage that touches the owner's
+   data).
+
+## Risks
+
+- **Parity**: the editor has years of fixes recorded in CLAUDE.md; each stage carries its benches
+  over before the page's code goes.
+- **Two shells**: everything native is written twice (iOS, Android) unless drawn by Rust.
+- **Data** (S5): the migration is the only irreversible step; it ships alone, with a rollback.
+- **Unknown cause of the 60 Hz drawables**: S1 removes the page's work during gestures; if the
+  drawables still come back at 60 Hz, the cause is elsewhere and is measured before S2.

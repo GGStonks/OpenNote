@@ -52,6 +52,11 @@ pub struct Layout {
     /// points are the web view's own; the page's are its client px: client = web / scale + offset
     /// (iOS scrolls the web view under the keyboard: the two then part).
     pub vv: [f64; 3],
+    /// The page's DOM shows something the canvas does not draw (text boxes, formulas, TikZ, a
+    /// selection, a box being edited: docs/native-editor.md S1), so it follows the camera while
+    /// it moves and the canvas draws the camera the DOM shows (ADR-008). Without it the page
+    /// stays out of gestures: no follow, no wait, no rebase; it is placed once at rest.
+    pub follow: bool,
 }
 
 impl Default for Layout {
@@ -68,6 +73,7 @@ impl Default for Layout {
             frame_ms: 1000.0 / 60.0,
             owned: false,
             vv: [0.0, 0.0, 1.0],
+            follow: true,
         }
     }
 }
@@ -756,7 +762,9 @@ impl Viewport {
                 // sample only: the page lays its text and formulas out sharp at the new zoom while
                 // the fingers are down. 3.0.0 stopped this ("never rebase mid-gesture"): text
                 // stayed a stretched bitmap until the lift, and every pinch logged 0 rebases.
+                // Only for a page that follows (Layout::follow): the canvas is sharp at any zoom.
                 if !self.resampled
+                    && self.layout.follow
                     && rebases_now(pz.k, pz.rebased_at.map_or(f64::INFINITY, |r| now - r))
                 {
                     self.rebase(now);

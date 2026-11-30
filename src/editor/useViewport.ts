@@ -45,7 +45,7 @@ interface Options {
 export interface RustOwner {
   owned: boolean;
   /** The surface's corner in the content and the pages on it (surface px; a new array when they change). */
-  layout: () => { surface: [number, number]; sheets: [number, number, number, number][]; contentHeight: number };
+  layout: () => { surface: [number, number]; sheets: [number, number, number, number][]; contentHeight: number; follow: boolean };
 }
 
 export type FitMode = 'width' | 'page' | null;
@@ -884,6 +884,22 @@ export function useViewport({ contentWidth, fingersNavigate: fingersNavigateProp
       void rustViewportSet({ op: 'scroll', sl: l, st: t, dsl, dst });
     };
     el0?.addEventListener('scroll', onScroll, { passive: true });
+    // A touch on hidden content (the pen landing while the note glides): placed at the camera now,
+    // before the page reads where it is.
+    const onDownWhileOut = () => {
+      const el = scrollRef.current, outer = outerRef.current, r = cameraFeed.latest;
+      if (!out || !el || !outer || !r?.owned) return;
+      const o = laidOutCorner(el, outer);
+      const c = r.camera, k = c.ez / laidOutZoom(outer);
+      outer.style.transformOrigin = '0 0';
+      outer.style.transform = `translate3d(${(c.x - o.x).toFixed(3)}px, ${(c.y - o.y).toFixed(3)}px, 0) scale(${k})`;
+      outer.style.transition = 'none';
+      outer.style.opacity = '';
+      out = false;
+      applied = -1;
+      for (const fn of tileWork.moved) fn();
+    };
+    el0?.addEventListener('pointerdown', onDownWhileOut, { capture: true });
 
     const sendLayout = (el: HTMLElement, outer: HTMLElement) => {
       const info = rustRef.current?.layout();
@@ -905,8 +921,10 @@ export function useViewport({ contentWidth, fingersNavigate: fingersNavigateProp
         frameMs: frameRate.frameMs,
         owned: true,
         vv: [window.visualViewport?.offsetLeft ?? 0, window.visualViewport?.offsetTop ?? 0, window.visualViewport?.scale ?? 1],
+        // Kept as it was while the camera moves: the page and the canvas agree for the whole gesture.
+        follow: moving() && lastLayout ? lastLayout.follow : info.follow,
       };
-      const key = JSON.stringify([layout.view, layout.content, layout.surface, layout.pull, layout.single, holes, layout.dpr, Math.round(layout.frameMs), layout.vv]);
+      const key = JSON.stringify([layout.view, layout.content, layout.surface, layout.pull, layout.single, holes, layout.dpr, Math.round(layout.frameMs), layout.vv, layout.follow]);
       if (key === layoutKey && info.sheets === lastSheets) return;
       layoutKey = key;
       lastSheets = info.sheets;
@@ -922,6 +940,16 @@ export function useViewport({ contentWidth, fingersNavigate: fingersNavigateProp
 
     let lastCommittedZoom = zoomRef.current;
     let wasActive = false;
+    const moving = () => {
+      const c = cameraFeed.latest?.camera;
+      return !!c && (c.gesture || c.moving);
+    };
+    /**
+     * A page that does not follow (layout `follow`) hides its content while the camera moves (what
+     * is left there, page numbers and ribbons, would stand still over the moving canvas) and is
+     * placed once at rest; `out` while hidden.
+     */
+    let out = false;
     /**
      * The content's corner as laid out (scroll and margin only): getBoundingClientRect includes the
      * transform and translation the last camera put on it, which must not count again (3.0.1
@@ -954,6 +982,18 @@ export function useViewport({ contentWidth, fingersNavigate: fingersNavigateProp
       const isActive = c.gesture || c.moving;
       const settled = wasActive && !isActive;
       wasActive = isActive;
+      if (isActive && lastLayout && !lastLayout.follow) {
+        if (!out) {
+          out = true;
+          outer.style.transition = 'none';
+          outer.style.opacity = '0';
+        }
+        if (c.pull !== pullSeen) {
+          pullSeen = c.pull;
+          cb.current.onPull?.(c.pull);
+        }
+        return;
+      }
 
       if (!isActive) {
         if (Math.abs(c.zoom - zoomRef.current) > 1e-9) {
@@ -994,6 +1034,11 @@ export function useViewport({ contentWidth, fingersNavigate: fingersNavigateProp
       }
       if (((placed !== c.placed && placed >= 0) || settled) && !isActive) window.dispatchEvent(new Event(CONTENT_PLACED));
       placed = c.placed;
+      if (out) {
+        out = false;
+        outer.style.transition = 'opacity 150ms cubic-bezier(0.22, 1, 0.36, 1)';
+        outer.style.opacity = '';
+      }
       for (const fn of tileWork.moved) fn();
       // The canvas draws the camera the DOM shows (ADR-008): text, formulas and the selection
       // move with the ink. One small call per page frame the camera changed.
@@ -1020,6 +1065,7 @@ export function useViewport({ contentWidth, fingersNavigate: fingersNavigateProp
       alive = false;
       cancelAnimationFrame(raf);
       el0?.removeEventListener('scroll', onScroll);
+      el0?.removeEventListener('pointerdown', onDownWhileOut, { capture: true });
       onRustGesture(null);
       if (rustLive.current && lastLayout) void rustViewportLayout({ ...lastLayout, owned: false });
       rustLive.current = false;
@@ -1029,6 +1075,8 @@ export function useViewport({ contentWidth, fingersNavigate: fingersNavigateProp
         outer.style.transform = '';
         outer.style.transformOrigin = '';
         outer.style.willChange = '';
+        outer.style.opacity = '';
+        outer.style.transition = '';
       }
     };
   }, [rustOwned]); // eslint-disable-line react-hooks/exhaustive-deps

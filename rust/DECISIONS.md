@@ -154,3 +154,24 @@ Decision:
 3. The artificial trailing delay (`v.trail`) is eliminated during interactive canvas rendering: the canvas places the scene at the presentation camera `c` at timestamp `t_ms` directly (zero trailing lag).
 4. `busy()` and `gesture()` reflect single-finger navigation, keeping iOS CADisplayLink and Android Choreographer at the display's maximum 120 Hz rate throughout single-finger panning and momentum flings.
 Consequences: Both single-finger scrolling and two-finger pinch/zoom run at the screen's maximum refresh rate (120 Hz on ProMotion and high-refresh Android devices), pinned directly to finger movements with zero artificial latency.
+
+## ADR-011: WebKit out of the open note
+Status: accepted (2026-11-30, the owner approved docs/native-editor.md; replaces ADR-001 for the
+open note)
+Context: the owner's iPad report of 2026-11-29 (3.0.9): the canvas costs about 1 ms of an 8.3 ms
+frame, and the frames lost while scrolling and pinching come from the web view in the loop: held
+frames and the trail (the canvas waiting for the page, ADR-008), a camera at 60 Hz while a finger
+moves (finger samples late through a main thread the page keeps busy), drawables at 60 Hz for
+whole gestures, rebases mid-pinch.
+Decision: the open note moves to the native shells and Rust in the stages of
+docs/native-editor.md (S1 WebKit out of gestures, S2 tools, S3 text, S4 chrome, S5 storage, S6
+the web view detached); WebKit keeps the library, settings and dialogs. Each stage ships alone,
+measured on the devices; nothing leaves the page before its replacement matched it.
+First step of S1: the page says whether it shows anything the canvas does not draw (Layout
+`follow`: text boxes, formulas, TikZ, a selection, a box being edited). When it does not, the
+canvas draws the newest camera (no wait), the camera does not rebase, the shells push the camera
+only when it starts moving and when it rests, and the page hides its content while it moves and
+is placed once at rest (a touch on it meanwhile places it first).
+Consequences: handwriting notes leave WebKit out of every gesture now; notes with text or
+formulas keep ADR-008 until the canvas draws those (the next steps of S1). Page numbers and
+bookmark ribbons fade while such a note moves.

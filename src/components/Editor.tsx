@@ -349,8 +349,9 @@ export const Editor: React.FC<EditorProps> = ({ note, settings, setSettings, onS
   // The Rust camera (rust/DECISIONS.md ADR-006) moves notes the native canvas draws: it needs the
   // surface's place in the content and the pages on it.
   const rustSheets = useMemo(() => sl.sheets.map((s) => [s.left, s.top, s.width, s.height] as [number, number, number, number]), [sl]);
-  const rustLayoutRef = useRef({ surface: [PAD, PAD] as [number, number], sheets: rustSheets, contentHeight: layout.totalHeight });
-  rustLayoutRef.current = { surface: [PAD, PAD], sheets: rustSheets, contentHeight: layout.totalHeight };
+  const rustLayoutRef = useRef({ surface: [PAD, PAD] as [number, number], sheets: rustSheets, contentHeight: layout.totalHeight, follow: true });
+  // `follow` is set below, once the selection and the text being edited are known.
+  rustLayoutRef.current = { surface: [PAD, PAD], sheets: rustSheets, contentHeight: layout.totalHeight, follow: true };
   const rustLayout = useCallback(() => rustLayoutRef.current, []);
   const { scrollRef, outerRef, zoom, fitMode, fitWidth, zoomToRect, zoomBy, viewState, restoreView, scrollToY } = useViewport({
     contentWidth: layout.contentWidth, fingersNavigate, gestures, onFingerTap, onPull, onPullCommit, penScrolls, fitTarget,
@@ -368,6 +369,10 @@ export const Editor: React.FC<EditorProps> = ({ note, settings, setSettings, onS
   const [selection, setSelectionState] = useState<Selection | null>(null);
   const [selectedBlockId, setSelectedBlockId] = useState<string | null>(null);
   const [editingTextId, setEditingTextId] = useState<string | null>(null);
+  // The page follows the camera only while it shows what the canvas does not draw: text boxes,
+  // formulas and TikZ (anywhere in the note: one coming into view mid-fling is there), a
+  // selection, a box being edited (docs/native-editor.md S1).
+  rustLayoutRef.current.follow = (surface.textBlocks?.length ?? 0) > 0 || surface.latexBlocks.length > 0 || !!selection || !!editingTextId;
   const editingText = editingTextId ? (surface.textBlocks ?? []).find((t) => t.id === editingTextId) ?? null : null;
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
   const [zenMode, setZenMode] = useState(false);

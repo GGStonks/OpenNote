@@ -185,6 +185,14 @@ Smoothness lives in the camera, which the DOM and the canvas share; never in one
   delays the canvas's frames by part of a frame when the page lays out). 3.0.3, with no pacing:
   `workP95` 16.9 ms after seconds at rest, every tick waiting two refreshes in `nextDrawable`.
   Each pinch entry's `drawnFps` is the frames drawn per second (`fps` counts display-link ticks).
+- WebKit leaves the open note in stages (docs/native-editor.md, rust/DECISIONS.md ADR-011). Its
+  first step: the page follows the camera only while it shows what the canvas does not draw
+  (Layout `follow`, Editor: text boxes, formulas, TikZ, a selection, a box being edited). A page
+  that does not follow is not waited for (the canvas draws the newest camera), never rebased,
+  pushed the camera only as it starts moving and at rest (viewport_service `poll`), and hides
+  its content while the camera moves (useViewport `out`; a touch on it places it first).
+  `a_page_that_does_not_follow_is_neither_waited_for_nor_pushed_each_frame`; `--native --only
+  rustcamera` (without `--latex`: the page hidden while moving, exact at rest; with it: follows).
 - Three fingers or more (a palm, the three-finger redo tap, the system's gestures) leave the
   content still: no pan, no glide (crates/viewport `moved` and useViewport's onMove alike;
   `three_fingers_or_more_leave_the_page_still`). A gesture whose camera moved less than

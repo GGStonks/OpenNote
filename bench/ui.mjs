@@ -2229,7 +2229,7 @@ if (ONLY.has('rustcamera')) {
       const outer = document.querySelector('[data-note-content]'), el = outer?.parentElement;
       if (window.__camRec && el && prev) {
         const r = el.getBoundingClientRect(), o = outer.getBoundingClientRect();
-        window.__camSamples.push([performance.timeOrigin + prev, o.left - r.left - el.clientLeft, o.top - r.top - el.clientTop, o.width / parseFloat(outer.firstElementChild.style.width)]);
+        window.__camSamples.push([performance.timeOrigin + prev, o.left - r.left - el.clientLeft, o.top - r.top - el.clientTop, o.width / parseFloat(outer.firstElementChild.style.width), getComputedStyle(outer).opacity === '0']);
       }
       prev = t;
     };
@@ -2251,7 +2251,7 @@ if (ONLY.has('rustcamera')) {
   const rs = [{ name: 'start', ...(await domCamera()), rust: await rustCam() }];
   const frameMs = await page.evaluate(() => 1000 / 60);
   const behind = [];
-  let unmatched = 0, samples = 0;
+  let unmatched = 0, samples = 0, hiddenFrames = 0;
   for (const p of paths) {
     await page.evaluate(() => { window.__camSamples = []; window.__camRec = true; });
     const w = watch();
@@ -2262,8 +2262,11 @@ if (ONLY.has('rustcamera')) {
     const s = await page.evaluate(() => { window.__camRec = false; return window.__camSamples; });
     // Each painted frame against the Rust camera's timeline: the camera it shows, and how long
     // before the frame Rust had already moved on from it.
-    for (const [t, x, y, ez] of s) {
+    for (const [t, x, y, ez, hidden] of s) {
       if (t < timeline[0]?.t) continue;
+      // A page that does not follow the camera (no text or formula: Layout follow) is hidden
+      // while it moves; what it shows then is checked once at rest (domErr above).
+      if (hidden) { hiddenFrames++; continue; }
       samples++;
       let j = -1;
       for (let k = timeline.length - 1; k >= 0; k--) {
@@ -2296,6 +2299,7 @@ if (ONLY.has('rustcamera')) {
   const zf = (layout.view[2] - 4) / 816;
   console.log(`rustcamera layout: view ${layout.view.map((v) => v.toFixed(0)).join('x')}, content ${layout.content.map((v) => v.toFixed(0)).join('x')}, ${layout.sheets.length} pages, fit zoom ${zf.toFixed(4)}`);
   console.log('rustcamera path          page own: zoom    x        y       | Rust camera: zoom    x        y      fit   | page DOM vs Rust (px)');
+  const noFollow = hiddenFrames > 50;
   for (let i = 0; i < rs.length; i++) {
     const a = ts[i], b = rs[i], c = b.rust;
     const domErr = Math.max(Math.abs(b.x - c.x), Math.abs(b.y - c.y));
@@ -2303,7 +2307,10 @@ if (ONLY.has('rustcamera')) {
     // The same zoom (1e-3) and fit on every path; the same place (2 px) where it does not depend
     // on when events arrive (crates/viewport/tests/paths.rs EXACT: rebases while the content is
     // narrower than the screen clamp it, a fling's length follows its 80 ms velocity window).
-    const exact = ['start', 'snap', 'zoom in', 'zoom out', 'back to fit', 'past min'].includes(b.name);
+    // A page that does not follow (no text or formula) is not rebased mid-pinch (ADR-011), and the
+    // page's own gestures are: where rebases clamp the scroll (zoom out, back to fit) the two end a
+    // few px apart, as on the timing-dependent paths.
+    const exact = (noFollow ? ['start', 'snap', 'zoom in', 'past min'] : ['start', 'snap', 'zoom in', 'zoom out', 'back to fit', 'past min']).includes(b.name);
     const okTs = dz < 1e-3 && (!exact || (dx <= 2 && dy <= 2)) && (c.fit === a.fit || (!c.fit && !a.fit));
     const okDom = domErr <= 0.5 && Math.abs(b.ez / c.ez - 1) < 1e-4;
     if (!okTs || !okDom) fail = true;
@@ -2316,7 +2323,10 @@ if (ONLY.has('rustcamera')) {
   console.log(`rustcamera limits ${limitsOk ? 'ok' : 'FAIL'} (max 5, min min(0.5, fit)), snap to fit ${snapOk ? 'ok' : 'FAIL'}, the fit button through Rust: zoom ${afterFit.rust.ez.toFixed(4)} DOM ${fitErr.toFixed(3)} px${fitOk ? '' : '  FAIL'}`);
   behind.sort((x, y) => x - y);
   const q = (v) => (behind.length ? behind[Math.min(behind.length - 1, Math.floor(behind.length * v))] : NaN);
-  const lagOk = behind.length > 50 && q(0.95) <= 1 && unmatched <= samples * 0.02;
+  // Either the page follows (each frame on a camera Rust had, at most a frame late) or it is
+  // hidden while the camera moves (docs/native-editor.md S1).
+  const lagOk = hiddenFrames > 50 ? unmatched <= Math.max(3, samples * 0.02) : behind.length > 50 && q(0.95) <= 1 && unmatched <= samples * 0.02;
+  if (hiddenFrames) console.log(`rustcamera page out of the gestures: hidden ${hiddenFrames} page frames while the camera moved, shown ${samples}`);
   console.log(`rustcamera while moving: ${samples} page frames, the DOM showed a camera Rust had left p50 ${q(0.5).toFixed(2)} p95 ${q(0.95).toFixed(2)} max ${q(1).toFixed(2)} page frames before; ${unmatched} frames matched no camera${lagOk ? '' : '  FAIL'}`);
   const rp = pinches.filter((c) => c.gl === 'rust');
   const v = stats.viewport ?? {};
@@ -2459,7 +2469,7 @@ if (ONLY.has('cameracoherence')) {
         const outer = document.querySelector('[data-note-content]'), el = outer?.parentElement;
         if (window.__domRec && el && prev) {
           const r = el.getBoundingClientRect(), o = outer.getBoundingClientRect();
-          window.__dom.push([performance.timeOrigin + prev, o.left - r.left - el.clientLeft, o.top - r.top - el.clientTop, o.width / parseFloat(outer.firstElementChild.style.width), r.left + el.clientLeft, r.top + el.clientTop]);
+          window.__dom.push([performance.timeOrigin + prev, o.left - r.left - el.clientLeft, o.top - r.top - el.clientTop, o.width / parseFloat(outer.firstElementChild.style.width), r.left + el.clientLeft, r.top + el.clientTop, getComputedStyle(outer).opacity === '0']);
         }
         prev = t;
       };
@@ -2612,6 +2622,9 @@ if (ONLY.has('cameracoherence')) {
       while (j + 1 < dom.length && dom[j + 1][0] + lDom <= r[0]) j++;
       if (j < 0) continue;
       const d = dom[j];
+      // A page that does not follow the camera (ADR-011) is hidden while it moves: nothing of it
+      // is on screen to be out of place.
+      if (d[6]) continue;
       vsDom.push(Math.max(...pts.map(([qx, qy]) => Math.hypot(r[7] + qx * r[9] - (d[1] + qx * d[3]), r[8] + qy * r[9] - (d[2] + qy * d[3])) * dpr)));
     }
     // When the canvas first drew each camera the DOM showed, after the DOM's frame (ms): the

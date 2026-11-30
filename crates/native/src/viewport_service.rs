@@ -187,6 +187,8 @@ struct View {
     hz: f64,
     /// What the shell's push last delivered.
     pushed_seq: u64,
+    /// Whether the camera last pushed was moving (a page that does not follow hears once of it).
+    pushed_active: bool,
     pushed_at: f64,
     /// The canvas's missing pages as last pushed (their generation).
     pushed_missing: u64,
@@ -241,6 +243,7 @@ fn with_view<R>(f: impl FnOnce(&mut View) -> R) -> R {
         gestures: 0,
         hz: 0.0,
         pushed_seq: 0,
+        pushed_active: false,
         pushed_at: f64::NEG_INFINITY,
         pushed_missing: 0,
         queue: VecDeque::with_capacity(QUEUE),
@@ -637,6 +640,9 @@ pub(crate) fn draw_tick(t_ms: f64) -> Option<(f64, f64, f64)> {
         let dt = (t_ms - v.tick_t).clamp(0.0, 100.0);
         let fresh = v.shown.map(|s| s.0) != v.last_shown;
         v.last_shown = v.shown.map(|s| s.0);
+        // A page that does not follow (Layout::follow) is not waited for: the newest camera.
+        let follow = v.vp.layout().follow;
+        let shown_t = if follow { shown_t } else { None };
         let alone = shown_t.is_some_and(|st| t_ms - st > lag);
         match shown_t {
             Some(st) if fresh => {
@@ -673,7 +679,7 @@ pub(crate) fn draw_tick(t_ms: f64) -> Option<(f64, f64, f64)> {
                 // Never back.
                 draw_t = draw_t.max(v.drawn_t).min(t_ms);
             }
-            if !busy && shown_t.is_none_or(|st| st >= t_ms) {
+            if !follow || (!busy && shown_t.is_none_or(|st| st >= t_ms)) {
                 draw_t = t_ms;
             }
             let d = hist_at(v, draw_t).unwrap_or(CamRec {
@@ -861,6 +867,16 @@ pub fn poll(now_ms: f64) -> Option<String> {
         {
             return None;
         }
+        // A page that does not follow (Layout::follow) hears of the camera once it rests, not on
+        // every frame of a gesture (each push is work for the web view's main thread); pages the
+        // canvas misses still go to it as they come near.
+        // It is told when the camera starts moving (it hides what it shows) and when it rests.
+        let c = v.vp.camera();
+        let active = c.gesture || c.moving;
+        if !v.vp.layout().follow && active && v.pushed_active && !missing_new {
+            return None;
+        }
+        v.pushed_active = active;
         v.pushed_seq = seq;
         v.pushed_at = now_ms;
         Some(camera_value(v).to_string())
@@ -1293,6 +1309,54 @@ mod tests {
             .take(40)
             .map(|w| (w[2] - 2.0 * w[1] + w[0]).abs())
             .fold(0.0, f64::max)
+    }
+
+    /// A two-finger pan at 120 Hz, the page showing each camera two ticks late and polling every
+    /// tick: per tick whether the canvas drew the newest camera, and how many pushes the page got
+    /// while the camera moved.
+    fn pan_with_page(follow: bool) -> (Vec<bool>, usize) {
+        reset();
+        let mut l: Value = serde_json::from_str(&layout()).unwrap();
+        l["layout"]["follow"] = json!(follow);
+        viewport_layout(&l.to_string()).unwrap();
+        let t0 = clock_ms() - 800.0;
+        let period = 1000.0 / 120.0;
+        let (mut newest, mut pushes, mut seqs) = (Vec::new(), 0, Vec::new());
+        for k in 0..60 {
+            let t = t0 + k as f64 * period;
+            let y = 700.0 - 0.6 * (k as f64 * period);
+            let phase = if k == 0 { 0 } else { 1 };
+            touch(1, phase, 300.0, y + 50.0, Some(t));
+            touch(2, phase, 400.0, y + 50.0, Some(t));
+            draw_tick(t + period);
+            let (seq, same) = with_view(|v| {
+                let c = v.vp.camera();
+                (c.seq, v.drawn_cam == Some((c.x, c.y, c.ez)))
+            });
+            seqs.push(seq);
+            if k >= 2 {
+                viewport_shown(&json!({ "seq": seqs[k - 2] }).to_string()).unwrap();
+            }
+            if k >= 4 {
+                newest.push(same);
+            }
+            pushes += usize::from(poll(t + period).is_some());
+        }
+        (newest, pushes)
+    }
+
+    #[test]
+    fn a_page_that_does_not_follow_is_neither_waited_for_nor_pushed_each_frame() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        // The page follows (text on it): the canvas draws the camera the page shows, behind.
+        let (newest, pushes) = pan_with_page(true);
+        assert!(newest.iter().filter(|n| !**n).count() > newest.len() / 2, "{newest:?}");
+        assert!(pushes > 40, "{pushes} pushes");
+        // It does not: the newest camera every tick, and one push when the camera starts moving.
+        let (newest, pushes) = pan_with_page(false);
+        assert!(newest.iter().all(|n| *n), "{newest:?}");
+        assert!(pushes <= 2, "{pushes} pushes");
+        reset();
     }
 
     #[test]
