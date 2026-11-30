@@ -3823,6 +3823,125 @@ if (ONLY.has('inkplace') && process.argv.includes('--native')) {
 // page sends the line (`b`, `u`); with it on, the page sends `r` (no `u`) and the shell must draw the
 // same line: the real Rust session (opennote_native_cli liveReplay) run on the samples the shell
 // had, with r's numbers, against the line the `u` messages carried (rounded to 0.01 there).
+// --only textlayout [--engine chromium|webkit|both]. docs/native-editor.md S3 step 1: text boxes
+// laid out by Rust (crates/text, cosmic-text) against the page's own layout, line for line, in
+// Chromium (this PC) and in WebKit (Microsoft's Playwright image, Docker: WebKit's libraries are
+// not this PC's), the engine that draws the page on the iPad. About a hundred plain boxes (one style
+// each: sizes, widths, line heights, bold, italic; spaces kept, long words, a URL, accents) in four
+// test fonts given as the very same files to the browsers (@font-face) and to Rust, so the layout
+// engines are compared, not the fonts (bench/textprobe.mjs measures where each line starts).
+if (ONLY.has('textlayout')) {
+  const root = join(dirname(fileURLToPath(import.meta.url)), '..');
+  execFileSync('cargo', ['build', '--release', '-q', '-p', 'opennote_native', '--bin', 'opennote_native_cli', '--features', 'text'], { cwd: root, stdio: 'inherit' });
+  const cli = join(root, 'target/release/opennote_native_cli');
+  const rust = (method, meta) => {
+    const m = Buffer.from(JSON.stringify(meta)), head = Buffer.alloc(4);
+    head.writeUInt32LE(m.length);
+    const reply = execFileSync(cli, [method], { input: Buffer.concat([head, m]), maxBuffer: 1 << 30 });
+    return JSON.parse(reply.subarray(4, 4 + reply.readUInt32LE(0)).toString());
+  };
+  const texts = [
+    'The quick brown fox jumps over the lazy dog while the cat watches from the window sill.',
+    'Sia f(x) una funzione continua su [a, b]: allora esiste c tale che f(c) è il valore medio, perché è così.',
+    'Supercalifragilisticexpialidocious and pneumonoultramicroscopicsilicovolcanoconiosis are long words.',
+    'Spaces    kept   inside  a line, and a URL https://example.org/a/very/long/path/that/does/not/break/at/spaces',
+    'Short.',
+    'Lists of numbers 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23.',
+    'First paragraph of a note.\nSecond paragraph, a little longer than the first one so that it wraps.\n\nAfter an empty line, a third.',
+    'Ångström, naïve café, façade, jalapeño, Zürich, smörgåsbord: letters with their accents set as one.',
+    'A well-known, state-of-the-art e-mail client — or so they say – costs 1,000.50 € (about 12% more).',
+    'Read and/or write 1/2 or 3/4 of the pages; see e.g. chapter 4.2 (pp. 10–12) and the notes [a], {b}.',
+    '« Bonjour », dit-il ; « ça va ? » — Oui ! Prix\u00a0: 25\u00a0€, 100\u00a0km/h, n°\u00a07.',
+    '   Leading spaces, and trailing ones   \nThen a line that \"quotes\" it’s ‘single’ and “double” marks…',
+    'abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz0123456789 then words after it, and more words.',
+    'x = (a + b) / 2; y = a·b − c²; if x ≥ y then z := x − y, else z := 0. Done!? Yes!!',
+  ];
+  const F = '/usr/share/fonts';
+  const fonts = [
+    ['Noto Sans', 400, 'normal', `${F}/noto/NotoSans-Regular.ttf`], ['Noto Sans', 700, 'normal', `${F}/noto/NotoSans-Bold.ttf`], ['Noto Sans', 400, 'italic', `${F}/noto/NotoSans-Italic.ttf`],
+    ['Liberation Serif', 400, 'normal', `${F}/liberation/LiberationSerif-Regular.ttf`], ['Liberation Serif', 700, 'normal', `${F}/liberation/LiberationSerif-Bold.ttf`], ['Liberation Serif', 400, 'italic', `${F}/liberation/LiberationSerif-Italic.ttf`],
+    ['Liberation Mono', 400, 'normal', `${F}/liberation/LiberationMono-Regular.ttf`], ['Liberation Mono', 700, 'normal', `${F}/liberation/LiberationMono-Bold.ttf`], ['Liberation Mono', 400, 'italic', `${F}/liberation/LiberationMono-Italic.ttf`],
+    ['DejaVu Sans', 400, 'normal', `${F}/TTF/DejaVuSans.ttf`], ['DejaVu Sans', 700, 'normal', `${F}/TTF/DejaVuSans-Bold.ttf`], ['DejaVu Sans', 400, 'italic', `${F}/TTF/DejaVuSans-Oblique.ttf`],
+  ].map(([family, weight, style, path]) => ({ family, weight, style, path }));
+  const families = ['Noto Sans', 'Liberation Serif', 'Liberation Mono', 'DejaVu Sans'];
+  const sizes = [12, 16, 20, 28, 15], widths = [110, 180, 260, 420, 137.5, 64, 333], lhs = [1.2, 1.35, 1.6];
+  const textBlocks = [], fam = {};
+  for (let i = 0; i < 308; i++) {
+    const bold = i % 5 === 0, italic = !bold && i % 7 === 3;
+    textBlocks.push({ id: `tl_${i}`, x: 30 + (i % 2) * 380, y: 30 + Math.floor(i / 2) * 18, width: widths[(i >> 1) % widths.length], text: texts[i % texts.length], fontSize: sizes[i % sizes.length],
+      color: '#111827', lineHeight: lhs[i % lhs.length], bold, italic, createdAt: 1700000000000 + i });
+    fam[`tl_${i}`] = families[(i >> 2) % families.length];
+  }
+  const note = { id: 'doc_textlayout', title: 'Text layout note', createdAt: Date.now(), updatedAt: Date.now(), paperStyle: 'blank', paperColor: 'white', schemaVersion: 3,
+    pages: [{ id: 'page_tl', pageNumber: 1, strokes: [], latexBlocks: [], textBlocks, imageBlocks: [] }] };
+  const io = join(arg('io', join(root, 'node_modules/.cache')), 'textprobe');
+  execFileSync('mkdir', ['-p', io]);
+  writeFileSync(join(io, 'in.json'), JSON.stringify({ note, fonts, families: fam }));
+  const engines = arg('engine', 'both') === 'both' ? ['chromium', 'webkit'] : [arg('engine')];
+  const url = `http://localhost:${PORT}`;
+  const probe = (engine, args) => {
+    if (engine === 'chromium') {
+      execFileSync('node', [join(root, 'bench/textprobe.mjs'), '--browser', 'chromium', '--url', url, ...args], { env: { ...process.env, CHROMIUM_PATH: executablePath }, stdio: ['ignore', 'inherit', 'inherit'] });
+    } else {
+      const pwCore = process.env.PLAYWRIGHT_CORE ?? '/home/ds/AI/camofox-browser/node_modules/playwright-core';
+      execFileSync('docker', ['run', '--rm', '--network', 'host', '--ipc', 'host', '-e', 'PLAYWRIGHT_CORE=/pw', '-v', `${pwCore}:/pw:ro`, '-v', `${join(root, 'bench')}:/bench:ro`,
+        '-v', `${io}:${io}`, '-v', `${F}:${F}:ro`, 'mcr.microsoft.com/playwright:v1.62.1-noble', 'node', '/bench/textprobe.mjs', '--browser', 'webkit', '--url', url, ...args], { stdio: ['ignore', 'inherit', 'inherit'] });
+    }
+  };
+  // --pairs: WebKit's ASCII break table measured again and held against crates/text's
+  // (`--write`: crates/text/src/ascii_breaks.rs made from it).
+  if (process.argv.includes('--pairs')) {
+    probe('webkit', ['--pairs', '--out', join(io, 'pairs-webkit.json')]);
+    const w = JSON.parse(readFileSync(join(io, 'pairs-webkit.json'), 'utf8'));
+    const rows = {};
+    for (const p of [...w.breaks].sort()) (rows[p[0]] ??= []).push(p[1]);
+    const lit = (c) => (c === "'" ? "b'\\''" : c === '\\' ? "b'\\\\'" : `b'${c}'`);
+    const str = (x) => `b"${x.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
+    const gen = [
+      `//! Generated by \`npm run bench:ui -- --only textlayout --pairs --write\` from WebKit ${w.version} (Microsoft's`,
+      "//! Playwright image): where WebKit may break a line between two printable ASCII characters",
+      "//! (its own table, not Unicode's rules), measured pair by pair (bench/textprobe.mjs `--pairs`).",
+      '//! Do not edit by hand: regenerate, and the bench checks the engine still agrees.',
+      '',
+      "/// For each first character ('!'..='~'), the second characters a line may break before.",
+      'pub const ASCII_BREAKS: &[(u8, &[u8])] = &[',
+      ...Object.keys(rows).sort().map((a) => `    (${lit(a)}, ${str(rows[a].join(''))}),`),
+      '];',
+      '',
+      '/// Characters after which a hyphen before a digit may be broken ("a-1"; not "(-1": a sign).',
+      `pub const HYPHEN_DIGIT_AFTER: &[u8] = ${str(w.hyphenDigitAfter.filter((c) => c !== ' ').join(''))};`,
+      '',
+    ].join('\n');
+    const file = join(root, 'crates/text/src/ascii_breaks.rs');
+    const strip = (t) => t.split('\n').filter((l) => !l.startsWith('//!')).join('\n');
+    const same = strip(readFileSync(file, 'utf8')) === strip(gen);
+    if (process.argv.includes('--write')) writeFileSync(file, gen);
+    console.log(`textlayout WebKit ${w.version} ASCII break table: ${w.breaks.length} pairs; crates/text's ${same ? 'the same' : process.argv.includes('--write') ? 'rewritten' : 'DIFFERS  FAIL'}`);
+    if (!same && !process.argv.includes('--write')) process.exitCode = 1;
+    execFileSync('cargo', ['build', '--release', '-q', '-p', 'opennote_native', '--bin', 'opennote_native_cli', '--features', 'text'], { cwd: root, stdio: 'inherit' });
+  }
+  for (const engine of engines) {
+    const out = join(io, `${engine}.json`);
+    probe(engine, ['--in', join(io, 'in.json'), '--out', out]);
+    const got = JSON.parse(readFileSync(out, 'utf8'));
+    const laid = rust('textLayout', { fonts: fonts.map((f) => f.path), boxes: got.boxes.map((m, i) => ({ text: textBlocks[i].text, width: m.width, fontSize: m.fontSize, lineHeight: m.lineHeight, family: m.family, weight: m.weight, italic: m.italic })) }).boxes;
+    let same = 0, lines = 0, lineSame = 0;
+    const differ = [], byFamily = {};
+    got.boxes.forEach((m, i) => {
+      const r = laid[i];
+      const ok = JSON.stringify(r.lines) === JSON.stringify(m.lines);
+      const f = (byFamily[m.family] ??= { boxes: 0, same: 0, found: r.font === m.family });
+      f.boxes++;
+      if (ok) { same++; f.same++; } else differ.push({ i, text: i % texts.length, family: m.family, size: m.fontSize, width: m.width, weight: m.weight, italic: m.italic, page: m.lines, rust: r.lines });
+      m.lines.forEach((pl, j) => { lines += pl.length; const rl = r.lines[j] ?? []; lineSame += pl.filter((x, q) => rl[q] === x).length; });
+    });
+    console.log(`textlayout ${engine} ${got.version}: ${same} of ${got.boxes.length} boxes laid out by Rust exactly as the page, ${lineSame} of ${lines} line starts the same`);
+    for (const [name, f] of Object.entries(byFamily)) console.log(`textlayout   ${name.padEnd(18)} ${f.same}/${f.boxes}${f.found ? '' : '  (Rust used another font)'}`);
+    const byText = {};
+    for (const d of differ) byText[d.text] = (byText[d.text] ?? 0) + 1;
+    if (differ.length) console.log(`textlayout   differing boxes by text: ${JSON.stringify(byText)}; first: ${JSON.stringify(differ.slice(0, 3))}`);
+  }
+}
 if (ONLY.has('rustlive') && process.argv.includes('--native')) {
   const root = join(dirname(fileURLToPath(import.meta.url)), '..');
   execFileSync('cargo', ['build', '--release', '-q', '-p', 'opennote_native', '--bin', 'opennote_native_cli'], { cwd: root, stdio: 'inherit' });

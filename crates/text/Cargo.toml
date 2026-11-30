@@ -1,0 +1,14 @@
+[package]
+name = "text"
+version = "0.1.0"
+edition = "2021"
+description = "Text boxes laid out by Rust (docs/native-editor.md S3): cosmic-text, checked line for line against the page"
+
+[dependencies]
+# Pinned: the text engine the owner chose (docs/native-editor.md, decision 3). No fontconfig: the
+# font database scans the system's font folders itself (no system library to link).
+cosmic-text = { version = "=0.19.0", default-features = false, features = ["std", "swash"] }
+serde = { version = "1", features = ["derive"] }
+# CSS line breaking done here (cosmic-text shapes): the same versions cosmic-text resolves.
+unicode-linebreak = "0.1.5"
+unicode-segmentation = "1.13"

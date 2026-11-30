@@ -104,6 +104,16 @@ replacement has shipped and matched it.
   autocorrect, paste.
 - Formulas and TikZ rendered off the hot path (decision 4) into textures, laid out at
   `MATH_LAYOUT` as today.
+- Steps:
+  1. (in) Plain boxes laid out by Rust as WebKit lays them out, line for line (crates/text,
+     `--only textlayout`: 308 of 308 boxes, every line start, in WebKit 26.5 and Chromium 156,
+     with the same font files): cosmic-text shapes, WebKit's line-breaking procedure breaks.
+  2. Styled words (spans: weight, slant, size, typeface), lists and their markers, checkboxes,
+     alignment, padding, the box's height; the same bench extended.
+  3. The devices' fonts: the system's (iOS: CoreText's font files; Android: /system/fonts) given
+     to Rust as the page's font stacks resolve them; checked on the devices.
+  4. Drawn by the canvas (glyphs rasterised by swash into its atlas) in place of the pictures of
+     S1 step 3; editing still in the page's contenteditable until the input proxy.
 - **Acceptance**: `richtext`, `boxes`, `latexshift` against the page; the owner's notes open and
   look the same as their PDF exports; old notes load unchanged (the stored format does not change).
 

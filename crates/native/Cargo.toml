@@ -9,6 +9,9 @@ edition = "2021"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [dependencies]
+# Text laid out by Rust (docs/native-editor.md S3): only in the bench's stand-in shell for now
+# (`--features text`), not in the apps until the text engine draws there.
+text = { path = "../text", optional = true }
 canvas = { path = "../canvas" }
 viewport = { path = "../viewport" }
 ink = { path = "../ink" }
@@ -37,6 +40,7 @@ ndk-sys = "0.6"
 
 [features]
 jni = ["dep:jni"]
+text = ["dep:text"]
 
 [dev-dependencies]
 image = { version = "0.25", default-features = false, features = ["png"] }

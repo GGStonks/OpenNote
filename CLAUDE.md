@@ -233,6 +233,19 @@ Smoothness lives in the camera, which the DOM and the canvas share; never in one
   `opennote_doc_check` = '1' also computes each lasso both ways (`doc-check`). `--native --only
   doccheck`: 11 lassos before and after writing, then strokes, an erase and a move undone and
   redone, every result Rust's own and the page's whole (`documentStatus`: checks, differ, whole).
+  Text in Rust (docs/native-editor.md S3, crates/text, cosmic-text 0.19.0 pinned): cosmic-text
+  only shapes; lines are broken in crates/text by WebKit's own procedure (`nextBreakablePosition`),
+  not Unicode's alone nor cosmic-text's wrapping: after every space (spaces hang at the line's
+  end, pre-wrap), between printable ASCII characters by WebKit's table (`ascii_breaks.rs`,
+  generated from WebKit itself: `--only textlayout --pairs [--write]`; WebKit 26.5 breaks after a
+  hyphen before `! $ ) / : ; ? ] }` where Chromium does not), Unicode's rules (UAX #14) where
+  either character is not ASCII, never at a no-break space; a word too long for a line broken by
+  grapheme. `--only textlayout` (no `--native`): ~300 plain boxes in four test fonts given as the
+  same files to the browsers (@font-face) and to Rust, line starts compared in Chromium (this PC)
+  and WebKit (Microsoft's Playwright image `mcr.microsoft.com/playwright:v1.62.1-noble`, Docker:
+  WebKit's libraries are not CachyOS's), bench/textprobe.mjs measuring. Read box widths exactly
+  (getComputedStyle: clientWidth rounds, a 137.5 px box read 138). In the app only behind the
+  native crate's `text` feature (the bench's stand-in shell), not yet in the shells' builds.
 - Three fingers or more (a palm, the three-finger redo tap, the system's gestures) leave the
   content still: no pan, no glide (crates/viewport `moved` and useViewport's onMove alike;
   `three_fingers_or_more_leave_the_page_still`). A gesture whose camera moved less than

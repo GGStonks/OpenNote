@@ -142,6 +142,8 @@ pub fn call(method: &str, meta: &str, data: &[u8]) -> Result<(String, Vec<u8>), 
         "documentPage" => document_service::document_page(meta, data),
         "documentChange" => document_service::document_change(meta, data),
         "documentStatus" => document_service::document_status(meta),
+        #[cfg(feature = "text")]
+        "textLayout" => text_layout(meta),
         "documentSelect" => document_service::document_select(meta),
         "selectInRect" => select_in_rect(meta),
         "selectInLasso" => select_in_lasso(meta),
@@ -300,6 +302,23 @@ fn select_in_rect(meta: &str) -> Result<(String, Vec<u8>), String> {
         .to_string(),
         Vec::new(),
     ))
+}
+
+/// `textLayout` (feature `text`, the bench's stand-in shell): where each box's lines start, laid
+/// out by crates/text. Meta `{ boxes: [BoxText] }`.
+#[cfg(feature = "text")]
+fn text_layout(meta: &str) -> Result<(String, Vec<u8>), String> {
+    #[derive(Deserialize)]
+    struct Req {
+        boxes: Vec<text::BoxText>,
+        /// Font files to add first (the bench's test fonts).
+        #[serde(default)]
+        fonts: Vec<String>,
+    }
+    let r: Req = serde_json::from_str(meta).map_err(|e| format!("textLayout request: {e}"))?;
+    text::load_fonts(&r.fonts)?;
+    let out: Vec<text::Laid> = r.boxes.iter().map(text::lay_out).collect();
+    Ok((json!({ "boxes": out }).to_string(), Vec::new()))
 }
 
 fn select_in_lasso(meta: &str) -> Result<(String, Vec<u8>), String> {
