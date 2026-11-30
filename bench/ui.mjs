@@ -2380,6 +2380,85 @@ if (ONLY.has('nativeblocks')) {
   shell.stdin.end();
 }
 
+// --native --only doccheck. docs/native-editor.md S2 step 1: lassos answered by Rust's copy of the
+// page (document_service.rs, rustCore documentSync / documentSelect), with `opennote_doc_check` on
+// so the page computes each one too: every lasso the same selection, answered by Rust, also after
+// strokes are written (the copy follows the page's commits).
+if (ONLY.has('doccheck')) {
+  const root = join(dirname(fileURLToPath(import.meta.url)), '..');
+  execFileSync('cargo', ['build', '--release', '-q', '-p', 'opennote_native', '--bin', 'opennote_native_cli'], { cwd: root, stdio: 'inherit' });
+  await cdp.send('Emulation.setCPUThrottlingRate', { rate: 1 });
+  const vp = page.viewportSize(), dpr = Number(arg('dpr', 2));
+  const shell = spawn(join(root, 'target/release/opennote_native_cli'), ['--serve', String(vp.width * dpr), String(vp.height * dpr)], { stdio: ['pipe', 'pipe', 'inherit'] });
+  let buf = Buffer.alloc(0);
+  const waiting = [];
+  shell.stdout.on('data', (d) => {
+    buf = Buffer.concat([buf, d]);
+    while (buf.length >= 4 && buf.length >= 4 + buf.readUInt32LE(0)) {
+      const n = buf.readUInt32LE(0);
+      waiting.shift()(buf.subarray(4, 4 + n));
+      buf = buf.subarray(4 + n);
+    }
+  });
+  const rust = (method, req) => new Promise((res) => {
+    waiting.push(res);
+    const m = Buffer.from(method), a = Buffer.alloc(4), b = Buffer.alloc(4);
+    a.writeUInt32LE(m.length);
+    b.writeUInt32LE(req.length);
+    shell.stdin.write(Buffer.concat([a, m, b, req]));
+  });
+  const framed = (obj) => { const m = Buffer.from(JSON.stringify(obj)), h = Buffer.alloc(4); h.writeUInt32LE(m.length); return Buffer.concat([h, m]); };
+  await page.route('**/__rust/*', async (route) => route.fulfill({
+    status: 200, contentType: 'application/octet-stream',
+    body: await rust(route.request().url().split('/__rust/')[1], route.request().postDataBuffer() ?? Buffer.alloc(0)),
+  }));
+  await page.addInitScript(() => {
+    window.OpenNoteNative = { platform: 'ios', version: 'bench', nativeCanvas: true };
+    window.webkit = { messageHandlers: { opennote: { postMessage: async (m) => (m.cmd === 'pendingFiles' ? { files: [] } : {}) } } };
+  });
+  await page.reload();
+  await page.evaluate(() => { localStorage.setItem('opennote_note_views_v1', '{}'); localStorage.setItem('opennote_doc_check', '1'); });
+  await page.reload();
+  await page.getByText('Bench note').first().click();
+  for (let t = 0; t < 2400; t += 300) { await rust('canvasSnapshot', framed({})); await sleep(300); }
+  const cx = vp.width / 2, cy = vp.height / 2;
+  const lasso = async (x, y, rx, ry) => {
+    await page.mouse.move(x + rx, y);
+    await page.mouse.down();
+    for (let i = 1; i <= 48; i++) { const a = (i / 48) * Math.PI * 2; await page.mouse.move(x + Math.cos(a) * rx, y + Math.sin(a) * ry); }
+    await page.mouse.up();
+    await sleep(400);
+    // Let it go (a lasso started inside a selection moves it).
+    await page.keyboard.press('Escape');
+    await sleep(150);
+  };
+  const lassos = [[cx, cy, vp.width * 0.4, vp.height * 0.32], [cx * 0.6, cy * 0.7, 120, 80], [cx * 1.3, cy * 1.2, 90, 160], [cx, cy * 0.5, 260, 40], [cx * 0.8, cy * 1.4, 40, 40]];
+  await page.click('[title^="Lasso"]');
+  for (const l of lassos) await lasso(...l);
+  // Strokes written, then the same lassos: Rust's copy has them.
+  await page.click('[title^="Pen"]');
+  for (let k = 0; k < 3; k++) {
+    await page.mouse.move(cx - 150, cy + k * 40);
+    await page.mouse.down();
+    for (let i = 1; i <= 20; i++) await page.mouse.move(cx - 150 + i * 15, cy + k * 40 + 10 * Math.sin(i / 3));
+    await page.mouse.up();
+    await sleep(300);
+  }
+  await page.click('[title^="Lasso"]');
+  for (const l of lassos) await lasso(...l);
+  const crumbs = await page.evaluate(() => Object.values(JSON.parse(localStorage.getItem('opennote_crashlog_v1') || '{}')).flatMap((x) => x?.crumbs ?? []));
+  const checks = crumbs.filter((c) => c.kind === 'doc-check');
+  const differ = checks.filter((c) => !c.same);
+  const unanswered = checks.filter((c) => c.rust === null).length;
+  const failed = crumbs.filter((c) => c.kind === 'document-sync-failed');
+  const grew = checks.length === 10 && checks[5].page > checks[0].page;
+  const ok = checks.length === 10 && !differ.length && !unanswered && !failed.length && grew;
+  console.log(`doccheck lassos ${checks.length}, same ${checks.length - differ.length}, answered by Rust ${checks.length - unanswered}, strokes taken ${checks.map((c) => c.rust).join(' ')}; sync failures ${failed.length}${failed.length ? ' ' + JSON.stringify(failed[0]) : ''}${ok ? '  ok' : '  FAIL'}`);
+  if (differ.length) console.log('doccheck differ', JSON.stringify(differ.slice(0, 3)));
+  if (!ok) process.exitCode = 1;
+  shell.stdin.end();
+}
+
 // Not in the default run (run it alone: it installs a stand-in iOS shell with the native canvas and
 // the Rust camera): --native --only rustcamera [--record <file>]. rust/DECISIONS.md ADR-006: two
 // fingers move crates/viewport, the canvas follows at the display's rate, the page mirrors it. The

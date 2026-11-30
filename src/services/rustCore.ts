@@ -12,7 +12,7 @@
  */
 import { useEffect, useState } from 'react';
 import { Capacitor, registerPlugin } from '@capacitor/core';
-import { ImageBlock, NoteDocument, Stroke } from '../types';
+import { ImageBlock, NoteDocument, NotePage, Stroke } from '../types';
 import type { ZLayer } from '../editor/zorder';
 import { bytesToBase64, fromBase64, hasNativeCanvas, hasNativeViewport, platformKind } from '../platform';
 import { hasStrokeGeometry, setStrokeGeometry, type InkGeometry } from '../ink/strokeRenderer';
@@ -329,6 +329,65 @@ export function forgetImage(dataUrl: string): void {
   if (k === undefined) return;
   imageKeys.delete(dataUrl);
   imagesHeld.delete(k);
+}
+
+/**
+ * The open note's pages as Rust holds them (crates/native document_service.rs, docs/native-editor.md
+ * S2 step 1): each page whole once, then what each commit changed (strokes added or replaced and
+ * removed, by object; a kind of block whole when its array changed; pictures without their pixels).
+ * One call after another, in the page's order.
+ */
+const docSent = new Map<string, NotePage>();
+let docTail: Promise<unknown> = Promise.resolve();
+const docImages = (b: ImageBlock[] | undefined) => (b ?? []).map((im) => ({ ...im, dataUrl: '' }));
+
+export function documentSync(page: NotePage): Promise<void> {
+  const prev = docSent.get(page.id);
+  if (prev === page) return docTail.then(() => undefined);
+  const only = docSent.size === 0;
+  docSent.set(page.id, page);
+  const run = docTail.then(async () => {
+    try {
+      if (!prev) {
+        await rustCall('documentPage', { page: { ...page, imageBlocks: docImages(page.imageBlocks) }, only });
+        return;
+      }
+      const had = new Set(prev.strokes), now = new Set(page.strokes);
+      const ids = new Set(page.strokes.map((x) => x.id));
+      const add = page.strokes.filter((x) => !had.has(x));
+      const remove = prev.strokes.filter((x) => !now.has(x) && !ids.has(x.id)).map((x) => x.id);
+      const edit: Record<string, unknown> = { pageId: page.id, add, remove };
+      if (prev.latexBlocks !== page.latexBlocks) edit.latexBlocks = page.latexBlocks;
+      if (prev.textBlocks !== page.textBlocks) edit.textBlocks = page.textBlocks ?? [];
+      if (prev.imageBlocks !== page.imageBlocks) edit.imageBlocks = docImages(page.imageBlocks);
+      if (!add.length && !remove.length && Object.keys(edit).length === 3) return;
+      const { meta } = await rustCall('documentEdit', edit);
+      if (meta.missing) await rustCall('documentPage', { page: { ...page, imageBlocks: docImages(page.imageBlocks) } });
+    } catch (err) {
+      // Sent whole again with the next change.
+      if (docSent.get(page.id) === page) docSent.delete(page.id);
+      crashLog.event('document-sync-failed', { error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+  docTail = run;
+  return run;
+}
+
+/** The page left (its note closed): sent whole again if it comes back. */
+export function documentForget(pageId: string): void {
+  docSent.delete(pageId);
+}
+
+/** What a lasso takes on `page`, answered by Rust's copy; null when it cannot (then the page's own). */
+export async function documentSelect(page: NotePage, lasso: { x: number; y: number }[]): Promise<{ strokeIds: string[]; latexIds: string[]; textIds: string[]; imageIds: string[] } | null> {
+  await documentSync(page);
+  try {
+    const { meta } = await rustCall('documentSelect', { pageId: page.id, lasso: lasso.map((p) => [p.x, p.y]), strokes: page.strokes.length });
+    if (!Array.isArray(meta.strokeIds)) return null;
+    return { strokeIds: meta.strokeIds as string[], latexIds: meta.latexIds as string[], textIds: meta.textIds as string[], imageIds: meta.imageIds as string[] };
+  } catch {
+    return null;
+  }
 }
 
 /** Sends the files of `blocks` the canvas does not hold yet (each once: the block's data URL). */

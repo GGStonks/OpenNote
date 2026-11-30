@@ -209,6 +209,11 @@ Smoothness lives in the camera, which the DOM and the canvas share; never in one
   keeps the old one under it until decoded (`prev`: never a blank block). TikZ on dark paper (a
   CSS filter) stays the page's. Each batch logs `block-pictures` (drawn, ms, slowestMs).
   `--native --only nativeblocks [--shots <dir>]`.
+  Rust holds a copy of the open note's pages (crates/native document_service.rs, rustCore
+  `documentSync`: whole once, then each commit's strokes added / removed by object and a kind of
+  block whole when its array changed, pictures without pixels) and answers the lasso from it
+  (`documentSelect`; the page's selectInLasso when it cannot). `opennote_doc_check` = '1' computes
+  both and logs `doc-check`; `--native --only doccheck` (10 lassos, before and after writing).
 - Three fingers or more (a palm, the three-finger redo tap, the system's gestures) leave the
   content still: no pan, no glide (crates/viewport `moved` and useViewport's onMove alike;
   `three_fingers_or_more_leave_the_page_still`). A gesture whose camera moved less than

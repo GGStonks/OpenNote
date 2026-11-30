@@ -10,7 +10,8 @@ shows them as pictures; notes with PDF pages are no longer the page's) are in (3
 text boxes, formulas and TikZ drawn by the canvas as pictures the page renders at rest from the
 SVG export's own markup (services/blockPictures.ts; not the system's web-view snapshot, which
 would catch the toolbar over a block): every note leaves WebKit's gestures unless a box is
-edited (its caret and keyboard). A selection's frame and handles hide while the view moves and
+edited (its caret and keyboard). S2 step 1 is in: Rust's copy of the open page answers the
+lasso (`doccheck`). A selection's frame and handles hide while the view moves and
 return at rest; drawing them natively (visible mid-scroll) is left for later.
 
 ## Why

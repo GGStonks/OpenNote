@@ -27,7 +27,7 @@ import { prewarmTools } from '../editor/prewarm';
 import { ShapeHandle, SnapAdjust, adjustSnappedShape, dragHandle, shapeHandles } from '../editor/shapeEdit';
 import { XY } from '../ink/spline';
 import { haptic } from '../platform';
-import { cameraFeed, canvasFellBack, canvasHealth, deskRgba, fallBackFromNativeCanvas, forgetImage, imageKey, mirrorLaser, rustCanvasImageStatus, rustGetCanvasStats, rustSetCanvasFrame, rustSetCanvasScene } from '../services/rustCore';
+import { cameraFeed, canvasFellBack, canvasHealth, deskRgba, documentForget, documentSelect, documentSync, fallBackFromNativeCanvas, forgetImage, imageKey, mirrorLaser, rustCanvasImageStatus, rustGetCanvasStats, rustSetCanvasFrame, rustSetCanvasScene } from '../services/rustCore';
 import { useCanvasPageStream, useSheetWindow } from '../services/canvasPages';
 import { GestureBus } from '../editor/gestures';
 import {
@@ -43,6 +43,14 @@ import { PdfBackground, PdfPicture } from './PdfBackground';
 import { BlockLayer, BlockPicture, blockBox, blockScale, drawBlock } from '../services/blockPictures';
 
 const NO_IDS: ReadonlySet<string> = new Set();
+/** Lasso selections computed by both Rust and the page, any difference logged (`doc-check`). */
+const DOC_CHECK = (() => {
+  try {
+    return localStorage.getItem('opennote_doc_check') === '1';
+  } catch {
+    return false;
+  }
+})();
 const NO_BLOCKS: ReadonlySet<ImageBlock> = new Set();
 
 export interface ToolSettings {
@@ -1632,6 +1640,16 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
     onBlocksNative(near.every((l) => nativeBlocks.has(l.block.id)));
   }, [onBlocksNative, isNative, printMode, page, nativeBlocks, winTop, winBottom]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  // Rust's copy of the open page (services/rustCore.ts documentSync): the tools ask it.
+  useEffect(() => {
+    if (isNative) void documentSync(page);
+  }, [isNative, page]);
+  useEffect(() => {
+    if (!isNative) return;
+    const id = page.id;
+    return () => documentForget(id);
+  }, [isNative, page.id]);
+
   // The note closed: its scene, the strokes' geometry and the pictures' files the canvas kept go.
   useEffect(() => {
     if (!hasImages) return;
@@ -2943,7 +2961,26 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
           const bounds = computeBounds(pg, sel);
           if (bounds) setSelection({ ...sel, bounds });
         }
-      } else if (loop.length > 3) setSelection(selectInLasso(pageRef.current, loop));
+      } else if (loop.length > 3) {
+        const pg = pageRef.current;
+        if (!isNative) setSelection(selectInLasso(pg, loop));
+        else
+          // Answered by Rust's copy of the page (docs/native-editor.md S2 step 1), the page's own
+          // when it cannot; with `opennote_doc_check` both, and any difference logged.
+          void documentSelect(pg, loop).then((ids) => {
+            if (pageRef.current !== pg) return;
+            const own = !ids || DOC_CHECK ? selectInLasso(pg, loop) : null;
+            if (DOC_CHECK) {
+              const key = (x: { strokeIds: string[]; latexIds: string[]; textIds: string[]; imageIds: string[] } | null) =>
+                x ? [x.strokeIds, x.latexIds, x.textIds, x.imageIds].map((a) => [...a].sort().join(',')).join('|') : '';
+              crashLog.event('doc-check', { same: !!ids && key(ids) === key(own), rust: ids ? ids.strokeIds.length : null, page: own?.strokeIds.length ?? 0, lasso: loop.length });
+            }
+            if (!ids) return setSelection(own);
+            const sel = { pageId: pg.id, ...ids };
+            const bounds = computeBounds(pg, sel);
+            setSelection(bounds ? { ...sel, bounds } : null);
+          });
+      }
     }
     // The committed canvas paints in the same frame as React's commit (layout effect), so the
     // live layer can be cleared on the next frame without flicker.
