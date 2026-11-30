@@ -316,7 +316,10 @@ page's own frame messages through the bridge.
     that (`canvasBudget` sets them for benches and tests). `canvasStats.pages`: held, on the GPU,
     MB against the budgets, uploads, evictions, drawn placements and capsules, time to ink of each
     page entering the view (p50 / p95 / max), `inkCompleteMs` (the last time every page in view
-    got its ink).
+    got its ink, `clock_ms`), `inkReadyMs` (how long that took from the frame being asked for:
+    the canvas made or a note's frame set). `telemetry.droppedFramePct` counts a frame dropped
+    when it came over 1.5 display intervals late, over moving frames only (gaps over 50 ms are
+    the canvas at rest).
   - Never a hole: a page in view whose scene is not there yet shows its paper (its placement is
     drawn), never another page's ink.
   - The page's DOM (CanvasPage `useSheetWindow`): while the canvas draws the note, only the sheets

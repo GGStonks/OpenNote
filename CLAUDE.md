@@ -185,6 +185,12 @@ Smoothness lives in the camera, which the DOM and the canvas share; never in one
   delays the canvas's frames by part of a frame when the page lays out). 3.0.3, with no pacing:
   `workP95` 16.9 ms after seconds at rest, every tick waiting two refreshes in `nextDrawable`.
   Each pinch entry's `drawnFps` is the frames drawn per second (`fps` counts display-link ticks).
+- Three fingers or more (a palm, the three-finger redo tap, the system's gestures) leave the
+  content still: no pan, no glide (crates/viewport `moved` and useViewport's onMove alike;
+  `three_fingers_or_more_leave_the_page_still`). A gesture whose camera moved less than
+  `MOVE_SLOP` (3 view px) is not recorded (record.rs: taps and resting fingers were most of
+  `fpsDrops`), and one still open after `AWAY_MS` (1 s) without display frames ends at its last
+  tick (a scroll once spanned 29.6 s in the background).
 - Every gesture is recorded: `kind: 'scroll'` for one finger (a scroll, or a fling with its
   glide), `'pinch'` for two (`fingers`). Until 3.0.8 only two fingers started a record: no scroll or
   fling was ever logged. Each entry says where its frames dropped: `startFps` (drawn fps over the
@@ -333,7 +339,10 @@ show the iPad's compositing cost).
   Extra scenarios: `--only canvasmem` (canvas backing memory per zoom; keep every canvas under
   WebKit's GPU limit, 5120x2880 px), `--only stress` (40 zoom/scroll rounds: nothing may pile up),
   and with `--shots <dir>`: `selshots` (an enlarged selection, zoomed in), `dragshots` (resizing a
-  selection, zoomed in), `liveshots` (a stroke while the pen is down and after: they must match).
+  selection, zoomed in), `selbar` (the lasso's bar: SelectionBar.tsx, a 44 px glass pill of six
+  buttons at most, 12 px above the selection's frame and rotate handle or below it, clear of the
+  top bars and the dock, faded out with no touches while the view moves or the selection is
+  dragged, placed again 140 ms after it rests; tablet and phone), `liveshots` (a stroke while the pen is down and after: they must match).
   `--only zpinch` (pinching from an already zoomed-in page: frames, and the ink canvases on screen mid-pinch).
   `--latex` adds a LaTeX block (two ink layers, as after a conversion); `--landscape` an iPad
   held sideways (the page fits at about 140%).
@@ -438,8 +447,11 @@ show the iPad's compositing cost).
   (`data-tool-dock`) is never wider or taller than the screen: its tools are a strip that scrolls
   (ends fade where tools lie beyond, the chosen tool is scrolled into view, `useScrollStrip`), its
   popovers anchor to the dock outside the strip's clip, and the colour and width dots show from
-  `sm` (the popovers hold the same). Bars along the bottom (selection, paste, zoom) stand above a
-  bottom dock (Editor `dockLift`). `--only header` checks 280-1920 px wide screens for
+  `sm` (the popovers hold the same). Bars along the bottom (paste, zoom) stand above a
+  bottom dock (Editor `dockLift`); the selection bar floats by the selection (`--only selbar`).
+  Glass (`.glass-pill`, theme.ts `glass` / `border` / `rim`): a 0.5 px edge, an inset 1 px
+  highlight, `rounded-full` bars and dock, `glass-chosen` for the chosen tool, `glass-press`
+  for presses; no `color-mix` (the Android 10 WebView is Chrome 74). `--only header` checks 280-1920 px wide screens for
   overlapping, cut or under-36 px buttons and a dock off the screen (3.0.1's 640 px dock hung off
   both sides of a phone held upright).
 - Anything drawn over the note that takes touches (dialogs, sheets, popovers, the toolbar) carries

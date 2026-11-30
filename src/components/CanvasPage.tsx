@@ -2949,9 +2949,10 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
           setEditHandles(null);
           setLiveBounds(null);
           requestRender();
+          releaseLive();
         }
       }),
-    [gestures, requestRender]
+    [gestures, requestRender, releaseLive]
   );
 
   // Selection layers (Notability style blue glow). Idle: only the glow, on a canvas under the
@@ -3199,6 +3200,9 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
     setEditHandles(null);
     setLiveBounds(null);
     requestRender();
+    // The handle's drag was the live canvas's use: its memory goes back (a screen's worth, kept
+    // until the next stroke before, the crash report's `canvases: 1` of 7-21 MB at rest).
+    releaseLive();
   };
 
   // ------------------------------------------------------------------ render
@@ -3451,6 +3455,7 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
           </svg>
           {/* Rotate handle, and the rotation from the original orientation (with a reset to 0°). */}
           <div
+            data-selection-rotate
             className={`absolute left-1/2 flex items-center pointer-events-none ${shownBounds.y < 80 ? 'top-full flex-col-reverse' : 'bottom-full flex-col'}`}
             style={{
               transform: `translateX(-50%) scale(${Math.max(1, 1 / zoom)})`,

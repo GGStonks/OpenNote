@@ -576,7 +576,7 @@ if (ONLY.has('uishots') && arg('shots')) {
   await hl.click();
   await sleep(300);
   await shot('highlighter');
-  await page.locator('button[title="Text"]').first().click();
+  await page.locator('button[title="Text Box"]').first().click();
   await sleep(200);
   await mouse('mousePressed', 300, 700);
   await mouse('mouseReleased', 300, 700, 0);
@@ -600,7 +600,7 @@ if (ONLY.has('boxes')) {
   await reopen();
   await cdp.send('Emulation.setCPUThrottlingRate', { rate: 1 });
   const count = () => page.evaluate(() => document.querySelectorAll('textarea').length + document.querySelectorAll('.whitespace-pre-wrap.break-words').length);
-  await page.locator('button[title="Text"]').first().click();
+  await page.locator('button[title="Text Box"]').first().click();
   await sleep(200);
   await mouse('mousePressed', 300, 760);
   await mouse('mouseReleased', 300, 760, 0);
@@ -3598,6 +3598,108 @@ if (ONLY.has('popups')) {
   }
   console.log(`popups ${bad ? `${bad} OFF SCREEN` : 'all on screen'}`);
 }
+// --only selbar [--shots <dir>]: the lasso's selection bar (SelectionBar.tsx) on a tablet and a
+// phone: at most 320 px wide, wholly on screen, clear of the top bars, the dock and the selection
+// (its frame and rotate handle), 12 px above it or below it when there is no room above; hidden
+// (no touches) while the note scrolls, back by the selection, at its new place, once it rests.
+if (ONLY.has('selbar')) {
+  let bad = 0;
+  for (const [name, w, h] of [['phone', 390, 844], ['tablet', 1024, 1366]]) {
+    await page.setViewportSize({ width: w, height: h });
+    // From the note's first page (the view the previous run scrolled to is given back otherwise).
+    await page.evaluate(() => localStorage.removeItem('opennote_note_views_v1'));
+    await reopen();
+    for (let i = 0; i < 3 && !(await page.locator('[data-sheet="0"]').count()); i++) {
+      // A phone's card opens from its picture (its title row holds the card's menu).
+      const b = await page.getByText('Bench note').first().boundingBox();
+      if (b) await page.mouse.click(b.x + b.width / 2, b.y - 150);
+      await sleep(2500);
+    }
+    await cdp.send('Emulation.setCPUThrottlingRate', { rate: 1 });
+    const toScreen = async (x, y) => page.evaluate(([x, y]) => {
+      const el = document.querySelector('[data-sheet="0"]');
+      const r = el.getBoundingClientRect(), k = r.width / el.offsetWidth;
+      return [r.left + x * k, r.top + y * k];
+    }, [x, y]);
+    await page.locator('button[title^="Lasso"]').first().click();
+    await sleep(200);
+    const loop = [[90, 300], [700, 300], [700, 520], [90, 520], [90, 302]];
+    const pts = [];
+    for (let i = 0; i < loop.length - 1; i++) for (let t = 0; t < 1; t += 0.1) pts.push([loop[i][0] + (loop[i + 1][0] - loop[i][0]) * t, loop[i][1] + (loop[i + 1][1] - loop[i][1]) * t]);
+    const screen = [];
+    for (const [x, y] of pts) screen.push(await toScreen(x, y));
+    await mouse('mousePressed', screen[0][0], screen[0][1], 0.5);
+    for (const [x, y] of screen.slice(1)) { await mouse('mouseMoved', x, y, 0.5); await sleep(8); }
+    await mouse('mouseReleased', screen[screen.length - 1][0], screen[screen.length - 1][1], 0);
+    await sleep(600);
+    const measure = () => page.evaluate(() => {
+      const bar = document.querySelector('[data-selection-bar]');
+      if (!bar) return null;
+      const pill = bar.firstElementChild.getBoundingClientRect();
+      const rects = [...document.querySelectorAll('[data-selection-box], [data-selection-rotate]')].map((e) => e.getBoundingClientRect());
+      const sel = rects.length ? { l: Math.min(...rects.map((r) => r.left)), t: Math.min(...rects.map((r) => r.top)), r: Math.max(...rects.map((r) => r.right)), b: Math.max(...rects.map((r) => r.bottom)) } : null;
+      const obstacles = [...document.querySelectorAll('[data-editor-bar] > *, [data-tool-dock]')].map((e) => e.getBoundingClientRect()).filter((r) => r.width > 0);
+      const meets = (a, b) => a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom;
+      return {
+        state: bar.dataset.state, opacity: Number(getComputedStyle(bar).opacity), events: getComputedStyle(bar).pointerEvents,
+        w: pill.width, h: pill.height, x: pill.left, y: pill.top,
+        onScreen: pill.left >= 0 && pill.top >= 0 && pill.right <= innerWidth && pill.bottom <= innerHeight,
+        overBars: obstacles.some((o) => meets(pill, o)),
+        sel, overSel: sel ? meets(pill, { left: sel.l, top: sel.t, right: sel.r, bottom: sel.b }) : false,
+        gap: sel ? (pill.bottom <= sel.t ? sel.t - pill.bottom : pill.top >= sel.b ? pill.top - sel.b : -1) : NaN,
+        centred: sel ? Math.abs(pill.left + pill.width / 2 - (sel.l + sel.r) / 2) : NaN,
+      };
+    });
+    const check = (label, m, wantGap = true) => {
+      if (!m) { console.log(`selbar ${name} ${label}: no bar`); bad++; return; }
+      const fails = [];
+      if (m.w > 320) fails.push(`${m.w.toFixed(0)} px wide`);
+      if (m.h < 40 || m.h > 44) fails.push(`${m.h.toFixed(0)} px tall`);
+      if (!m.onScreen) fails.push('off screen');
+      if (m.overBars) fails.push('over the bars');
+      if (wantGap && m.overSel) fails.push('over the selection');
+      if (wantGap && m.gap >= 0 && Math.abs(m.gap - 12) > 1.5) fails.push(`gap ${m.gap.toFixed(1)}`);
+      if (m.state !== 'shown' || m.opacity < 0.99) fails.push(`${m.state} opacity ${m.opacity}`);
+      bad += fails.length ? 1 : 0;
+      console.log(`selbar ${name} ${label}: ${m.w.toFixed(0)}x${m.h.toFixed(0)} at ${m.x.toFixed(0)},${m.y.toFixed(0)}  gap ${m.gap.toFixed(1)}  off-centre ${m.centred.toFixed(1)}  ${fails.length ? fails.join(', ') : 'ok'}`);
+    };
+    const m0 = await measure();
+    check('placed', m0);
+    if (arg('shots')) await page.screenshot({ path: join(arg('shots'), `selbar-${name}.png`) });
+    // Scrolling: hidden at once, no touches; back after it rests, by the selection.
+    const [cx, cy] = [w / 2, h / 2];
+    await page.mouse.move(cx, cy);
+    await page.mouse.wheel(0, 160);
+    await sleep(40);
+    const mid = await measure();
+    const hidden = mid && mid.state === 'hidden' && mid.events === 'none';
+    if (!hidden) bad++;
+    console.log(`selbar ${name} while scrolling: ${mid ? `${mid.state}, opacity ${mid.opacity.toFixed(2)}, pointer-events ${mid.events}` : 'no bar'}  ${hidden ? 'ok' : 'NOT HIDDEN'}`);
+    await sleep(600);
+    const m1 = await measure();
+    check('after the scroll', m1);
+    if (m0 && m1 && m0.sel && m1.sel) {
+      const followed = Math.abs((m1.y - m0.y) - (m1.sel.t - m0.sel.t)) < 1.5 || m1.gap >= 0;
+      console.log(`selbar ${name} moved with the selection: bar ${(m1.y - m0.y).toFixed(1)} px, selection ${(m1.sel.t - m0.sel.t).toFixed(1)} px  ${followed ? 'ok' : 'NO'}`);
+      if (!followed) bad++;
+    }
+    // The selection near the top: the bar goes below it.
+    const top = await page.evaluate(() => document.querySelector('[data-selection-box]')?.getBoundingClientRect().top ?? 90);
+    await page.mouse.wheel(0, top - 90);
+    await sleep(700);
+    const m2 = await measure();
+    check('selection at the top', m2);
+    if (m2 && m2.sel) {
+      const below = m2.y >= m2.sel.b;
+      console.log(`selbar ${name} flips below: ${below ? 'ok' : 'NO'}`);
+      if (!below) bad++;
+    }
+    if (arg('shots')) await page.screenshot({ path: join(arg('shots'), `selbar-${name}-top.png`) });
+    await page.keyboard.press('Escape');
+  }
+  console.log(`selbar ${bad ? `${bad} problems` : 'all ok'}`);
+}
+
 // --only header: the editor's top bar and tool dock at many screen widths (phones to desktops): no
 // two of the bar's buttons (or the title) may overlap, all must be on the screen, and the dock must
 // lie within the screen (a strip that scrolls when the tools do not fit). On a 360 px phone undo and
@@ -3961,7 +4063,7 @@ if (ONLY.has('richtext')) {
     return tb ? { text: tb.text, paras: tb.paras, background: tb.background, radius: tb.radius, align: tb.align, padding: tb.padding, strike: tb.strike } : null;
   });
   const bar = (title) => page.locator(`[data-text-format] button[title="${title}"]`).first().dispatchEvent('pointerdown');
-  await page.locator('button[title="Text"]').first().click();
+  await page.locator('button[title="Text Box"]').first().click();
   await sleep(300);
   await page.mouse.click(300, 980);
   await sleep(600);
@@ -4084,7 +4186,7 @@ if (ONLY.has('selsvg')) {
     return [r.left + x * k, r.top + y * k];
   }, [x, y]);
   // A text box with a styled list.
-  await page.locator('button[title="Text"]').first().click();
+  await page.locator('button[title="Text Box"]').first().click();
   await sleep(200);
   const [tx, ty] = await toScreen(450, 360);
   await page.mouse.click(tx, ty);
@@ -4126,6 +4228,9 @@ if (ONLY.has('selsvg')) {
   for (const [x, y] of screen.slice(1)) { await mouse('mouseMoved', x, y, 0.5); await sleep(8); }
   await mouse('mouseReleased', screen[screen.length - 1][0], screen[screen.length - 1][1], 0);
   await sleep(800);
+  // The selection bar's overflow menu holds "Export as SVG" (SelectionBar.tsx).
+  await page.locator('[data-selection-bar] button[title="More"]').first().click();
+  await sleep(150);
   await page.locator('button[title="Export as SVG"]').first().click();
   await sleep(400);
   if (arg('shots')) await page.screenshot({ path: join(arg('shots'), 'selsvg-sheet.png') });
@@ -4164,7 +4269,8 @@ if (ONLY.has('selsvg')) {
   // The whole note's SVG (Export → Vector SVG) is written by the same code.
   saved = null;
   await page.keyboard.press('Escape');
-  await page.locator('button[title="Done"]').first().click().catch(() => undefined);
+  await page.locator('[data-selection-bar] button[title="More"]').first().click({ timeout: 2000 }).catch(() => undefined);
+  await page.locator('button[title="Done"]').first().click({ timeout: 2000 }).catch(() => undefined);
   await sleep(300);
   const exportBtn = page.locator('button[title="Export"]').first();
   if (await exportBtn.isVisible()) await exportBtn.click();

@@ -549,6 +549,10 @@ fn hist_seq_time(v: &View, seq: u64) -> Option<f64> {
     None
 }
 
+/// A gap between display frames longer than this is the app away (background, screen locked),
+/// not a slow frame (ms).
+const AWAY_MS: f64 = 1000.0;
+
 /// How far the canvas may trail the newest camera to stay with the page's DOM (ms): six of the
 /// page's frames (its push, its frame, its reply: two or three when it keeps up), 66 ms at
 /// 120 Hz. Further behind (a page stalled by a long frame) it is not waited for.
@@ -566,6 +570,13 @@ pub(crate) fn draw_tick(t_ms: f64) -> Option<(f64, f64, f64)> {
             finish(v, t_ms);
             v.tick_t = t_ms;
             return None;
+        }
+        // No display frames for a while (the app in the background, the screen locked): a gesture
+        // still open ends at its last tick, so it does not take the time away in (a scroll logged
+        // 29.6 s long).
+        if v.rec.is_some() && v.tick_t > 0.0 && t_ms - v.tick_t > AWAY_MS {
+            let last = v.tick_t;
+            finish(v, last);
         }
         let resample_lead = if v.hz > 0.0 {
             (1000.0 / v.hz * 0.65).clamp(3.0, 8.0)
@@ -682,6 +693,7 @@ pub(crate) fn draw_tick(t_ms: f64) -> Option<(f64, f64, f64)> {
         v.drawn_t = draw_cam_t;
         if let Some(r) = v.rec.as_mut() {
             r.tick(t_ms, false);
+            r.camera(c.x, c.y, c.ez);
             r.held(held);
             r.fingers(v.vp.fingers());
             r.placed(t_ms - draw_cam_t, alone);
@@ -782,8 +794,10 @@ pub(crate) fn drew(ink_paper: f64) {
 fn finish(v: &mut View, now_ms: f64) {
     if let Some(r) = v.rec.take() {
         let events = v.vp.events.saturating_sub(r.events0());
-        // Filter phantom 1-event pinches: genuine pinches have >= 2 events and >= 2 ticks
-        if events < 2 || r.ticks_len() < 2 {
+        // Filter phantom 1-event pinches: genuine pinches have >= 2 events and >= 2 ticks. A
+        // touch that never moved the camera (a tap, a palm, a finger resting) is no gesture
+        // either: those were most of `fpsDrops` (drawn 0, worstFps 0).
+        if events < 2 || r.ticks_len() < 2 || !r.moved() {
             return;
         }
         v.gestures += 1;

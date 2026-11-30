@@ -206,10 +206,8 @@ const ToolDockButton: React.FC<{
     aria-label={title}
     aria-pressed={active}
     data-active={active || undefined}
-    className={`flex-shrink-0 min-w-[40px] min-h-[40px] h-10 w-10 sm:h-11 sm:w-11 rounded-2xl flex items-center justify-center relative transition-[background-color,color,box-shadow,transform] duration-150 active:scale-95 ${
-      active
-        ? 'bg-blue-600 text-white shadow-md shadow-blue-600/30'
-        : 'text-gray-700 dark:text-gray-200 hover:bg-black/5 dark:hover:bg-white/10'
+    className={`flex-shrink-0 min-w-[40px] min-h-[40px] h-10 w-10 rounded-full flex items-center justify-center relative glass-press ${
+      active ? 'glass-chosen' : 'text-gray-700 dark:text-gray-200 hover:bg-black/5 dark:hover:bg-white/10'
     }`}
   >
     {children}
@@ -232,7 +230,7 @@ const DockPopover: React.FC<{
       data-ui-panel
       data-no-pan
       data-viewport-hole
-      className={`absolute z-50 glass-pill rounded-3xl p-4 shadow-2xl w-80 max-w-[calc(100vw-24px)] max-h-[calc(100dvh-120px)] overscroll-contain overflow-y-auto no-scrollbar pop-enter text-gray-900 dark:text-gray-100 ${positionClass}`}
+      className={`absolute z-50 glass-pill rounded-[20px] p-4 w-80 max-w-[calc(100vw-24px)] max-h-[calc(100dvh-120px)] overscroll-contain overflow-y-auto no-scrollbar pop-enter text-gray-900 dark:text-gray-100 ${positionClass}`}
     >
       {children}
     </OnScreen>
@@ -247,7 +245,7 @@ const HeaderPopover: React.FC<{
     data-ui-panel
     data-no-pan
     data-viewport-hole
-    className={`absolute top-full mt-2 z-50 glass-pill rounded-3xl p-4 shadow-2xl w-80 max-w-[calc(100vw-24px)] max-h-[calc(100dvh-90px)] overscroll-contain overflow-y-auto no-scrollbar pop-enter text-gray-900 dark:text-gray-100 ${
+    className={`absolute top-full mt-2 z-50 glass-pill rounded-[20px] p-4 w-80 max-w-[calc(100vw-24px)] max-h-[calc(100dvh-90px)] overscroll-contain overflow-y-auto no-scrollbar pop-enter text-gray-900 dark:text-gray-100 ${
       align === 'right' ? 'right-0' : 'left-0'
     }`}
   >
@@ -377,7 +375,7 @@ export const Toolbar: React.FC<ToolbarProps> = (p) => {
       : 'fixed bottom-[calc(1rem+var(--sa-bottom))] left-1/2 -translate-x-1/2 z-40 max-w-[calc(100vw-1.5rem-var(--sa-left)-var(--sa-right))]';
   const strip = useScrollStrip(vertical, tools.tool);
 
-  const barBtn = 'min-w-[40px] min-h-[40px] h-10 w-10 sm:h-9 sm:w-9 sm:min-w-[36px] sm:min-h-[36px] flex flex-shrink-0 items-center justify-center rounded-xl active:scale-95 transition';
+  const barBtn = 'min-w-[40px] min-h-[40px] h-10 w-10 flex flex-shrink-0 items-center justify-center rounded-full glass-press';
 
   return (
     <>
@@ -386,7 +384,7 @@ export const Toolbar: React.FC<ToolbarProps> = (p) => {
           ========================================================================= */}
       <div data-editor-bar className="fixed top-[calc(0.75rem+var(--sa-top))] left-[calc(0.75rem+var(--sa-left))] right-[calc(0.75rem+var(--sa-right))] z-30 pointer-events-none flex items-center justify-between gap-2 sm:gap-3 select-none">
         {/* Top-Left Island: shrinks first (the title gives up its room). */}
-        <div data-no-pan data-viewport-hole className="glass-pill rounded-2xl px-1.5 py-1 sm:px-2 sm:py-1.5 flex items-center gap-1 sm:gap-1.5 pointer-events-auto min-w-0 flex-1 sm:flex-initial sm:max-w-md">
+        <div data-no-pan data-viewport-hole className="glass-pill rounded-full px-1.5 py-1 flex items-center gap-1 sm:gap-1.5 pointer-events-auto min-w-0 flex-1 sm:flex-initial sm:max-w-md">
           <button
             onClick={p.onBack}
             className={`${barBtn} text-blue-600 dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-900/20`}
@@ -399,7 +397,7 @@ export const Toolbar: React.FC<ToolbarProps> = (p) => {
           <button
             onClick={p.onTogglePages}
             className={`${barBtn} !hidden sm:!flex ${
-              p.pagesOpen ? 'bg-blue-600 text-white shadow-sm' : 'text-gray-700 dark:text-gray-200 hover:bg-black/5 dark:hover:bg-white/10'
+              p.pagesOpen ? 'glass-chosen' : 'text-gray-700 dark:text-gray-200 hover:bg-black/5 dark:hover:bg-white/10'
             }`}
             title="Pages"
             aria-label="Pages"
@@ -411,14 +409,14 @@ export const Toolbar: React.FC<ToolbarProps> = (p) => {
           <input
             value={p.title}
             onChange={(e) => p.setTitle(e.target.value)}
-            className="hidden min-[300px]:block font-semibold text-sm sm:text-base bg-transparent rounded-lg px-1.5 sm:px-2 h-10 sm:h-9 min-w-0 flex-1 sm:flex-none sm:w-48 text-gray-900 dark:text-gray-100 truncate focus:outline-none focus:ring-1 focus:ring-blue-500 hover:bg-black/5 dark:hover:bg-white/5 transition select-text"
+            className="hidden min-[300px]:block font-semibold text-sm sm:text-base bg-transparent rounded-full px-2 h-10 min-w-0 flex-1 sm:flex-none sm:w-48 text-gray-900 dark:text-gray-100 truncate focus:outline-none focus:ring-1 focus:ring-blue-500 hover:bg-black/5 dark:hover:bg-white/5 transition select-text"
             title="Rename note"
             aria-label="Note title"
           />
 
           <button
             onClick={p.onTogglePages}
-            className={`h-10 sm:h-9 px-2 rounded-xl text-xs font-semibold tabular-nums flex-shrink-0 whitespace-nowrap transition ${
+            className={`h-10 px-2.5 rounded-full text-xs font-semibold tabular-nums flex-shrink-0 whitespace-nowrap transition ${
               p.pagesOpen ? 'bg-blue-600 text-white sm:bg-transparent sm:text-gray-500 sm:dark:text-gray-400' : 'text-gray-500 dark:text-gray-400 hover:bg-black/5 dark:hover:bg-white/10'
             }`}
             title="Pages"
@@ -429,7 +427,7 @@ export const Toolbar: React.FC<ToolbarProps> = (p) => {
         </div>
 
         {/* Top-Right Island */}
-        <div ref={headerPop.ref} data-no-pan data-viewport-hole className="glass-pill rounded-2xl px-1.5 py-1 sm:px-2 sm:py-1.5 flex items-center gap-0.5 sm:gap-1 pointer-events-auto relative flex-shrink-0">
+        <div ref={headerPop.ref} data-no-pan data-viewport-hole className="glass-pill rounded-full px-1.5 py-1 flex items-center gap-0.5 sm:gap-1 pointer-events-auto relative flex-shrink-0">
           <button
             onClick={p.onUndo}
             disabled={!p.canUndo}
@@ -450,7 +448,7 @@ export const Toolbar: React.FC<ToolbarProps> = (p) => {
             <Redo2 className="w-5 h-5" strokeWidth={1.75} />
           </button>
 
-          <div className="h-5 w-px bg-gray-300 dark:bg-white/10 mx-0.5 hidden sm:block" />
+          <div className="h-5 w-px bg-[rgba(128,128,128,0.22)] mx-0.5 hidden sm:block" />
 
           {/* Audio slot */}
           <div className="flex items-center">
@@ -460,9 +458,9 @@ export const Toolbar: React.FC<ToolbarProps> = (p) => {
           {/* AI Assist button */}
           <button
             onClick={() => headerPop.setOpen(headerPop.open === 'ai' ? null : 'ai')}
-            className={`min-w-[36px] min-h-[36px] h-9 px-2.5 rounded-xl hidden sm:flex items-center gap-1.5 text-xs font-semibold active:scale-95 transition ${
+            className={`min-w-[40px] min-h-[40px] h-10 px-3 rounded-full hidden sm:flex items-center gap-1.5 text-xs font-semibold glass-press ${
               headerPop.open === 'ai'
-                ? 'bg-blue-600 text-white shadow-sm'
+                ? 'glass-chosen'
                 : 'text-blue-600 dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-900/20'
             }`}
             title="AI Assist (Qwen3-VL)"
@@ -474,9 +472,9 @@ export const Toolbar: React.FC<ToolbarProps> = (p) => {
           {/* Cast button with live indicator */}
           <button
             onClick={() => headerPop.setOpen(headerPop.open === 'mirror' ? null : 'mirror')}
-            className={`min-w-[36px] min-h-[36px] h-9 w-9 hidden sm:flex items-center justify-center rounded-xl relative active:scale-95 transition ${
+            className={`min-w-[40px] min-h-[40px] h-10 w-10 hidden sm:flex items-center justify-center rounded-full relative glass-press ${
               headerPop.open === 'mirror' || p.isMirrorActive
-                ? 'bg-blue-600 text-white shadow-sm'
+                ? 'glass-chosen'
                 : 'text-gray-700 dark:text-gray-200 hover:bg-black/5 dark:hover:bg-white/10'
             }`}
             title="Cast to PC"
@@ -684,7 +682,7 @@ export const Toolbar: React.FC<ToolbarProps> = (p) => {
         data-cutout-clear
         data-no-pan
         data-viewport-hole
-        className={`glass-pill rounded-3xl p-1.5 flex shadow-2xl transition-[transform,opacity] duration-300 pointer-events-auto ${dockOrientationClass}`}
+        className={`glass-pill rounded-full p-[5px] flex transition-[transform,opacity] duration-300 pointer-events-auto ${dockOrientationClass}`}
       >
         <div
           ref={strip.ref}
@@ -986,7 +984,7 @@ export const Toolbar: React.FC<ToolbarProps> = (p) => {
         {/* =====================================================================
             1-TAP FAVORITE COLOR DOTS
             ===================================================================== */}
-        <div className={`bg-gray-300 dark:bg-white/15 hidden sm:block flex-shrink-0 ${vertical ? 'w-5 h-px my-0.5' : 'h-5 w-px mx-0.5'}`} />
+        <div className={`bg-[rgba(128,128,128,0.22)] hidden sm:block flex-shrink-0 ${vertical ? 'w-5 h-px my-0.5' : 'h-5 w-px mx-0.5'}`} />
 
         <div className={`hidden sm:flex items-center gap-1 ${vertical ? 'flex-col' : ''}`}>
           {quickColors.map((color) => {
@@ -1019,7 +1017,7 @@ export const Toolbar: React.FC<ToolbarProps> = (p) => {
         {/* =====================================================================
             1-TAP WIDTH PRESET DOTS
             ===================================================================== */}
-        <div className={`bg-gray-300 dark:bg-white/15 hidden sm:block flex-shrink-0 ${vertical ? 'w-5 h-px my-0.5' : 'h-5 w-px mx-0.5'}`} />
+        <div className={`bg-[rgba(128,128,128,0.22)] hidden sm:block flex-shrink-0 ${vertical ? 'w-5 h-px my-0.5' : 'h-5 w-px mx-0.5'}`} />
 
         <div className={`hidden sm:flex items-center gap-1 px-0.5 ${vertical ? 'flex-col' : ''}`}>
           {widthPresets.map((w, idx) => {

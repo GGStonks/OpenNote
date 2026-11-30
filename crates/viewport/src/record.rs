@@ -106,7 +106,15 @@ pub struct GestureRecorder {
     link_max: f64,
     lock_max: f64,
     held: u64,
+    /// The camera at the first tick (content corner in view px, scale) and whether it has since
+    /// moved past `MOVE_SLOP` (`moved`).
+    from: Option<(f64, f64, f64)>,
+    moved: bool,
 }
+
+/// A gesture whose camera moved less than this (view px; the zoom by less than this over the
+/// view's ~1000 px) was a touch, not a scroll or a pinch: it is not recorded.
+pub const MOVE_SLOP: f64 = 3.0;
 
 impl GestureRecorder {
     /// Starts at `t_ms`, the zoom then `z0`; `events` / `rebases`: the viewport's counters now;
@@ -136,6 +144,8 @@ impl GestureRecorder {
             link_max: 0.0,
             lock_max: 0.0,
             held: 0,
+            from: None,
+            moved: false,
         }
     }
 
@@ -266,6 +276,29 @@ impl GestureRecorder {
 
     pub fn ticks_len(&self) -> usize {
         self.ticks.len()
+    }
+
+    /// The camera at a tick: its content corner (view px) and scale.
+    pub fn camera(&mut self, x: f64, y: f64, ez: f64) {
+        if !(x.is_finite() && y.is_finite() && ez.is_finite() && ez > 0.0) {
+            return;
+        }
+        match self.from {
+            None => self.from = Some((x, y, ez)),
+            Some((x0, y0, z0)) => {
+                if (x - x0).abs() > MOVE_SLOP
+                    || (y - y0).abs() > MOVE_SLOP
+                    || (ez / z0 - 1.0).abs() * 1000.0 > MOVE_SLOP
+                {
+                    self.moved = true;
+                }
+            }
+        }
+    }
+
+    /// Whether the camera moved past `MOVE_SLOP` during the gesture.
+    pub fn moved(&self) -> bool {
+        self.moved
     }
 
     /// The summary at rest (`t_ms`), zoom `z`, the viewport's counters then.

@@ -800,6 +800,7 @@ impl CanvasHost {
         // The CPU's part: the wait for a drawable is the display's (Pace::acquire_ms).
         let cpu_prepare_us = ((ms - self.pace.acquire_ms).max(0.0) * 1000.0) as u64;
         let bytes_uploaded = self.pages.stats().gpu_bytes.saturating_sub(bytes_before);
+        self.telemetry.set_budget((self.frame_ms * 1000.0) as u64);
         self.telemetry.record(FrameSample {
             frame_dt_us,
             cpu_prepare_us,

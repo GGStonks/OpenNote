@@ -19,7 +19,9 @@ interface ThemeDef {
   /** Surfaces (hex). */
   ui: Record<'app' | 'desk' | 'card' | 'side' | 'panel' | 'raised' | 'high' | 'bar' | 'white', string>;
   glass: string;
+  /** The glass's outer edge (a 0.5 px definition line) and its inner hairline highlight. */
   border: string;
+  rim: string;
   shadowFloat: string;
   accent: string;
 }
@@ -38,9 +40,10 @@ export const THEMES: Record<UiTheme, ThemeDef> = {
     preview: ['#F2F2F7', '#FFFFFF', '#111827'],
     gray: GRAY,
     ui: { app: '#F2F2F7', desk: '#E5E5EA', card: '#F9F9FB', side: '#ECECF1', panel: '#FFFFFF', raised: '#F3F4F6', high: '#E5E7EB', bar: '#1C1C1E', white: '#FFFFFF' },
-    glass: 'rgba(255, 255, 255, 0.80)',
-    border: 'rgba(15, 23, 42, 0.08)',
-    shadowFloat: '0 8px 28px rgba(0, 0, 0, 0.08), 0 1px 2px rgba(0, 0, 0, 0.04)',
+    glass: 'rgba(255, 255, 255, 0.72)',
+    border: 'rgba(0, 0, 0, 0.08)',
+    rim: 'rgba(255, 255, 255, 0.65)',
+    shadowFloat: '0 8px 28px rgba(0, 0, 0, 0.10), 0 2px 6px rgba(0, 0, 0, 0.05)',
     accent: '#2563EB',
   },
   dark: {
@@ -49,9 +52,10 @@ export const THEMES: Record<UiTheme, ThemeDef> = {
     preview: ['#121214', '#1C1C1E', '#F3F4F6'],
     gray: GRAY,
     ui: { app: '#121214', desk: '#0E0E10', card: '#2C2C2E', side: '#1C1C1E', panel: '#1C1C1E', raised: '#2C2C2E', high: '#3A3A3C', bar: '#1C1C1E', white: '#FFFFFF' },
-    glass: 'rgba(24, 26, 32, 0.78)',
-    border: 'rgba(255, 255, 255, 0.09)',
-    shadowFloat: '0 12px 32px rgba(0, 0, 0, 0.45), 0 0 0 1px rgba(255, 255, 255, 0.06)',
+    glass: 'rgba(28, 28, 32, 0.72)',
+    border: 'rgba(0, 0, 0, 0.35)',
+    rim: 'rgba(255, 255, 255, 0.14)',
+    shadowFloat: '0 8px 28px rgba(0, 0, 0, 0.36), 0 2px 6px rgba(0, 0, 0, 0.20)',
     accent: '#3B82F6',
   },
   sepia: {
@@ -60,9 +64,10 @@ export const THEMES: Record<UiTheme, ThemeDef> = {
     preview: ['#EFE7D6', '#FBF6EA', '#3B3024'],
     gray: STONE,
     ui: { app: '#EFE7D6', desk: '#E4D9C2', card: '#F7F0E1', side: '#E9DFCA', panel: '#FBF6EA', raised: '#F2EAD8', high: '#E6DAC2', bar: '#3B3024', white: '#FBF6EA' },
-    glass: 'rgba(251, 246, 234, 0.84)',
-    border: 'rgba(15, 23, 42, 0.08)',
-    shadowFloat: '0 8px 28px rgba(0, 0, 0, 0.08), 0 1px 2px rgba(0, 0, 0, 0.04)',
+    glass: 'rgba(251, 246, 234, 0.76)',
+    border: 'rgba(59, 48, 36, 0.10)',
+    rim: 'rgba(255, 252, 244, 0.65)',
+    shadowFloat: '0 8px 28px rgba(59, 48, 36, 0.10), 0 2px 6px rgba(59, 48, 36, 0.05)',
     accent: '#2563EB',
   },
   midnight: {
@@ -71,9 +76,10 @@ export const THEMES: Record<UiTheme, ThemeDef> = {
     preview: ['#0F172A', '#16213A', '#E2E8F0'],
     gray: SLATE,
     ui: { app: '#0F172A', desk: '#0A1120', card: '#1E293B', side: '#111B31', panel: '#16213A', raised: '#1E293B', high: '#334155', bar: '#1E293B', white: '#FFFFFF' },
-    glass: 'rgba(18, 28, 49, 0.80)',
-    border: 'rgba(255, 255, 255, 0.09)',
-    shadowFloat: '0 12px 32px rgba(0, 0, 0, 0.45), 0 0 0 1px rgba(255, 255, 255, 0.06)',
+    glass: 'rgba(18, 28, 49, 0.74)',
+    border: 'rgba(0, 0, 0, 0.35)',
+    rim: 'rgba(226, 232, 240, 0.14)',
+    shadowFloat: '0 8px 28px rgba(0, 0, 0, 0.40), 0 2px 6px rgba(0, 0, 0, 0.22)',
     accent: '#3B82F6',
   },
   oled: {
@@ -82,9 +88,10 @@ export const THEMES: Record<UiTheme, ThemeDef> = {
     preview: ['#000000', '#0A0A0A', '#F5F5F5'],
     gray: NEUTRAL,
     ui: { app: '#000000', desk: '#000000', card: '#121212', side: '#000000', panel: '#0A0A0A', raised: '#161616', high: '#262626', bar: '#121212', white: '#FFFFFF' },
-    glass: 'rgba(12, 12, 14, 0.82)',
-    border: 'rgba(255, 255, 255, 0.09)',
-    shadowFloat: '0 12px 32px rgba(0, 0, 0, 0.45), 0 0 0 1px rgba(255, 255, 255, 0.06)',
+    glass: 'rgba(14, 14, 16, 0.78)',
+    border: 'rgba(255, 255, 255, 0.06)',
+    rim: 'rgba(255, 255, 255, 0.14)',
+    shadowFloat: '0 8px 28px rgba(0, 0, 0, 0.50), 0 2px 6px rgba(0, 0, 0, 0.30)',
     accent: '#3B82F6',
   },
 };
@@ -104,6 +111,7 @@ export function applyTheme(id: UiTheme): void {
   for (const [k, hex] of Object.entries(t.ui)) root.style.setProperty(`--ui-${k}`, rgb(hex));
   root.style.setProperty('--ui-glass', t.glass);
   root.style.setProperty('--ui-border', t.border);
+  root.style.setProperty('--ui-rim', t.rim);
   root.style.setProperty('--ui-shadow-float', t.shadowFloat);
   root.style.setProperty('--ui-accent', t.accent);
   root.classList.toggle('dark', t.dark);

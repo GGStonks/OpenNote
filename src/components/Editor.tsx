@@ -1,13 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal, flushSync } from 'react-dom';
-import {
-  Sparkles, Share2, Shapes, Copy, Trash2, X, Wand2, FileText, Loader2, AlertCircle, PaintBucket, MoveUpRight, Scissors, ClipboardCopy, Share,
-  ClipboardPaste, CopyPlus, Plus, Minus, Maximize, MoveHorizontal,
-  EyeOff,
-} from 'lucide-react';
+import { Loader2, AlertCircle, ClipboardPaste, Plus, Minus, Maximize, MoveHorizontal, EyeOff } from 'lucide-react';
 import { copySelection, pasteClipboard, useClipboard } from '../editor/clipboard';
 import { FillType, LatexBlock, NoteDocument, NotePage, Rect, Stroke, newId, LineStyle } from '../types';
-import { LINE_STYLES, LineStyleIcon } from './LineStyles';
 import { markMoved, strokeHitTest } from '../ink/strokeRenderer';
 import { setColourPicker } from '../services/eyedropper';
 import { useNoteEditor } from '../state/useNoteEditor';
@@ -38,7 +33,7 @@ import { DEFAULT_INKS, InkColorInfo, colorHint, enforceColors, inkColors } from 
 import { colorByInk } from '../services/colorByInk';
 import { renderLatexContent } from '../services/latexRender';
 import { TikzLabel, convertStrokesToTikz, snapStroke } from '../services/shapeRecognition';
-import { FILL_OPTIONS, FillSwatch } from './Toolbar';
+import { SelectionBar } from './SelectionBar';
 import { SetupPatch } from '../editor/pageSetup';
 import {
   SheetBox, appendBlankSheet, copySheets, deleteSheets, duplicateSheets, insertSheets, moveSheets, setSheetsBookmarked, pasteSheets, printedSheets, setNotePaper, setSheetsSetup, trailingSheetFor,
@@ -101,8 +96,6 @@ type ConvTarget =
   | { kind: 'new'; pageId: string; at: { x: number; y: number } };
 
 const TOOL_KEY = 'opennote_tools_v2';
-const PILL = 'flex items-center gap-1.5 px-3 py-2 rounded-xl whitespace-nowrap flex-shrink-0 active:scale-95 transition text-xs font-semibold';
-const ICON_BTN = 'min-w-[40px] min-h-[40px] w-10 h-10 flex items-center justify-center rounded-xl hover:bg-black/5 dark:hover:bg-white/10 text-gray-700 dark:text-gray-200 flex-shrink-0 active:scale-95 transition';
 
 /** Anchors the text formatting bar above or below the active text block */
 const AnchoredTextFormatBar: React.FC<{
@@ -450,10 +443,6 @@ export const Editor: React.FC<EditorProps> = ({ note, settings, setSettings, onS
   }, [doc.sheets]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const setSelection = useCallback((s: Selection | null) => setSelectionState(isEmptySelection(s) ? null : s), []);
-  const [fillMenu, setFillMenu] = useState(false);
-  useEffect(() => {
-    if (!selection) setFillMenu(false);
-  }, [selection]);
 
   const showToast = useCallback((msg: string, error = false) => {
     setToast({ msg, error });
@@ -1556,7 +1545,7 @@ export const Editor: React.FC<EditorProps> = ({ note, settings, setSettings, onS
           <div
             data-cutout-clear
             className="absolute right-[calc(0.75rem+var(--sa-right))] z-30 flex items-center gap-1.5"
-            style={{ bottom: `calc(${(selection || (clipboard && tools.tool === 'lasso') ? 84 : 14) + dockLift}px + var(--sa-bottom))` }}
+            style={{ bottom: `calc(${(!selection && clipboard && tools.tool === 'lasso' ? 84 : 14) + dockLift}px + var(--sa-bottom))` }}
             data-no-pan
             data-viewport-hole
           >
@@ -1589,62 +1578,29 @@ export const Editor: React.FC<EditorProps> = ({ note, settings, setSettings, onS
         </div>
       )}
 
-      {/* Selection action bar */}
-      {selection && fillMenu && selectionHasInk && (
-        <div className="fixed left-0 right-0 z-40 flex justify-center px-3 pop-enter" style={{ bottom: `calc(${84 + dockLift}px + var(--sa-bottom))` }} data-no-pan>
-          <div className="flex items-center gap-1 glass-pill text-gray-900 dark:text-gray-100 rounded-3xl px-2 py-2 text-xs font-semibold overflow-x-auto max-w-full no-scrollbar">
-            {FILL_OPTIONS.map((f) => (
-              <button key={f.id} onClick={() => { fillSelection(f.id); setFillMenu(false); }} className="flex flex-col items-center gap-1 px-2.5 py-1.5 rounded-2xl hover:bg-black/5 dark:hover:bg-white/10 active:scale-95 transition" title={f.label}>
-                <span className="scale-125"><FillSwatch fill={f.id} color="#3B82F6" /></span>
-                <span>{f.label}</span>
-              </button>
-            ))}
-          </div>
-        </div>
-      )}
+      {/* Selection action bar: floats by the selection (SelectionBar.tsx). */}
       {selection && (
-        <div className="fixed left-0 right-0 z-40 flex justify-center px-3 pop-enter" style={{ bottom: `calc(${16 + dockLift}px + var(--sa-bottom))` }} data-no-pan>
-          <div className="flex items-center gap-1 glass-pill text-gray-900 dark:text-gray-100 rounded-3xl px-2.5 py-1.5 overflow-x-auto max-w-full text-sm font-semibold">
-            {selectionHasInk && (
-              <>
-                <button onClick={() => convertSelection('math')} className={PILL + ' bg-blue-600 text-white shadow-sm'} title="Transcribe handwriting to LaTeX math (Qwen3-VL)">
-                  <Sparkles className="w-4 h-4" strokeWidth={1.75} /> LaTeX
-                </button>
-                <button onClick={() => convertSelection('text')} className={PILL + ' bg-blue-500/15 text-blue-600 dark:text-blue-400 hover:bg-blue-500/25'} title="Transcribe notes (text + math)">
-                  <FileText className="w-4 h-4" strokeWidth={1.75} /> Notes
-                </button>
-                <button onClick={() => convertSelection('tikz')} className={PILL + ' bg-indigo-500/15 text-indigo-600 dark:text-indigo-400 hover:bg-indigo-500/25'} title="Diagram → TikZ (Qwen3-VL)">
-                  <Share2 className="w-4 h-4" strokeWidth={1.75} /> TikZ
-                </button>
-                <button onClick={vectorizeSelection} className={PILL + ' bg-gray-200/50 dark:bg-white/10 hover:bg-gray-200 dark:hover:bg-white/15'} title="Convert ink geometry to TikZ offline (no AI)">
-                  <Wand2 className="w-4 h-4" strokeWidth={1.75} /> Vector
-                </button>
-                <button onClick={snapSelection} className={ICON_BTN} title="Snap to shapes"><Shapes className="w-5 h-5" strokeWidth={1.75} /></button>
-                <div className="w-px h-6 bg-gray-200 dark:bg-white/10 mx-1 flex-shrink-0" />
-                {['#111827', '#1A73E8', '#D93025', '#188038', '#9B51E0'].map((c) => (
-                  <button key={c} onClick={() => recolorSelection(c)} className="w-7 h-7 rounded-full ring-2 ring-black/10 dark:ring-white/20 flex-shrink-0 active:scale-90 transition hover:scale-105" style={{ backgroundColor: c }} title="Recolour" />
-                ))}
-                <div className="w-px h-6 bg-gray-200 dark:bg-white/10 mx-1 flex-shrink-0" />
-                {LINE_STYLES.map((ls) => (
-                  <button key={ls.id} onClick={() => restyleSelection(ls.id)} className={ICON_BTN} title={ls.label} aria-label={ls.label}>
-                    <LineStyleIcon style={ls.id} width={20} />
-                  </button>
-                ))}
-                <button onClick={() => setFillMenu((v) => !v)} className={`${ICON_BTN} ${fillMenu ? 'bg-black/10 dark:bg-white/15' : ''}`} title="Fill closed shapes">
-                  <PaintBucket className="w-5 h-5" strokeWidth={1.75} />
-                </button>
-                <button onClick={toggleArrowSelection} className={ICON_BTN} title="Arrowhead on/off"><MoveUpRight className="w-5 h-5" strokeWidth={1.75} /></button>
-                <div className="w-px h-6 bg-gray-200 dark:bg-white/10 mx-1 flex-shrink-0" />
-              </>
-            )}
-            <button onClick={cutSelection} className={ICON_BTN} title="Cut"><Scissors className="w-5 h-5" strokeWidth={1.75} /></button>
-            <button onClick={copySelectionToClipboard} className={ICON_BTN} title="Copy (paste it later, on any page)"><ClipboardCopy className="w-5 h-5" strokeWidth={1.75} /></button>
-            <button onClick={() => setSelExportOpen(true)} className={ICON_BTN} title="Export as SVG"><Share className="w-5 h-5" strokeWidth={1.75} /></button>
-            <button onClick={duplicateSelection} className={ICON_BTN} title="Duplicate"><CopyPlus className="w-5 h-5" strokeWidth={1.75} /></button>
-            <button onClick={deleteSelection} className={ICON_BTN + ' text-red-500 hover:bg-red-500/10'} title="Delete"><Trash2 className="w-5 h-5" strokeWidth={1.75} /></button>
-            <button onClick={() => setSelectionState(null)} className={ICON_BTN} title="Done"><X className="w-5 h-5" strokeWidth={1.75} /></button>
-          </div>
-        </div>
+        <SelectionBar
+          hasInk={selectionHasInk}
+          gestures={gestures}
+          scroller={scrollEl}
+          selectionKey={selection}
+          actions={{
+            convert: convertSelection,
+            vectorize: vectorizeSelection,
+            snap: snapSelection,
+            recolor: recolorSelection,
+            restyle: restyleSelection,
+            fill: fillSelection,
+            toggleArrow: toggleArrowSelection,
+            cut: cutSelection,
+            copy: copySelectionToClipboard,
+            exportSvg: () => setSelExportOpen(true),
+            duplicate: duplicateSelection,
+            remove: deleteSelection,
+            done: () => setSelectionState(null),
+          }}
+        />
       )}
 
       {busy && (

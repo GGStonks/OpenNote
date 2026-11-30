@@ -632,6 +632,13 @@ export function useViewport({ contentWidth, fingersNavigate: fingersNavigateProp
         resetTrack();
         return;
       }
+      if (pointers.current.size >= 3) {
+        // Three fingers or more are a palm, a three-finger tap (redo) or the system's own
+        // gesture: the page stays still under them (no pan, no fling at their lift). As the
+        // Rust camera (crates/viewport `moved`).
+        resetTrack();
+        return;
+      }
       jsScrolled = true;
       if (gestures.dragging) {
         // A finger is moving a selection: keep the page still.

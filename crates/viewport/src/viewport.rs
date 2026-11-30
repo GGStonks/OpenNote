@@ -709,8 +709,14 @@ impl Viewport {
         if !self.navigating {
             return;
         }
-        self.js_scrolled = true;
         let c = self.centroid();
+        if self.pointers.len() >= 3 {
+            // Three fingers or more are a palm, a three-finger tap (redo) or the system's own
+            // gesture: the content stays still under them (no pan, no fling at their lift).
+            self.reset_track(now);
+            return;
+        }
+        self.js_scrolled = true;
         if self.pointers.len() == 2 && self.pinch.is_some() {
             let spread = self.spread();
             let mut pz = self.pinch.expect("pinch");

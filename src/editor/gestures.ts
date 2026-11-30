@@ -8,8 +8,23 @@ export class GestureBus {
   touches = 0;
   /** True while the viewport is panning/zooming. */
   navigating = false;
+  private dragNow = false;
+  private dragListeners = new Set<(dragging: boolean) => void>();
   /** True while a selection or shape handle is being dragged: the page must not scroll. */
-  dragging = false;
+  get dragging(): boolean {
+    return this.dragNow;
+  }
+  set dragging(v: boolean) {
+    if (v === this.dragNow) return;
+    this.dragNow = v;
+    this.dragListeners.forEach((fn) => fn(v));
+  }
+
+  /** Told when a drag of a selection or shape handle starts and ends (the selection bar hides). */
+  onDragging(fn: (dragging: boolean) => void): () => void {
+    this.dragListeners.add(fn);
+    return () => this.dragListeners.delete(fn);
+  }
   /** True while a pen / highlighter / shape / eraser stroke is in progress (autosave waits). */
   inking = false;
   /** Pointer type of the stroke in progress ('pen': fingers touching the glass meanwhile are a palm). */

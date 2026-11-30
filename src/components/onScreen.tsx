@@ -19,7 +19,7 @@ const MIN_ROOM = 160;
 let safeProbe: HTMLDivElement | null = null;
 
 /** The safe area's insets (notch, home indicator; CSS px). */
-function safeInsets(): { top: number; right: number; bottom: number; left: number } {
+export function safeInsets(): { top: number; right: number; bottom: number; left: number } {
   if (!safeProbe) {
     safeProbe = document.createElement('div');
     safeProbe.style.cssText =

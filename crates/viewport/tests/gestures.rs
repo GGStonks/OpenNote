@@ -445,6 +445,22 @@ fn a_two_finger_tap_does_not_move_or_glide() {
 }
 
 #[test]
+fn three_fingers_or_more_leave_the_page_still() {
+    // A palm or a three-finger swipe: no pan while they move, no glide at their lift.
+    for n in [3usize, 4, 5] {
+        let mut v = fitted(5);
+        let c0 = v.camera().clone();
+        let a: Vec<(f64, f64)> = (0..n).map(|i| (300.0 + 60.0 * i as f64, 800.0)).collect();
+        let b: Vec<(f64, f64)> = a.iter().map(|&(x, y)| (x + 40.0, y - 300.0)).collect();
+        let t = fingers(&mut v, &a, &b, 1.0, 120.0, 120.0, true);
+        run(&mut v, t, 300.0, 120.0);
+        assert!(!v.gliding(), "{n} fingers glided");
+        assert!(close(v.camera().st, c0.st, 0.01), "{n} fingers scrolled {} -> {}", c0.st, v.camera().st);
+        assert!(close(v.camera().sl, c0.sl, 0.01), "{n} fingers scrolled sideways");
+    }
+}
+
+#[test]
 fn pulling_past_the_last_page_adds_one() {
     let mut v = fitted(2);
     let max_top = layout(2).scroll_box().max_scroll_top(v.camera().zoom);

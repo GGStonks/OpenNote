@@ -4,6 +4,9 @@
 //! and draw call count, providing statistical summaries (p50, p95, p99, max, dropped %).
 
 pub const TELEMETRY_CAPACITY: usize = 240;
+/// A gap between drawn frames longer than this is the canvas at rest (it draws only what
+/// changed), not a dropped frame.
+pub const IDLE_GAP_US: u64 = 50_000;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct FrameSample {
@@ -63,6 +66,14 @@ impl FrameStats {
         self.target_budget_us = us;
     }
 
+    /// The display's frame interval: a frame is dropped when it came more than half an interval
+    /// late (a refresh missed), not when the display's own jitter put it a few µs past one.
+    pub fn set_budget(&mut self, us: u64) {
+        if us > 0 {
+            self.target_budget_us = us;
+        }
+    }
+
     pub fn record(&mut self, sample: FrameSample) {
         self.samples[self.head] = sample;
         self.head = (self.head + 1) % self.capacity;
@@ -114,9 +125,12 @@ impl FrameStats {
 
         let total_bytes: u64 = samples.iter().map(|s| s.bytes_uploaded).sum();
         let total_draws: u32 = samples.iter().map(|s| s.draw_calls).sum();
+        // Over moving frames only: the first frame after a rest came after the rest, not late.
+        let late = self.target_budget_us + self.target_budget_us / 2;
+        let moving = samples.iter().filter(|s| s.frame_dt_us <= IDLE_GAP_US).count();
         let dropped = samples
             .iter()
-            .filter(|s| s.frame_dt_us > self.target_budget_us)
+            .filter(|s| s.frame_dt_us > late && s.frame_dt_us <= IDLE_GAP_US)
             .count();
 
         let mut under_4_2 = 0u32;
@@ -147,7 +161,11 @@ impl FrameStats {
             max_dt_us: *dt_times.last().unwrap_or(&0),
             avg_bytes_uploaded: total_bytes as f64 / n as f64,
             avg_draw_calls: total_draws as f64 / n as f64,
-            dropped_frame_pct: (dropped as f64 / n as f64) * 100.0,
+            dropped_frame_pct: if moving == 0 {
+                0.0
+            } else {
+                (dropped as f64 / moving as f64) * 100.0
+            },
             spikes_under_4_2_ms: under_4_2,
             spikes_4_2_to_8_5_ms: b_4_2_8_5,
             spikes_8_5_to_12_5_ms: b_8_5_12_5,
@@ -180,5 +198,26 @@ mod tests {
         assert!(summary.p99_cpu_us >= summary.p50_cpu_us);
         assert_eq!(summary.avg_draw_calls, 2.0);
         assert_eq!(summary.avg_bytes_uploaded, 1024.0);
+    }
+
+    #[test]
+    fn dropped_frames_leave_out_rests_and_jitter() {
+        let mut stats = FrameStats::new(16, 8333);
+        let sample = |dt| FrameSample { frame_dt_us: dt, ..Default::default() };
+        // Jitter around 120 Hz: none dropped.
+        for dt in [8300, 8400, 8350, 8450] {
+            stats.record(sample(dt));
+        }
+        // Rests of a second and 30 s: neither dropped nor counted.
+        stats.record(sample(1_000_000));
+        stats.record(sample(30_000_000));
+        // One refresh missed (16.7 ms): dropped.
+        stats.record(sample(16_700));
+        stats.record(sample(8333));
+        let s = stats.summarize();
+        assert!((s.dropped_frame_pct - 100.0 / 6.0).abs() < 1e-9, "{}", s.dropped_frame_pct);
+        // At 60 Hz, 16.7 ms is the display's own interval.
+        stats.set_budget(16_667);
+        assert_eq!(stats.summarize().dropped_frame_pct, 0.0);
     }
 }
