@@ -27,7 +27,7 @@ import { prewarmTools } from '../editor/prewarm';
 import { ShapeHandle, SnapAdjust, adjustSnappedShape, dragHandle, shapeHandles } from '../editor/shapeEdit';
 import { XY } from '../ink/spline';
 import { haptic } from '../platform';
-import { cameraFeed, canvasFellBack, canvasHealth, deskRgba, documentForget, documentSelect, documentSync, fallBackFromNativeCanvas, forgetImage, imageKey, mirrorLaser, rustCanvasImageStatus, rustGetCanvasStats, rustSetCanvasFrame, rustSetCanvasScene } from '../services/rustCore';
+import { cameraFeed, canvasFellBack, canvasHealth, deskRgba, documentSelect, documentStart, documentStop, fallBackFromNativeCanvas, forgetImage, imageKey, mirrorLaser, rustCanvasImageStatus, rustGetCanvasStats, rustSetCanvasFrame, rustSetCanvasScene } from '../services/rustCore';
 import { useCanvasPageStream, useSheetWindow } from '../services/canvasPages';
 import { GestureBus } from '../editor/gestures';
 import {
@@ -1640,14 +1640,14 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
     onBlocksNative(near.every((l) => nativeBlocks.has(l.block.id)));
   }, [onBlocksNative, isNative, printMode, page, nativeBlocks, winTop, winBottom]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Rust's copy of the open page (services/rustCore.ts documentSync): the tools ask it.
-  useEffect(() => {
-    if (isNative) void documentSync(page);
-  }, [isNative, page]);
+  // Rust's copy of the open note (services/rustCore.ts documentStart): the page as it is when the
+  // note opens in the native canvas, then every change the editor makes (useNoteEditor).
+  const startPage = useRef(page);
+  startPage.current = page;
   useEffect(() => {
     if (!isNative) return;
-    const id = page.id;
-    return () => documentForget(id);
+    documentStart([startPage.current], DOC_CHECK);
+    return () => documentStop();
   }, [isNative, page.id]);
 
   // The note closed: its scene, the strokes' geometry and the pictures' files the canvas kept go.

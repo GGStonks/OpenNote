@@ -91,7 +91,9 @@ replacement has shipped and matched it.
      in the canvas's scene at the lift and handed to the page to save; the shell's live line is
      replaced by it in the same frame. Devices: ONInkView, InkOverlay.
   3. Erasers (stroke, precision: crates/ink) and the highlighter the same way.
-  4. Undo / redo and z-order in Rust; the page only saves what Rust changed.
+  4. Undo / redo and z-order in Rust; the page only saves what Rust changed. First in shadow
+     (in): Rust keeps the history by the editor's rules from ordered edits and checks every undo
+     and redo against the page's own result; then Rust's result becomes the one applied.
   5. Shapes, the Draw tool, text placement, the laser; selection moves (crates/shapes).
 
 ### S3. Text in Rust

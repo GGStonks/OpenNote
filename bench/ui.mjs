@@ -2422,13 +2422,14 @@ if (ONLY.has('doccheck')) {
   await page.getByText('Bench note').first().click();
   for (let t = 0; t < 2400; t += 300) { await rust('canvasSnapshot', framed({})); await sleep(300); }
   const cx = vp.width / 2, cy = vp.height / 2;
-  const lasso = async (x, y, rx, ry) => {
+  const lasso = async (x, y, rx, ry, keep = false) => {
     await page.mouse.move(x + rx, y);
     await page.mouse.down();
     for (let i = 1; i <= 48; i++) { const a = (i / 48) * Math.PI * 2; await page.mouse.move(x + Math.cos(a) * rx, y + Math.sin(a) * ry); }
     await page.mouse.up();
     await sleep(400);
     // Let it go (a lasso started inside a selection moves it).
+    if (keep) return;
     await page.keyboard.press('Escape');
     await sleep(150);
   };
@@ -2446,13 +2447,46 @@ if (ONLY.has('doccheck')) {
   }
   await page.click('[title^="Lasso"]');
   for (const l of lassos) await lasso(...l);
+  // The history (S2 step 4): an erase (one gesture over many previews), a selection moved, then
+  // every step undone and redone; each checked by Rust against the page's own result, whole.
+  await page.keyboard.press('Escape');
+  await page.click('[title^="Eraser"]');
+  await page.mouse.move(cx - 160, cy - 10);
+  await page.mouse.down();
+  for (let i = 1; i <= 40; i++) await page.mouse.move(cx - 160 + i * 8, cy - 10 + 45 * (i % 2));
+  await page.mouse.up();
+  await sleep(400);
+  await page.click('[title^="Lasso"]');
+  await lasso(cx * 0.6, cy * 0.7, 120, 80, true);
+  // Drag the selection (the lasso's own drag), then let it go.
+  const box = await page.evaluate(() => { const r = document.querySelector('[data-selection-box]')?.getBoundingClientRect(); return r ? [r.left + r.width / 2, r.top + r.height / 2] : null; });
+  if (box) {
+    await page.mouse.move(box[0], box[1]);
+    await page.mouse.down();
+    for (let i = 1; i <= 12; i++) await page.mouse.move(box[0] + i * 6, box[1] + i * 4);
+    await page.mouse.up();
+    await sleep(400);
+    await page.keyboard.press('Escape');
+  }
+  const steps = 5;
+  for (let i = 0; i < steps; i++) { await page.keyboard.press('Control+z'); await sleep(250); }
+  for (let i = 0; i < steps; i++) { await page.keyboard.press('Control+Shift+z'); await sleep(250); }
+  await sleep(600);
   const crumbs = await page.evaluate(() => Object.values(JSON.parse(localStorage.getItem('opennote_crashlog_v1') || '{}')).flatMap((x) => x?.crumbs ?? []));
+  // Rust's own count of its checks (the crash log's rolling crumbs lose them behind the geometry
+  // of thousands of erased pieces brought back).
+  const stb = await rust('documentStatus', framed({}));
+  const st = JSON.parse(stb.subarray(4, 4 + stb.readUInt32LE(0)).toString());
+  // 3 strokes, the erase, the move: 5 steps, each undone and redone.
+  const histOk = !!box && st.checks === 10 && st.undo === 5 && st.differ === 0 && st.whole === st.checks && st.redo === 0 && !st.gesture;
+  console.log(`doccheck history: ${st.checks} undo / redo done by Rust and checked whole against the page (${st.whole} whole), ${st.differ} differing; ${st.undo} steps held, redo ${st.redo}${histOk ? '  ok' : '  FAIL'}`);
+  if (!histOk) process.exitCode = 1;
   const checks = crumbs.filter((c) => c.kind === 'doc-check');
   const differ = checks.filter((c) => !c.same);
   const unanswered = checks.filter((c) => c.rust === null).length;
   const failed = crumbs.filter((c) => c.kind === 'document-sync-failed');
-  const grew = checks.length === 10 && checks[5].page > checks[0].page;
-  const ok = checks.length === 10 && !differ.length && !unanswered && !failed.length && grew;
+  const grew = checks.length >= 10 && checks[5].page > checks[0].page;
+  const ok = checks.length >= 10 && !differ.length && !unanswered && !failed.length && grew;
   console.log(`doccheck lassos ${checks.length}, same ${checks.length - differ.length}, answered by Rust ${checks.length - unanswered}, strokes taken ${checks.map((c) => c.rust).join(' ')}; sync failures ${failed.length}${failed.length ? ' ' + JSON.stringify(failed[0]) : ''}${ok ? '  ok' : '  FAIL'}`);
   if (differ.length) console.log('doccheck differ', JSON.stringify(differ.slice(0, 3)));
   if (!ok) process.exitCode = 1;

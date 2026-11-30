@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { NoteDocument, NotePage } from '../types';
 import { saveNote } from '../storage/db';
+import { documentMirror } from '../services/rustCore';
 
 /**
  * Note editing state: immutable document + undo/redo with structural sharing (no JSON deep
@@ -145,6 +146,8 @@ export function useNoteEditor(initial: NoteDocument, onSaved: (d: NoteDocument) 
       if (!gestureBase.current) pushUndo(prev);
       changeKind.current = gestureBase.current ? 'gesture' : 'commit';
       setDoc(next);
+      // Rust's copy of the note and its history follow every change (services/rustCore.ts).
+      documentMirror('commit', next);
       scheduleSave();
     },
     [scheduleSave, setDoc]
@@ -153,7 +156,9 @@ export function useNoteEditor(initial: NoteDocument, onSaved: (d: NoteDocument) 
   const commitPage = useCallback((pageId: string, updater: PageUpdater) => commit((d) => mapPage(d, pageId, updater)), [commit]);
 
   const beginGesture = useCallback(() => {
-    if (!gestureBase.current) gestureBase.current = docRef.current;
+    if (gestureBase.current) return;
+    gestureBase.current = docRef.current;
+    documentMirror('begin');
   }, []);
 
   const previewPage = useCallback(
@@ -162,6 +167,7 @@ export function useNoteEditor(initial: NoteDocument, onSaved: (d: NoteDocument) 
       if (next === docRef.current) return;
       changeKind.current = 'gesture';
       setDoc(next);
+      documentMirror('preview', next);
     },
     [setDoc]
   );
@@ -169,6 +175,7 @@ export function useNoteEditor(initial: NoteDocument, onSaved: (d: NoteDocument) 
   const endGesture = useCallback(() => {
     const base = gestureBase.current;
     gestureBase.current = null;
+    if (base) documentMirror('end', undefined, base !== docRef.current);
     if (base && base !== docRef.current) {
       pushUndo(base);
       scheduleSave();
@@ -182,6 +189,7 @@ export function useNoteEditor(initial: NoteDocument, onSaved: (d: NoteDocument) 
       changeKind.current = 'history';
       setDoc(base);
     }
+    if (base) documentMirror('cancel', base);
   }, [setDoc]);
 
   const silentPage = useCallback(
@@ -194,6 +202,7 @@ export function useNoteEditor(initial: NoteDocument, onSaved: (d: NoteDocument) 
       if (gestureBase.current) gestureBase.current = patch(gestureBase.current);
       changeKind.current = 'silent';
       setDoc(next);
+      documentMirror('silent', next);
       scheduleSave();
     },
     [scheduleSave, setDoc]
@@ -205,6 +214,7 @@ export function useNoteEditor(initial: NoteDocument, onSaved: (d: NoteDocument) 
       if (next === docRef.current) return;
       changeKind.current = 'silent';
       setDoc(next);
+      documentMirror('silent', next);
       scheduleSave();
     },
     [scheduleSave, setDoc]
@@ -216,6 +226,7 @@ export function useNoteEditor(initial: NoteDocument, onSaved: (d: NoteDocument) 
     redoStack.current.push(docRef.current);
     changeKind.current = 'history';
     setDoc(prev);
+    documentMirror('undo', prev);
     setHistoryVersion((v) => v + 1);
     scheduleSave();
   }, [scheduleSave, setDoc]);
@@ -226,6 +237,7 @@ export function useNoteEditor(initial: NoteDocument, onSaved: (d: NoteDocument) 
     undoStack.current.push(docRef.current);
     changeKind.current = 'history';
     setDoc(next);
+    documentMirror('redo', next);
     setHistoryVersion((v) => v + 1);
     scheduleSave();
   }, [scheduleSave, setDoc]);

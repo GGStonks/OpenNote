@@ -214,11 +214,20 @@ Smoothness lives in the camera, which the DOM and the canvas share; never in one
   keeps the old one under it until decoded (`prev`: never a blank block). TikZ on dark paper (a
   CSS filter) stays the page's. Each batch logs `block-pictures` (drawn, ms, slowestMs).
   `--native --only nativeblocks [--shots <dir>]`.
-  Rust holds a copy of the open note's pages (crates/native document_service.rs, rustCore
-  `documentSync`: whole once, then each commit's strokes added / removed by object and a kind of
-  block whole when its array changed, pictures without pixels) and answers the lasso from it
-  (`documentSelect`; the page's selectInLasso when it cannot). `opennote_doc_check` = '1' computes
-  both and logs `doc-check`; `--native --only doccheck` (10 lassos, before and after writing).
+  Rust holds a copy of the open note (crates/native document_service.rs) and its undo history:
+  useNoteEditor reports every change with its kind (rustCore `documentMirror`: commit, begin,
+  preview, end, cancel, silent, undo, redo; CanvasPage `documentStart` when the note opens in the
+  native canvas), each page whole once, then ordered edits of its four lists (items removed at
+  their old indices, added at their new ones, by object; a reorder sends the page whole; pictures
+  without pixels; a gesture's previews coalesced). Rust's history follows the editor's rules (a
+  step per commit, even one no held page shows; a gesture one step; silent sizes patched into the
+  undo steps as the editor patches its snapshots), and after each undo / redo Rust's result is
+  checked against the page's (ids in order; whole with `opennote_doc_check`): a difference resets
+  Rust's copy from the page (`doc-history`). The page's history still counts (shadow). The lasso
+  is answered from the copy (`documentSelect`; the page's selectInLasso when it cannot).
+  `opennote_doc_check` = '1' also computes each lasso both ways (`doc-check`). `--native --only
+  doccheck`: 11 lassos before and after writing, then strokes, an erase and a move undone and
+  redone, every result Rust's own and the page's whole (`documentStatus`: checks, differ, whole).
 - Three fingers or more (a palm, the three-finger redo tap, the system's gestures) leave the
   content still: no pan, no glide (crates/viewport `moved` and useViewport's onMove alike;
   `three_fingers_or_more_leave_the_page_still`). A gesture whose camera moved less than

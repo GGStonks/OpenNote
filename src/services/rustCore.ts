@@ -332,59 +332,183 @@ export function forgetImage(dataUrl: string): void {
 }
 
 /**
- * The open note's pages as Rust holds them (crates/native document_service.rs, docs/native-editor.md
- * S2 step 1): each page whole once, then what each commit changed (strokes added or replaced and
- * removed, by object; a kind of block whole when its array changed; pictures without their pixels).
- * One call after another, in the page's order.
+ * The open note as Rust holds it (crates/native document_service.rs, docs/native-editor.md S2
+ * steps 1 and 4). The editor (useNoteEditor) reports every change with its kind; each page goes
+ * whole once (`documentPage`), then as ordered edits of its four lists (items removed at their old
+ * indices, added at their new ones; pictures without their pixels), so Rust's copy is the page's
+ * item for item and in order, and Rust keeps an undo history by the editor's rules. A gesture's
+ * previews are sent together (one diff per pause, or before anything else). After undo / redo
+ * Rust's result is checked against the page's (ids in order; with `opennote_doc_check` the whole
+ * page): a difference resets Rust's copy from the page and is logged (`doc-history`). One call
+ * after another, in the editor's order.
  */
-const docSent = new Map<string, NotePage>();
-let docTail: Promise<unknown> = Promise.resolve();
-const docImages = (b: ImageBlock[] | undefined) => (b ?? []).map((im) => ({ ...im, dataUrl: '' }));
+export type DocKind = 'commit' | 'begin' | 'preview' | 'end' | 'cancel' | 'silent' | 'undo' | 'redo';
+type Listed = { id: string };
+type ListEdit = { remove: [number, string][]; add: [number, unknown][] };
 
-export function documentSync(page: NotePage): Promise<void> {
-  const prev = docSent.get(page.id);
-  if (prev === page) return docTail.then(() => undefined);
-  const only = docSent.size === 0;
-  docSent.set(page.id, page);
-  const run = docTail.then(async () => {
-    try {
-      if (!prev) {
-        await rustCall('documentPage', { page: { ...page, imageBlocks: docImages(page.imageBlocks) }, only });
-        return;
-      }
-      const had = new Set(prev.strokes), now = new Set(page.strokes);
-      const ids = new Set(page.strokes.map((x) => x.id));
-      const add = page.strokes.filter((x) => !had.has(x));
-      const remove = prev.strokes.filter((x) => !now.has(x) && !ids.has(x.id)).map((x) => x.id);
-      const edit: Record<string, unknown> = { pageId: page.id, add, remove };
-      if (prev.latexBlocks !== page.latexBlocks) edit.latexBlocks = page.latexBlocks;
-      if (prev.textBlocks !== page.textBlocks) edit.textBlocks = page.textBlocks ?? [];
-      if (prev.imageBlocks !== page.imageBlocks) edit.imageBlocks = docImages(page.imageBlocks);
-      if (!add.length && !remove.length && Object.keys(edit).length === 3) return;
-      const { meta } = await rustCall('documentEdit', edit);
-      if (meta.missing) await rustCall('documentPage', { page: { ...page, imageBlocks: docImages(page.imageBlocks) } });
-    } catch (err) {
-      // Sent whole again with the next change.
-      if (docSent.get(page.id) === page) docSent.delete(page.id);
-      crashLog.event('document-sync-failed', { error: err instanceof Error ? err.message : String(err) });
+const docHeld = new Map<string, NotePage>();
+let docOn = false;
+let docTail: Promise<unknown> = Promise.resolve();
+let docPending: { to: NoteDocument } | null = null;
+let docTimer: ReturnType<typeof setTimeout> | null = null;
+let docCheckWhole = false;
+const docImage = (im: ImageBlock) => ({ ...im, dataUrl: '' });
+const docPage = (p: NotePage) => ({ ...p, imageBlocks: (p.imageBlocks ?? []).map(docImage) });
+
+/** The ordered edit from `prev` to `next` (by object), null when equal, 'reorder' when kept items changed order. */
+function listEdit<T extends Listed>(prev: readonly T[] | undefined, next: readonly T[] | undefined, strip?: (x: T) => unknown): ListEdit | null | 'reorder' {
+  const a = prev ?? [], b = next ?? [];
+  if (a === b) return null;
+  const inB = new Set(b), inA = new Set(a);
+  const remove: [number, string][] = [], add: [number, unknown][] = [];
+  a.forEach((x, i) => { if (!inB.has(x)) remove.push([i, x.id]); });
+  b.forEach((x, i) => { if (!inA.has(x)) add.push([i, strip ? strip(x) : x]); });
+  // Kept items in the same order (else the page goes whole: a reorder is no list edit).
+  let j = 0;
+  for (const x of a) {
+    if (!inB.has(x)) continue;
+    while (j < b.length && !inA.has(b[j])) j++;
+    if (b[j] !== x) return 'reorder';
+    j++;
+  }
+  return remove.length || add.length ? { remove, add } : null;
+}
+
+/** A page's ids in order, hashed (FNV-1a over UTF-16 code units: document_service.rs `digest`). */
+export function docDigest(p: NotePage): string {
+  const one = (xs: readonly Listed[]) => {
+    let h = 0x811c9dc5;
+    for (const x of xs) {
+      for (let i = 0; i <= x.id.length; i++) h = Math.imul(h ^ (i < x.id.length ? x.id.charCodeAt(i) : 10), 0x01000193) >>> 0;
     }
+    return `${xs.length}:${h.toString(16).padStart(8, '0')}`;
+  };
+  return [one(p.strokes), one(p.latexBlocks), one(p.textBlocks ?? []), one(p.imageBlocks ?? [])].join('|');
+}
+
+async function docSendWhole(pages: readonly NotePage[], only: boolean): Promise<void> {
+  let first = only;
+  for (const p of pages) {
+    await rustCall('documentPage', { page: docPage(p), only: first });
+    docHeld.set(p.id, p);
+    first = false;
+  }
+}
+
+/** The pages of `to` Rust holds, as edits from what it holds (or whole when no edit fits). */
+async function docSendChange(kind: DocKind, to: NoteDocument): Promise<void> {
+  const edits: Record<string, unknown>[] = [];
+  const whole: NotePage[] = [];
+  for (const p of to.pages) {
+    const held = docHeld.get(p.id);
+    if (!held || held === p) continue;
+    const s = listEdit(held.strokes, p.strokes), l = listEdit(held.latexBlocks, p.latexBlocks);
+    const t = listEdit(held.textBlocks, p.textBlocks), i = listEdit(held.imageBlocks, p.imageBlocks, docImage);
+    if ([s, l, t, i].includes('reorder')) {
+      whole.push(p);
+      continue;
+    }
+    docHeld.set(p.id, p);
+    const e: Record<string, unknown> = { pageId: p.id };
+    if (s) e.strokes = s;
+    if (l) e.latexBlocks = l;
+    if (t) e.textBlocks = t;
+    if (i) e.imageBlocks = i;
+    if (s || l || t || i) edits.push(e);
+  }
+  if (edits.length || kind !== 'preview') {
+    const { meta } = await rustCall('documentChange', { kind, pages: edits });
+    if (meta.missing) whole.push(...to.pages.filter((p) => docHeld.has(p.id)));
+    if (meta.historyReset) crashLog.event('doc-history', { reset: 'silent', kind });
+  }
+  if (whole.length) {
+    crashLog.event('doc-history', { reset: 'whole', kind, pages: whole.length });
+    await docSendWhole(whole, false);
+  }
+}
+
+function docQueue(f: () => Promise<void>): Promise<void> {
+  const run = docTail.then(f).catch((err) => {
+    // Rust's copy is no longer known to be the page's: sent whole with the next change.
+    docHeld.clear();
+    crashLog.event('document-sync-failed', { error: err instanceof Error ? err.message : String(err) });
   });
   docTail = run;
   return run;
 }
 
-/** The page left (its note closed): sent whole again if it comes back. */
-export function documentForget(pageId: string): void {
-  docSent.delete(pageId);
+/** Sends a gesture's previews held back so far (before anything else, and before a question). */
+function docFlush(): void {
+  if (docTimer) clearTimeout(docTimer);
+  docTimer = null;
+  const p = docPending;
+  docPending = null;
+  if (p) void docQueue(() => docSendChange('preview', p.to));
+}
+
+/**
+ * Rust's copy of the open note starts with these pages (the note opened in the native canvas),
+ * its history empty; `check` also compares whole pages after undo / redo.
+ */
+export function documentStart(pages: readonly NotePage[], check = false): void {
+  docOn = true;
+  docCheckWhole = check;
+  docPending = null;
+  docHeld.clear();
+  const list = [...pages];
+  void docQueue(() => docSendWhole(list, true));
+}
+
+/** The note closed: Rust's copy is no longer followed. */
+export function documentStop(): void {
+  docOn = false;
+  docPending = null;
+  docHeld.clear();
+}
+
+/** One change of the editor (useNoteEditor), `to` the document after it. */
+export function documentMirror(kind: DocKind, to?: NoteDocument, push?: boolean): void {
+  if (!docOn) return;
+  if (kind === 'preview' && to) {
+    docPending = { to };
+    if (!docTimer) docTimer = setTimeout(docFlush, 120);
+    return;
+  }
+  docFlush();
+  if (kind === 'undo' || kind === 'redo') {
+    const pages = (to?.pages ?? []).filter((p) => docHeld.has(p.id));
+    void docQueue(async () => {
+      const digest = Object.fromEntries(pages.map((p) => [p.id, docDigest(p)]));
+      const { meta } = await rustCall('documentChange', { kind, digest, ...(docCheckWhole ? { full: pages.map(docPage) } : {}) });
+      pages.forEach((p) => docHeld.set(p.id, p));
+      if (!meta.same || docCheckWhole) crashLog.event('doc-history', { kind, same: !!meta.same, checks: meta.checks, differ: meta.differ });
+      if (meta.missing) await docSendWhole(pages, true);
+    });
+    return;
+  }
+  void docQueue(() => (to ? docSendChange(kind, to) : rustCall('documentChange', { kind, pages: [], ...(push !== undefined ? { push } : {}) }).then(() => undefined)));
 }
 
 /** What a lasso takes on `page`, answered by Rust's copy; null when it cannot (then the page's own). */
 export async function documentSelect(page: NotePage, lasso: { x: number; y: number }[]): Promise<{ strokeIds: string[]; latexIds: string[]; textIds: string[]; imageIds: string[] } | null> {
-  await documentSync(page);
+  if (!docOn || !docHeld.has(page.id)) return null;
+  docFlush();
+  await docTail;
+  if (docHeld.get(page.id) !== page) return null;
   try {
     const { meta } = await rustCall('documentSelect', { pageId: page.id, lasso: lasso.map((p) => [p.x, p.y]), strokes: page.strokes.length });
     if (!Array.isArray(meta.strokeIds)) return null;
     return { strokeIds: meta.strokeIds as string[], latexIds: meta.latexIds as string[], textIds: meta.textIds as string[], imageIds: meta.imageIds as string[] };
+  } catch {
+    return null;
+  }
+}
+
+/** Rust's copy: the pages' digests, the history's depth and its checks (the bench). */
+export async function documentStatus(): Promise<Record<string, unknown> | null> {
+  await docTail;
+  try {
+    return (await rustCall('documentStatus', {})).meta;
   } catch {
     return null;
   }
