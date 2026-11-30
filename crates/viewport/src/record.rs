@@ -89,6 +89,17 @@ pub struct GestureSummary {
     /// sample of a finger down at a tick (ms).
     pub stalled: u64,
     pub sample_age_max: f64,
+    /// Whether the page followed the camera at any tick (Layout `follow`: it shows something the
+    /// canvas does not draw, so the canvas waits for its DOM), and the DOM cameras it reported per
+    /// second meanwhile (`pageFps`: its own frame rate in the gesture; 0 when it did not follow).
+    pub follow: bool,
+    pub page_fps: f64,
+    /// The waits for a drawable over the ticks that drew (ms): median (`acquireP50`), and the
+    /// ticks that waited over half a display frame (`acquireSlow`). A gesture whose every frame
+    /// waited (the system taking the canvas's frames at 60 Hz or less) shows a high median and
+    /// `acquireSlow` near `drawn`; a single stall shows only in `acquireMax`.
+    pub acquire_p50: f64,
+    pub acquire_slow: u64,
 }
 
 /// One gesture being recorded.
@@ -123,6 +134,10 @@ pub struct GestureRecorder {
     moved_now: bool,
     stalled: u64,
     sample_age_max: f64,
+    follow: bool,
+    page_frames: u64,
+    acquire: Vec<f64>,
+    acquire_slow: u64,
     /// The camera at the first tick (content corner in view px, scale) and whether it has since
     /// moved past `MOVE_SLOP` (`moved`).
     from: Option<(f64, f64, f64)>,
@@ -166,6 +181,10 @@ impl GestureRecorder {
             moved_now: false,
             stalled: 0,
             sample_age_max: 0.0,
+            follow: false,
+            page_frames: 0,
+            acquire: Vec::with_capacity(4096),
+            acquire_slow: 0,
             from: None,
             moved: false,
         }
@@ -215,6 +234,18 @@ impl GestureRecorder {
         }
         if acquire_ms.is_finite() {
             self.acquire_max = self.acquire_max.max(acquire_ms);
+            // 0: the tick asked for no drawable (nothing to draw, or skipped).
+            if acquire_ms > 0.0 {
+                self.acquire.push(acquire_ms);
+                let frame = if self.cur_link > 0.0 {
+                    self.cur_link
+                } else if self.hz > 0.0 {
+                    1000.0 / self.hz
+                } else {
+                    1000.0 / 60.0
+                };
+                self.acquire_slow += u64::from(acquire_ms > frame / 2.0);
+            }
         }
         self.gpu_late += u64::from(gpu_late);
         self.drained += u64::from(drained);
@@ -257,6 +288,13 @@ impl GestureRecorder {
             self.sample_age_max = self.sample_age_max.max(age_ms);
         }
         self.stalled += u64::from(stalled);
+    }
+
+    /// Whether the page followed the camera at this tick, and whether it reported a new DOM
+    /// camera since the last one.
+    pub fn page(&mut self, follow: bool, fresh: bool) {
+        self.follow |= follow;
+        self.page_frames += u64::from(follow && fresh);
     }
 
     /// `startFps`, `worstFps`, `worstAt`, `rampMs`, `heldStart` (GestureSummary) for a display of
@@ -376,6 +414,8 @@ impl GestureRecorder {
             1000.0 / 60.0
         };
         let (start_fps, worst_fps, worst_at, ramp_ms, held_start) = self.drops(frame);
+        let mut acquire = self.acquire.clone();
+        acquire.sort_by(|a, b| a.total_cmp(b));
         GestureSummary {
             id,
             start_fps: r(start_fps),
@@ -392,6 +432,15 @@ impl GestureRecorder {
             },
             stalled: self.stalled,
             sample_age_max: (self.sample_age_max * 10.0).round() / 10.0,
+            follow: self.follow,
+            page_fps: if t_ms > self.start {
+                r(self.page_frames as f64 * 1000.0 / (t_ms - self.start))
+            } else {
+                0.0
+            },
+            acquire_p50: (acquire.get(acquire.len() / 2).copied().unwrap_or(0.0) * 100.0).round()
+                / 100.0,
+            acquire_slow: self.acquire_slow,
             ms: r(t_ms - self.start),
             frames: gaps.len(),
             drawn: self.drawn,
@@ -498,6 +547,38 @@ mod tests {
         assert!((s.ramp_ms - 100.0).abs() < 1.0, "ramp {}", s.ramp_ms);
         assert!(s.worst_fps < 70.0 && s.worst_at < 1.0, "worst {} at {}", s.worst_fps, s.worst_at);
         assert!(s.start_fps > 70.0 && s.start_fps < 100.0, "start {}", s.start_fps);
+    }
+
+    #[test]
+    fn drawable_waits_and_the_page_frames_are_counted() {
+        // 120 Hz, one second: the page follows and reports every other tick; every drawn tick
+        // waits 6 ms for a drawable (the system taking frames at 60 Hz), one tick draws nothing.
+        let mut r = GestureRecorder::new(0.0, 1.0, 0, 0, 120.0);
+        for k in 0..120 {
+            r.link(1000.0 / 120.0);
+            r.tick(k as f64 * 1000.0 / 120.0, false);
+            r.page(true, k % 2 == 0);
+            r.pace(0.0, if k == 7 { 0.0 } else { 6.0 }, false, false);
+        }
+        let s = r.finish(1, 1000.0, 1.0, 0, 0);
+        assert!(s.follow);
+        assert_eq!(
+            (s.page_fps, s.acquire_p50, s.acquire_slow),
+            (60.0, 6.0, 119)
+        );
+        // A page that does not follow reports no frames; one stall is no median.
+        let mut r = GestureRecorder::new(0.0, 1.0, 0, 0, 120.0);
+        for k in 0..120 {
+            r.tick(k as f64 * 1000.0 / 120.0, false);
+            r.page(false, true);
+            r.pace(0.0, if k == 60 { 30.0 } else { 0.4 }, false, false);
+        }
+        let s = r.finish(1, 1000.0, 1.0, 0, 0);
+        assert!(!s.follow);
+        assert_eq!(
+            (s.page_fps, s.acquire_p50, s.acquire_slow, s.acquire_max),
+            (0.0, 0.4, 1, 30.0)
+        );
     }
 
     #[test]

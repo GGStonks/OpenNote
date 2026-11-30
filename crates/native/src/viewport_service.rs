@@ -716,6 +716,7 @@ pub(crate) fn draw_tick(t_ms: f64) -> Option<(f64, f64, f64)> {
             r.tick(t_ms, false);
             r.camera_moved(moved_now);
             r.samples(age_max, stalled);
+            r.page(follow, fresh);
             r.camera(c.x, c.y, c.ez);
             r.held(held);
             r.fingers(v.vp.fingers());
