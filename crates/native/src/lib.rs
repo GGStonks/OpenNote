@@ -144,6 +144,8 @@ pub fn call(method: &str, meta: &str, data: &[u8]) -> Result<(String, Vec<u8>), 
         "documentStatus" => document_service::document_status(meta),
         #[cfg(feature = "text")]
         "textLayout" => text_layout(meta),
+        #[cfg(feature = "text")]
+        "textRender" => text_render(meta),
         "documentSelect" => document_service::document_select(meta),
         "selectInRect" => select_in_rect(meta),
         "selectInLasso" => select_in_lasso(meta),
@@ -302,6 +304,27 @@ fn select_in_rect(meta: &str) -> Result<(String, Vec<u8>), String> {
         .to_string(),
         Vec::new(),
     ))
+}
+
+/// `textRender` (feature `text`, the bench): one box drawn by crates/text at `scale` device px per
+/// CSS px. Meta `{ box: BoxText, scale, fonts }`; reply `{ width, height }`, data its RGBA.
+#[cfg(feature = "text")]
+fn text_render(meta: &str) -> Result<(String, Vec<u8>), String> {
+    #[derive(Deserialize)]
+    struct Req {
+        #[serde(rename = "box")]
+        b: text::BoxText,
+        scale: f32,
+        /// The box's corner's fraction of a device px on the screen (x, y).
+        #[serde(default)]
+        origin: [f32; 2],
+        #[serde(default)]
+        fonts: Vec<String>,
+    }
+    let r: Req = serde_json::from_str(meta).map_err(|e| format!("textRender request: {e}"))?;
+    text::load_fonts(&r.fonts)?;
+    let img = text::render(&r.b, r.scale, (r.origin[0], r.origin[1]));
+    Ok((json!({ "width": img.width, "height": img.height }).to_string(), img.rgba))
 }
 
 /// `textLayout` (feature `text`, the bench's stand-in shell): where each box's lines start, laid

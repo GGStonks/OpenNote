@@ -12,3 +12,5 @@ serde = { version = "1", features = ["derive"] }
 # CSS line breaking done here (cosmic-text shapes): the same versions cosmic-text resolves.
 unicode-linebreak = "0.1.5"
 unicode-segmentation = "1.13"
+# Shapes drawn with the text (background, checkboxes): the version swash resolves.
+zeno = "0.3.3"

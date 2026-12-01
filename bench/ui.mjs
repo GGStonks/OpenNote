@@ -3902,15 +3902,21 @@ if (ONLY.has('textlayout')) {
       if (rnd(4) === 0) sp.font = Object.keys(spanFonts)[rnd(4)];
       spans.push(sp);
     }
+    const framed = i % 9 === 0 ? { background: '#fef3c7', radius: 8, padding: [8, 6] } : {};
     textBlocks.push({ id: `tl_${i}`, x: 30 + (i % 2) * 380, y: 30 + Math.floor(i / 2) * 18, width: [180, 260, 333, 420][rnd(4)], text, paras, spans, fontSize: [14, 16, 20][rnd(3)],
-      color: '#111827', lineHeight: lhs[rnd(3)], align: rnd(3) === 0 ? ['center', 'right'][rnd(2)] : undefined, createdAt: 1700000000000 + i });
+      color: '#111827', lineHeight: lhs[rnd(3)], align: rnd(3) === 0 ? ['center', 'right'][rnd(2)] : undefined, ...framed, createdAt: 1700000000000 + i });
     fam[`tl_${i}`] = families[rnd(families.length)];
   }
+  // On the page (816 px wide): a box that would run past its edge onto the desk starts at x 30.
+  for (const t of textBlocks) if (t.x + t.width > 800) t.x = 30;
   const note = { id: 'doc_textlayout', title: 'Text layout note', createdAt: Date.now(), updatedAt: Date.now(), paperStyle: 'blank', paperColor: 'white', schemaVersion: 3,
     pages: [{ id: 'page_tl', pageNumber: 1, strokes: [], latexBlocks: [], textBlocks, imageBlocks: [] }] };
   const io = join(arg('io', join(root, 'node_modules/.cache')), 'textprobe');
   execFileSync('mkdir', ['-p', io]);
-  writeFileSync(join(io, 'in.json'), JSON.stringify({ note, fonts, families: fam, spanFamilies: spanFonts }));
+  // Boxes drawn by Rust and photographed in the page (S3 step 4): every 7th, none with a ticked
+  // checkbox (its strike-through is not drawn yet).
+  const shotIds = textBlocks.filter((t, i) => i % 7 === 0 && !(t.paras ?? []).some((q) => q.checked)).map((t) => t.id);
+  writeFileSync(join(io, 'in.json'), JSON.stringify({ note, fonts, families: fam, spanFamilies: spanFonts, shots: process.argv.includes('--draw') ? shotIds : [] }));
   const engines = arg('engine', 'both') === 'both' ? ['chromium', 'webkit'] : [arg('engine')];
   const url = `http://localhost:${PORT}`;
   const probe = (engine, args) => {
@@ -3985,6 +3991,77 @@ if (ONLY.has('textlayout')) {
       if (d > hMax) { hMax = d; hWorst = { i, rich: i >= 308, page: m.heights.map((x) => +x.toFixed(3)), rust: r.heights.map((x) => +x.toFixed(3)), size: m.fontSize, lh: m.lineHeight, family: m.family, paras: textBlocks[i].paras, spans: textBlocks[i].spans?.length ?? 0 }; }
     });
     console.log(`textlayout ${engine}   heights: ${hSame} of ${hBoxes} boxes within 0.05 px (paragraphs and box), largest difference ${hMax.toFixed(3)} px${hWorst ? ` ${JSON.stringify(hWorst)}` : ''}`);
+    // --draw: each photographed box drawn by Rust at the page's device scale and laid where the
+    // page drew it, over white paper: the mean difference and how much of the dark ink overlaps.
+    const shotList = Object.entries(got.shots ?? {}).filter(([, sh]) => sh.onOnePage);
+    const straddling = Object.values(got.shots ?? {}).length - shotList.length;
+    if (shotList.length) {
+      const cpage = await ctx.newPage();
+      const rows = [];
+      for (const [id, sh] of shotList) {
+        const i = Number(id.slice(3)), t = textBlocks[i], m = got.boxes[i];
+        const scale = sh.zoom * sh.dpr;
+        const boxIn = { text: t.text, width: m.width, fontSize: m.fontSize, lineHeight: m.lineHeight, family: m.family, weight: m.weight, italic: m.italic, align: t.align ?? null, paras: t.paras ?? [],
+          spans: (t.spans ?? []).map((sp) => ({ ...sp, font: undefined, family: sp.font ? spanFonts[sp.font] : undefined })), color: t.color, background: t.background ?? null, radius: t.radius ?? null, padding: t.padding ?? null };
+        // Where the box lies on the device's pixel grid: whole px place Rust's bitmap, the fraction
+        // goes into its drawing (WebKit snaps baselines on the screen's grid).
+        const dxAll = (sh.rect[0] - sh.clip[0]) * sh.dpr, dyAll = (sh.rect[1] - sh.clip[1]) * sh.dpr;
+        const fx = (sh.rect[0] * sh.dpr) - Math.floor(sh.rect[0] * sh.dpr), fy = (sh.rect[1] * sh.dpr) - Math.floor(sh.rect[1] * sh.dpr);
+        const req = Buffer.from(JSON.stringify({ box: boxIn, scale, origin: [fx, fy], fonts: fonts.map((f) => f.path) })), head = Buffer.alloc(4);
+        head.writeUInt32LE(req.length);
+        const rep = execFileSync(cli, ['textRender'], { input: Buffer.concat([head, req]), maxBuffer: 1 << 30 });
+        const metaLen = rep.readUInt32LE(0), meta = JSON.parse(rep.subarray(4, 4 + metaLen).toString());
+        const rgba = rep.subarray(4 + metaLen).toString('base64');
+        const dx = dxAll - fx, dy = dyAll - fy;
+        // Scored inside the box's own rectangle (the photo's margin can reach a page's edge and its shadow).
+        const box = [Math.ceil(dxAll), Math.ceil(dyAll), Math.floor(dxAll + sh.rect[2] * sh.dpr), Math.floor(dyAll + sh.rect[3] * sh.dpr)];
+        const res = await cpage.evaluate(async ([png, rgba, rw, rh, dx, dy, shots, box]) => {
+          const img = new Image(); img.src = 'data:image/png;base64,' + png; await img.decode();
+          const W = img.width, H = img.height;
+          const page = document.createElement('canvas'); page.width = W; page.height = H;
+          const pg = page.getContext('2d'); pg.drawImage(img, 0, 0);
+          const bin = atob(rgba), arr = new Uint8ClampedArray(bin.length);
+          for (let k = 0; k < bin.length; k++) arr[k] = bin.charCodeAt(k);
+          const r = document.createElement('canvas'); r.width = rw; r.height = rh;
+          r.getContext('2d').putImageData(new ImageData(arr, rw, rh), 0, 0);
+          const mine = document.createElement('canvas'); mine.width = W; mine.height = H;
+          const mg = mine.getContext('2d'); mg.fillStyle = '#fff'; mg.fillRect(0, 0, W, H); mg.drawImage(r, Math.round(dx), Math.round(dy));
+          const A = pg.getImageData(0, 0, W, H).data, B = mg.getImageData(0, 0, W, H).data;
+          // Ink = darkness (255 less the mean of the channels): where it lies (its centroid) and how
+          // much there is, besides the pixel differences and the overlap of dark pixels.
+          let mad = 0, both = 0, either = 0, ma = 0, mb = 0, xa = 0, ya = 0, xb = 0, yb = 0;
+          let n = 0;
+          for (let k = 0, p = 0; k < A.length; k += 4, p++) {
+            const x0 = p % W, y0 = Math.floor(p / W);
+            if (x0 < box[0] || y0 < box[1] || x0 >= box[2] || y0 >= box[3]) continue;
+            n++;
+            mad += (Math.abs(A[k] - B[k]) + Math.abs(A[k + 1] - B[k + 1]) + Math.abs(A[k + 2] - B[k + 2])) / 3;
+            const da = A[k] + A[k + 1] + A[k + 2] < 384, db = B[k] + B[k + 1] + B[k + 2] < 384;
+            if (da && db) both++;
+            if (da || db) either++;
+            const ia = 255 - (A[k] + A[k + 1] + A[k + 2]) / 3, ib = 255 - (B[k] + B[k + 1] + B[k + 2]) / 3;
+            const x = p % W, y = Math.floor(p / W);
+            ma += ia; mb += ib; xa += ia * x; ya += ia * y; xb += ib * x; yb += ib * y;
+          }
+          return { mad: mad / Math.max(1, n), iou: either ? both / either : 1, mass: mb / Math.max(1, ma), cdx: xb / Math.max(1, mb) - xa / Math.max(1, ma), cdy: yb / Math.max(1, mb) - ya / Math.max(1, ma),
+            urls: shots ? [page.toDataURL(), mine.toDataURL()] : null };
+        }, [sh.png, rgba, meta.width, meta.height, dx, dy, !!arg('shots'), box]);
+        if (res.urls) ['page', 'rust'].forEach((k, q) => writeFileSync(join(arg('shots'), `textdraw-${engine}-${id}-${k}.png`), Buffer.from(res.urls[q].split(',')[1], 'base64')));
+        rows.push({ id, mad: res.mad, iou: res.iou, mass: res.mass, off: Math.hypot(res.cdx, res.cdy), cdx: res.cdx, cdy: res.cdy, rich: i >= 308, framed: !!t.background });
+      }
+      await cpage.close();
+      rows.sort((a, b) => a.iou - b.iou);
+      const mean = (f) => rows.reduce((a, r) => a + f(r), 0) / rows.length;
+      const worstOff = [...rows].sort((a, b) => b.off - a.off), worstMass = [...rows].sort((a, b) => Math.abs(b.mass - 1) - Math.abs(a.mass - 1));
+      // Two rasterisers never put edge pixels alike: the text is where the page's is (its ink's
+      // centroid 0.4 device px off on average, 1 px at most) and as heavy (within 8 %). The last
+      // tenths are FreeType's hinting in WebKitGTK (DejaVu Sans, a strongly hinted font: up to 0.9 px
+      // and 7 % heavier there); swash and the iPad's CoreText draw unhinted.
+      const ok = mean((r) => r.off) <= 0.4 && worstOff[0].off <= 1.0 && Math.abs(worstMass[0].mass - 1) <= 0.08;
+      console.log(`textlayout ${engine}   drawn by Rust: ${rows.length} boxes (${straddling} over a gap between pages left out); ink centroid off by ${mean((r) => r.off).toFixed(3)} device px mean, ${worstOff[0].off.toFixed(3)} most (${worstOff[0].id}); ink mass ${mean((r) => r.mass).toFixed(3)}x the page's mean, ${worstMass[0].mass.toFixed(3)} furthest (${worstMass[0].id}); dark-pixel overlap ${mean((r) => r.iou).toFixed(3)}; mean difference ${mean((r) => r.mad).toFixed(2)} of 255${engine !== 'webkit' ? '  (for information: the iPad draws with WebKit)' : ok ? '  ok' : '  FAIL'}`);
+      if (engine === 'webkit' && !ok) process.exitCode = 1;
+      console.log(`textlayout ${engine}   furthest: ${worstOff.slice(0, 4).map((r) => `${r.id} off ${r.cdx.toFixed(2)},${r.cdy.toFixed(2)}${r.rich ? ' rich' : ''}${r.framed ? ' framed' : ''}`).join('; ')} | mass ${worstMass.slice(0, 4).map((r) => `${r.id} ${r.mass.toFixed(3)}${r.rich ? ' rich' : ''}${r.framed ? ' framed' : ''}`).join('; ')}`);
+    }
     for (const [name, f] of Object.entries(byFamily)) console.log(`textlayout   ${name.padEnd(18)} ${f.same}/${f.boxes}${f.found ? '' : '  (Rust used another font)'}`);
     const byText = {};
     for (const d of differ) byText[d.text] = (byText[d.text] ?? 0) + 1;

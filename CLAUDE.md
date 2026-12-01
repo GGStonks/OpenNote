@@ -259,6 +259,16 @@ Smoothness lives in the camera, which the DOM and the canvas share; never in one
   truncated to it, ascent and descent rounded to whole px, half the leading truncated); the
   paragraph's min-height and a checkbox's 0.18 em on the same grid: 508 of 508 boxes, every
   paragraph and the box, 0.000 px off.
+  Drawn by Rust too (step 4, crates/text render.rs: swash glyphs, zeno shapes): background and
+  rounded corners, lines at their baselines (rounded to the screen's device px, where WebKit
+  snaps them: the box's own sub-pixel origin goes in), alignment, colours, markers beside the
+  text or inline, checkboxes (their border in whole device px, rounded down, as WebKit draws
+  it), a checked item at 55 %; underline and strike-through not yet. `--only textlayout --draw
+  [--shots <dir>]`: each 7th box alone in WebKit at exactly 100 % (the probe sets the note's
+  view), photographed and laid under Rust's drawing, scored inside the box (not boxes over a gap
+  between pages): ink centroid 0.325 device px off on average, 0.99 at most, ink mass 1.004x
+  (passes at 0.4 / 1.0 / 8 %; DejaVu Sans's FreeType hinting in WebKitGTK is the last tenths;
+  Chromium's drawing is printed for information only).
 - Three fingers or more (a palm, the three-finger redo tap, the system's gestures) leave the
   content still: no pan, no glide (crates/viewport `moved` and useViewport's onMove alike;
   `three_fingers_or_more_leave_the_page_still`). A gesture whose camera moved less than

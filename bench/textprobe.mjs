@@ -54,6 +54,9 @@ await page.evaluate(async (n) => {
 }, input.note);
 await page.reload();
 await sleep(1500);
+// Opened at exactly 100 % (the saved view: one CSS px two device px, no zoom between WebKit's
+// layout and the screen), set after the reload (leaving, the app saves its own).
+await page.evaluate((id) => localStorage.setItem('opennote_note_views_v1', JSON.stringify({ [id]: { zoom: 1, cx: 0, cy: 0, fit: null, at: Date.now() } })), input.note.id);
 await page.getByText(input.note.title).first().click();
 const ids = input.note.pages[0].textBlocks.map((t) => t.id);
 await page.waitForSelector(`[data-text-id="${ids[ids.length - 1]}"]`, { timeout: 30000 });
@@ -119,5 +122,27 @@ const out = await page.evaluate(async ({ faces, families, spanFamilies, ids }) =
       fontSize: fs, lineHeight: parseFloat(cs.lineHeight) / fs, weight: Number(cs.fontWeight) || 400, italic: cs.fontStyle !== 'normal', lines, widths };
   });
 }, { faces, families: input.families, spanFamilies: input.spanFamilies ?? {}, ids });
-writeFileSync(arg('out'), JSON.stringify({ engine, version: browser.version(), boxes: out }));
+// --shots: each box named in `shots` alone on the page (the others hidden), photographed with a
+// little room around it; where it lies, so Rust's drawing can be laid on it (bench/ui.mjs).
+const shots = {};
+for (const id of input.shots ?? []) {
+  const where = await page.evaluate((id) => {
+    for (const el of document.querySelectorAll('[data-text-id]')) el.style.visibility = el.dataset.textId === id ? '' : 'hidden';
+    // The editor's own controls (top bars, dock, floating pills) out of the photo.
+    for (const el of document.querySelectorAll('[data-editor-bar], [data-tool-dock], .glass-pill')) el.style.visibility = 'hidden';
+    const el = document.querySelector(`[data-text-id="${id}"]`);
+    el.scrollIntoView({ block: 'center' });
+    const r = el.getBoundingClientRect();
+    return { rect: [r.left, r.top, r.width, r.height], zoom: r.width / parseFloat(getComputedStyle(el).width) };
+  }, id);
+  await sleep(60);
+  const again = await page.evaluate((id) => { const r = document.querySelector(`[data-text-id="${id}"]`).getBoundingClientRect(); return [r.left, r.top, r.width, r.height]; }, id);
+  // A box over the gap between two pages shows the desk through it: not comparable.
+  const onOnePage = await page.evaluate(([l, t, w, h]) => [...document.querySelectorAll('[data-sheet]')].some((s) => { const r = s.getBoundingClientRect(); return l >= r.left - 0.5 && t >= r.top - 0.5 && l + w <= r.right + 0.5 && t + h <= r.bottom + 0.5; }), again);
+  const [l, t, w, h] = again;
+  const clip = { x: Math.floor(l) - 4, y: Math.floor(t) - 4, width: Math.ceil(w) + 8, height: Math.ceil(h) + 8 };
+  const png = await page.screenshot({ clip });
+  shots[id] = { png: png.toString('base64'), clip: [clip.x, clip.y, clip.width, clip.height], rect: again, zoom: where.zoom, dpr: 2, onOnePage };
+}
+writeFileSync(arg('out'), JSON.stringify({ engine, version: browser.version(), boxes: out, shots }));
 await browser.close();

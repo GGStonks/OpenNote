@@ -25,6 +25,8 @@ use cosmic_text::{Attrs, Buffer, Family, FontSystem, Metrics, Shaping, Style, We
 use unicode_linebreak::linebreaks;
 
 mod ascii_breaks;
+mod render;
+pub use render::{render, Rendered};
 use unicode_segmentation::UnicodeSegmentation;
 use serde::{Deserialize, Serialize};
 use std::sync::{Mutex, OnceLock};
@@ -41,6 +43,8 @@ pub struct SpanStyle {
     pub italic: Option<bool>,
     pub size: Option<f32>,
     pub family: Option<String>,
+    /// CSS colour (#rgb / #rrggbb).
+    pub color: Option<String>,
 }
 
 /// A paragraph's list and alignment (TextPara).
@@ -78,6 +82,16 @@ pub struct BoxText {
     pub paras: Vec<ParaStyle>,
     #[serde(default)]
     pub spans: Vec<SpanStyle>,
+    /// The ink's colour (#rgb / #rrggbb), the box's background, its corner radius and padding
+    /// (x, y: CSS px): for drawing it (render.rs).
+    #[serde(default)]
+    pub color: Option<String>,
+    #[serde(default)]
+    pub background: Option<String>,
+    #[serde(default)]
+    pub radius: Option<f32>,
+    #[serde(default)]
+    pub padding: Option<[f32; 2]>,
 }
 
 fn normal_weight() -> u16 {
@@ -355,28 +369,79 @@ fn byte_offset(s: &str, u16: usize) -> usize {
     s.len()
 }
 
+/// One line as drawn: its text (bytes of its paragraph), where it starts along the paragraph's
+/// one shaped line, its width (hanging spaces out), and its extent around its baseline.
+#[derive(Clone, Debug)]
+pub(crate) struct DrawLine {
+    pub start: usize,
+    pub end: usize,
+    pub x0: f32,
+    pub width: f32,
+    pub up: f32,
+    pub down: f32,
+}
+
+/// What drawing a paragraph needs (render.rs).
+pub(crate) struct DrawPara {
+    /// Shaped on one line (no wrapping): x from the paragraph's start.
+    pub glyphs: Vec<cosmic_text::LayoutGlyph>,
+    pub lines: Vec<DrawLine>,
+    /// Left padding (indent, a list's marker room) and an inline marker's share of the first line.
+    pub pad: f32,
+    pub inline: f32,
+    pub marker_glyphs: Vec<cosmic_text::LayoutGlyph>,
+    pub marker_w: f32,
+    pub marker_alone: Option<(f32, f32)>,
+    pub list: Option<String>,
+    pub checked: bool,
+    /// The paragraph's alignment (its own, else the box's).
+    pub align: Option<String>,
+    pub strut: (f32, f32),
+    /// Its top in the box's content (a checkbox paragraph's padding inside it).
+    pub top: f32,
+}
+
+/// A CSS colour: #rgb, #rrggbb (else black).
+pub(crate) fn parse_color(c: Option<&str>) -> cosmic_text::Color {
+    let h = c.unwrap_or("#000").trim_start_matches('#');
+    let v = |s: &str| u8::from_str_radix(s, 16).unwrap_or(0);
+    match h.len() {
+        3 => cosmic_text::Color::rgb(v(&h[0..1]) * 17, v(&h[1..2]) * 17, v(&h[2..3]) * 17),
+        6 | 8 => cosmic_text::Color::rgb(v(&h[0..2]), v(&h[2..4]), v(&h[4..6])),
+        _ => cosmic_text::Color::rgb(0, 0, 0),
+    }
+}
+
 /// Lays `b` out (see the crate's notes).
 pub fn lay_out(b: &BoxText) -> Laid {
+    lay_out_full(b).0
+}
+
+pub(crate) fn lay_out_full(b: &BoxText) -> (Laid, Vec<DrawPara>) {
     let mut fs = fonts().lock().unwrap_or_else(|e| e.into_inner());
     let metrics = Metrics::new(b.font_size, b.font_size * b.line_height);
     let base = Attrs::new()
         .family(Family::Name(&b.family))
         .weight(Weight(b.weight))
-        .style(if b.italic { Style::Italic } else { Style::Normal });
+        .style(if b.italic { Style::Italic } else { Style::Normal })
+        .color(parse_color(b.color.as_deref()));
     let n_paras = b.text.split('\n').count();
     let paras: Vec<ParaStyle> = (0..n_paras).map(|i| b.paras.get(i).cloned().unwrap_or_default()).collect();
     let markers = list_markers(&paras);
-    // Shapes one line's text in runs (no wrapping): each glyph's (start, x, x + w).
-    let shape = |fs: &mut FontSystem, runs: &[(&str, Attrs)], font: &mut String| -> (Vec<Glyph>, f32) {
+    // Shapes one line's text in runs (no wrapping): each glyph's (start, x, x + w, ...), the
+    // line's end, and the glyphs themselves (to draw).
+    let shape = |fs: &mut FontSystem, runs: &[(&str, Attrs)], font: &mut String| -> (Vec<Glyph>, f32, Vec<cosmic_text::LayoutGlyph>) {
         let mut buf = Buffer::new(fs, metrics);
         buf.set_wrap(Wrap::None);
         buf.set_size(None, None);
         buf.set_rich_text(runs.iter().map(|(t, a)| (*t, a.clone())), &base, Shaping::Advanced, None);
         buf.shape_until_scroll(fs, false);
         let mut glyphs: Vec<Glyph> = Vec::new();
+        let mut laid: Vec<cosmic_text::LayoutGlyph> = Vec::new();
         for run in buf.layout_runs() {
             for g in run.glyphs.iter() {
                 glyphs.push((g.start, g.x, g.x + g.w, g.font_id, g.font_size, g.font_weight));
+                laid.push(g.clone());
                 if font.is_empty() {
                     if let Some(face) = fs.db().face(g.font_id) {
                         *font = face.families.first().map(|f| f.0.clone()).unwrap_or_default();
@@ -386,16 +451,18 @@ pub fn lay_out(b: &BoxText) -> Laid {
         }
         glyphs.sort_by(|a, c| a.0.cmp(&c.0).then(a.1.total_cmp(&c.1)));
         let end = glyphs.iter().map(|g| g.2).fold(0.0f32, f32::max);
-        (glyphs, end)
+        (glyphs, end, laid)
     };
     let mut lines = Vec::new();
     let mut widths = Vec::new();
     let mut marker_alone = Vec::new();
     let mut heights = Vec::new();
+    let mut draws = Vec::new();
     let mut strut_font: Option<Option<(cosmic_text::fontdb::ID, Weight)>> = None;
     let mut primaries = Vec::new();
     let mut font = String::new();
     let mut at16 = 0usize;
+    let mut top = 0.0f32;
     for (i, p) in b.text.split('\n').enumerate() {
         let p16 = p.encode_utf16().count();
         // The paragraph's runs: its slices of the spans, each with the box's style overridden.
@@ -433,28 +500,39 @@ pub fn lay_out(b: &BoxText) -> Laid {
                     if let Some(f) = &sp.family {
                         a = a.family(Family::Name(f));
                     }
+                    if sp.color.is_some() {
+                        a = a.color(parse_color(sp.color.as_deref()));
+                    }
                 }
                 run_sizes.push(size);
                 (&p[w[0]..w[1]], a)
             })
             .collect();
-        let (glyphs, end) = shape(&mut fs, &runs, &mut font);
+        let (glyphs, end, laid) = shape(&mut fs, &runs, &mut font);
         let x_at = |at: usize| -> f32 {
             let k = glyphs.partition_point(|g| g.0 < at);
             glyphs.get(k).map_or(end, |g| g.1)
         };
         // The paragraph's strut: its own font (the box's style) at the box's size.
         let strut = strut_font.get_or_insert_with(|| {
-            let (g, _) = shape(&mut fs, &[("x", base.clone())], &mut String::new());
+            let (g, _, _) = shape(&mut fs, &[("x", base.clone())], &mut String::new());
             g.first().map(|g| (g.3, g.5))
         });
-        let marker_w = if markers[i].is_empty() { 0.0 } else { shape(&mut fs, &[(&markers[i], base.clone())], &mut String::new()).1 };
+        let (marker_w, marker_glyphs) = if markers[i].is_empty() {
+            (0.0, Vec::new())
+        } else {
+            let (_, w, g) = shape(&mut fs, &[(&markers[i], base.clone())], &mut String::new());
+            (w, g)
+        };
         let (pad, inline) = para_geometry(&paras[i], b.align.as_deref(), b.font_size, marker_w);
         let br = break_lines(p, (b.width - pad).max(1.0), inline, &x_at);
         // Each line's height: the inline boxes on it (the strut and each run's font and size).
         let lh = b.line_height;
         let strut_ext = strut.map_or((lh * b.font_size / 2.0, lh * b.font_size / 2.0), |(id, w)| inline_extent(&mut fs, id, w, b.font_size, lh));
+        let lu = |px: f32| (px * 64.0).floor() / 64.0;
+        let check = paras[i].list.as_deref() == Some("check");
         let mut para_h = 0.0;
+        let mut dlines = Vec::new();
         for (k, &a) in br.starts.iter().enumerate() {
             let e = br.starts.get(k + 1).copied().unwrap_or(p.len());
             // The runs on the line, each an inline box of its first font (a glyph another font
@@ -473,31 +551,49 @@ pub fn lay_out(b: &BoxText) -> Laid {
                 }
             }
             para_h += up + down;
+            let ce = a + p[a..e].trim_end_matches([' ', '\t']).len();
+            dlines.push(DrawLine { start: a, end: ce, x0: x_at(a), width: br.widths[k], up, down });
         }
+        let mut alone = None;
         if br.marker_alone {
             // The marker's own line: as tall as the strut (a checkbox: its 1.1 em box lowered 0.2 em).
             let (mut up, mut down) = strut_ext;
-            if paras[i].list.as_deref() == Some("check") {
+            if check {
                 up = up.max(0.9 * b.font_size);
                 down = down.max(0.2 * b.font_size);
             }
             para_h += up + down;
+            alone = Some((up, down));
         }
         // A paragraph is at least one line high (an empty one holds a line break); lengths in
         // WebKit's 1/64 px (truncated).
-        let lu = |px: f32| (px * 64.0).floor() / 64.0;
         para_h = para_h.max(lu(lh * b.font_size));
-        if paras[i].list.as_deref() == Some("check") {
+        if check {
             para_h += 2.0 * lu(0.18 * b.font_size);
         }
         heights.push(para_h);
+        draws.push(DrawPara {
+            glyphs: laid,
+            lines: dlines,
+            pad,
+            inline,
+            marker_glyphs,
+            marker_w,
+            marker_alone: alone,
+            list: paras[i].list.clone(),
+            checked: paras[i].checked.unwrap_or(false),
+            align: paras[i].align.clone().or_else(|| b.align.clone()),
+            strut: strut_ext,
+            top,
+        });
+        top += para_h;
         lines.push(br.starts.into_iter().map(|o| utf16_offset(p, o)).collect());
         widths.push(br.widths);
         marker_alone.push(br.marker_alone);
         at16 += p16 + 1;
     }
     let height = heights.iter().sum();
-    Laid { lines, markers, marker_alone, font, widths, heights, height }
+    (Laid { lines, markers, marker_alone, font, widths, heights, height }, draws)
 }
 
 #[cfg(test)]
@@ -514,7 +610,7 @@ mod tests {
     #[test]
     fn wraps_at_spaces_breaks_long_words_and_keeps_paragraphs() {
         let f = family();
-        let b = BoxText { text: "one two three four five six seven\n\nsupercalifragilisticexpialidocious".into(), width: 80.0, font_size: 16.0, line_height: 1.35, family: f, weight: 400, italic: false, align: None, paras: vec![], spans: vec![] };
+        let b = BoxText { text: "one two three four five six seven\n\nsupercalifragilisticexpialidocious".into(), width: 80.0, font_size: 16.0, line_height: 1.35, family: f, weight: 400, italic: false, align: None, paras: vec![], spans: vec![], color: None, background: None, radius: None, padding: None };
         let l = lay_out(&b);
         assert_eq!(l.lines.len(), 3, "{l:?}");
         assert!(l.lines[0].len() >= 3, "wrapped at spaces: {l:?}");

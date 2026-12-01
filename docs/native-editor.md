@@ -115,8 +115,11 @@ replacement has shipped and matched it.
      the drawing.
   3. The devices' fonts: the system's (iOS: CoreText's font files; Android: /system/fonts) given
      to Rust as the page's font stacks resolve them; checked on the devices.
-  4. Drawn by the canvas (glyphs rasterised by swash into its atlas) in place of the pictures of
-     S1 step 3; editing still in the page's contenteditable until the input proxy.
+  4. Drawn by the canvas in place of the pictures of S1 step 3; editing still in the page's
+     contenteditable until the input proxy. (4a in) crates/text draws a box as WebKit does
+     (`--only textlayout --draw`: ink 0.33 device px from WebKit's on average, as heavy within
+     1 %); next: underline and strike-through, then the canvas drawing it from Rust's copy of the
+     note (no picture from the page), at the zoom, during pinches too.
 - **Acceptance**: `richtext`, `boxes`, `latexshift` against the page; the owner's notes open and
   look the same as their PDF exports; old notes load unchanged (the stored format does not change).
 
