@@ -513,12 +513,30 @@ function docFlush(): void {
  * its history empty; `check` also compares whole pages after undo / redo.
  */
 export function documentStart(pages: readonly NotePage[], check = false): void {
+  fontCensusOnce();
   docOn = true;
   docCheckWhole = check;
   docPending = null;
   docHeld.clear();
   const list = [...pages];
   void docQueue(() => docSendWhole(list, true));
+}
+
+let censusTaken = false;
+/**
+ * Once a session, a few seconds after a note opens in the native canvas: the device's font folders
+ * as Rust can read them (crates/native `fontCensus`), to the crash report (`font-census`):
+ * docs/native-editor.md S3 step 3 gives Rust the system's fonts, which its font database does not
+ * find by itself on iOS or Android.
+ */
+function fontCensusOnce(): void {
+  if (censusTaken) return;
+  censusTaken = true;
+  setTimeout(() => {
+    void rustCall('fontCensus', {})
+      .then(({ meta }) => crashLog.event('font-census', meta as Record<string, unknown>))
+      .catch((err) => crashLog.event('font-census', { error: err instanceof Error ? err.message : String(err) }));
+  }, 4000);
 }
 
 /** The note closed: Rust's copy is no longer followed. */

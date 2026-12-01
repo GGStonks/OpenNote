@@ -120,7 +120,7 @@ pub fn call_framed(method: &str, request: &[u8]) -> Vec<u8> {
 
 pub fn call(method: &str, meta: &str, data: &[u8]) -> Result<(String, Vec<u8>), String> {
     match method {
-        "info" => Ok((json!({ "version": VERSION, "methods": ["info", "geometry", "liveReplay", "renderThumbnail", "canvasRender", "canvasScene", "canvasSceneBin", "canvasFrame", "canvasImage", "canvasImageStatus", "canvasStats", "canvasForget", "canvasBudget", "viewportLayout", "viewportSet", "viewportCamera", "viewportTouch", "viewportShown", "viewportTrace", "documentPage", "documentChange", "documentSelect", "documentStatus", "selectInRect", "selectInLasso", "selectionBounds", "transformPageItems", "shapeHandles", "moveShapeHandle", "snapStroke", "uiThemeTokens", "uiLayoutCompute", "uiFormatPill"] }).to_string(), Vec::new())),
+        "info" => Ok((json!({ "version": VERSION, "methods": ["info", "geometry", "liveReplay", "renderThumbnail", "canvasRender", "canvasScene", "canvasSceneBin", "canvasFrame", "canvasImage", "canvasImageStatus", "canvasStats", "canvasForget", "canvasBudget", "viewportLayout", "viewportSet", "viewportCamera", "viewportTouch", "viewportShown", "viewportTrace", "documentPage", "documentChange", "documentSelect", "documentStatus", "fontCensus", "selectInRect", "selectInLasso", "selectionBounds", "transformPageItems", "shapeHandles", "moveShapeHandle", "snapStroke", "uiThemeTokens", "uiLayoutCompute", "uiFormatPill"] }).to_string(), Vec::new())),
         "geometry" => geometry(meta, data),
         "liveReplay" => live_replay(meta),
         "renderThumbnail" => render_thumbnail(meta),
@@ -142,6 +142,7 @@ pub fn call(method: &str, meta: &str, data: &[u8]) -> Result<(String, Vec<u8>), 
         "documentPage" => document_service::document_page(meta, data),
         "documentChange" => document_service::document_change(meta, data),
         "documentStatus" => document_service::document_status(meta),
+        "fontCensus" => font_census(meta),
         #[cfg(feature = "text")]
         "textLayout" => text_layout(meta),
         #[cfg(feature = "text")]
@@ -304,6 +305,42 @@ fn select_in_rect(meta: &str) -> Result<(String, Vec<u8>), String> {
         .to_string(),
         Vec::new(),
     ))
+}
+
+/// `fontCensus`: the system's font folders as this process can read them (docs/native-editor.md
+/// S3 step 3: Rust lays text out with the device's own fonts, which its font database does not
+/// find by itself on iOS or Android): per folder whether it opens, its font files (by walking it),
+/// their size, a sample of their names, and whether one of them can be read. For the crash report.
+fn font_census(_meta: &str) -> Result<(String, Vec<u8>), String> {
+    fn walk(dir: &std::path::Path, depth: u32, out: &mut Vec<(std::path::PathBuf, u64)>) -> bool {
+        let Ok(rd) = std::fs::read_dir(dir) else { return false };
+        for e in rd.flatten() {
+            let p = e.path();
+            let Ok(md) = e.metadata() else { continue };
+            if md.is_dir() && depth < 4 {
+                walk(&p, depth + 1, out);
+            } else if p.extension().and_then(|x| x.to_str()).is_some_and(|x| matches!(x.to_ascii_lowercase().as_str(), "ttf" | "otf" | "ttc" | "otc")) {
+                out.push((p, md.len()));
+            }
+        }
+        true
+    }
+    let t0 = clock_ms();
+    let dirs = ["/System/Library/Fonts", "/System/Library/PrivateFrameworks/FontServices.framework", "/system/fonts", "/product/fonts", "/usr/share/fonts"];
+    let list: Vec<_> = dirs
+        .iter()
+        .map(|d| {
+            let mut files = Vec::new();
+            let readable = walk(std::path::Path::new(d), 0, &mut files);
+            files.sort();
+            let bytes: u64 = files.iter().map(|f| f.1).sum();
+            let opens = files.first().is_some_and(|f| std::fs::File::open(&f.0).and_then(|mut h| { let mut b = [0u8; 4]; std::io::Read::read_exact(&mut h, &mut b) }).is_ok());
+            let sample: Vec<String> = files.iter().filter_map(|f| f.0.file_name().and_then(|n| n.to_str()).map(String::from)).take(60).collect();
+            json!({ "dir": d, "readable": readable, "files": files.len(), "mb": (bytes as f64 / 1048576.0 * 10.0).round() / 10.0, "opens": opens, "sample": sample })
+        })
+        .filter(|v| v["readable"] == json!(true))
+        .collect();
+    Ok((json!({ "dirs": list, "ms": (clock_ms() - t0).round() }).to_string(), Vec::new()))
 }
 
 /// `textRender` (feature `text`, the bench): one box drawn by crates/text at `scale` device px per
