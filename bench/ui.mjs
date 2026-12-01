@@ -3869,7 +3869,7 @@ if (ONLY.has('textlayout')) {
   for (let i = 0; i < 308; i++) {
     const bold = i % 5 === 0, italic = !bold && i % 7 === 3;
     textBlocks.push({ id: `tl_${i}`, x: 30 + (i % 2) * 380, y: 30 + Math.floor(i / 2) * 18, width: widths[(i >> 1) % widths.length], text: texts[i % texts.length], fontSize: sizes[i % sizes.length],
-      color: '#111827', lineHeight: lhs[i % lhs.length], bold, italic, createdAt: 1700000000000 + i });
+      color: '#111827', lineHeight: lhs[i % lhs.length], bold, italic, ...(i % 11 === 0 ? { underline: true } : {}), ...(i % 13 === 0 ? { strike: true } : {}), createdAt: 1700000000000 + i });
     fam[`tl_${i}`] = families[(i >> 2) % families.length];
   }
   // Rich boxes (S3 step 2): paragraphs in lists (bullets, numbers, letters, checkboxes; levels 0-3,
@@ -3900,6 +3900,8 @@ if (ONLY.has('textlayout')) {
       if (rnd(3) === 0) sp.italic = true;
       if (rnd(3) === 0) sp.size = [10, 14, 22, 30][rnd(4)];
       if (rnd(4) === 0) sp.font = Object.keys(spanFonts)[rnd(4)];
+      if (rnd(4) === 0) sp.underline = true;
+      if (rnd(6) === 0) sp.strike = true;
       spans.push(sp);
     }
     const framed = i % 9 === 0 ? { background: '#fef3c7', radius: 8, padding: [8, 6] } : {};
@@ -3913,9 +3915,8 @@ if (ONLY.has('textlayout')) {
     pages: [{ id: 'page_tl', pageNumber: 1, strokes: [], latexBlocks: [], textBlocks, imageBlocks: [] }] };
   const io = join(arg('io', join(root, 'node_modules/.cache')), 'textprobe');
   execFileSync('mkdir', ['-p', io]);
-  // Boxes drawn by Rust and photographed in the page (S3 step 4): every 7th, none with a ticked
-  // checkbox (its strike-through is not drawn yet).
-  const shotIds = textBlocks.filter((t, i) => i % 7 === 0 && !(t.paras ?? []).some((q) => q.checked)).map((t) => t.id);
+  // Boxes drawn by Rust and photographed in the page (S3 step 4): every 7th.
+  const shotIds = textBlocks.filter((t, i) => i % 7 === 0).map((t) => t.id);
   writeFileSync(join(io, 'in.json'), JSON.stringify({ note, fonts, families: fam, spanFamilies: spanFonts, shots: process.argv.includes('--draw') ? shotIds : [] }));
   const engines = arg('engine', 'both') === 'both' ? ['chromium', 'webkit'] : [arg('engine')];
   const url = `http://localhost:${PORT}`;
@@ -4002,7 +4003,8 @@ if (ONLY.has('textlayout')) {
         const i = Number(id.slice(3)), t = textBlocks[i], m = got.boxes[i];
         const scale = sh.zoom * sh.dpr;
         const boxIn = { text: t.text, width: m.width, fontSize: m.fontSize, lineHeight: m.lineHeight, family: m.family, weight: m.weight, italic: m.italic, align: t.align ?? null, paras: t.paras ?? [],
-          spans: (t.spans ?? []).map((sp) => ({ ...sp, font: undefined, family: sp.font ? spanFonts[sp.font] : undefined })), color: t.color, background: t.background ?? null, radius: t.radius ?? null, padding: t.padding ?? null };
+          spans: (t.spans ?? []).map((sp) => ({ ...sp, font: undefined, family: sp.font ? spanFonts[sp.font] : undefined })), color: t.color, background: t.background ?? null, radius: t.radius ?? null, padding: t.padding ?? null,
+          underline: !!t.underline, strike: !!t.strike };
         // Where the box lies on the device's pixel grid: whole px place Rust's bitmap, the fraction
         // goes into its drawing (WebKit snaps baselines on the screen's grid).
         const dxAll = (sh.rect[0] - sh.clip[0]) * sh.dpr, dyAll = (sh.rect[1] - sh.clip[1]) * sh.dpr;
@@ -4047,7 +4049,8 @@ if (ONLY.has('textlayout')) {
             urls: shots ? [page.toDataURL(), mine.toDataURL()] : null };
         }, [sh.png, rgba, meta.width, meta.height, dx, dy, !!arg('shots'), box]);
         if (res.urls) ['page', 'rust'].forEach((k, q) => writeFileSync(join(arg('shots'), `textdraw-${engine}-${id}-${k}.png`), Buffer.from(res.urls[q].split(',')[1], 'base64')));
-        rows.push({ id, mad: res.mad, iou: res.iou, mass: res.mass, off: Math.hypot(res.cdx, res.cdy), cdx: res.cdx, cdy: res.cdy, rich: i >= 308, framed: !!t.background });
+        const deco = !!t.underline || !!t.strike || (t.spans ?? []).some((sp) => sp.underline || sp.strike) || (t.paras ?? []).some((q) => q.checked);
+        rows.push({ id, mad: res.mad, iou: res.iou, mass: res.mass, off: Math.hypot(res.cdx, res.cdy), cdx: res.cdx, cdy: res.cdy, rich: i >= 308, framed: !!t.background, deco });
       }
       await cpage.close();
       rows.sort((a, b) => a.iou - b.iou);
@@ -4060,7 +4063,8 @@ if (ONLY.has('textlayout')) {
       const ok = mean((r) => r.off) <= 0.4 && worstOff[0].off <= 1.0 && Math.abs(worstMass[0].mass - 1) <= 0.08;
       console.log(`textlayout ${engine}   drawn by Rust: ${rows.length} boxes (${straddling} over a gap between pages left out); ink centroid off by ${mean((r) => r.off).toFixed(3)} device px mean, ${worstOff[0].off.toFixed(3)} most (${worstOff[0].id}); ink mass ${mean((r) => r.mass).toFixed(3)}x the page's mean, ${worstMass[0].mass.toFixed(3)} furthest (${worstMass[0].id}); dark-pixel overlap ${mean((r) => r.iou).toFixed(3)}; mean difference ${mean((r) => r.mad).toFixed(2)} of 255${engine !== 'webkit' ? '  (for information: the iPad draws with WebKit)' : ok ? '  ok' : '  FAIL'}`);
       if (engine === 'webkit' && !ok) process.exitCode = 1;
-      console.log(`textlayout ${engine}   furthest: ${worstOff.slice(0, 4).map((r) => `${r.id} off ${r.cdx.toFixed(2)},${r.cdy.toFixed(2)}${r.rich ? ' rich' : ''}${r.framed ? ' framed' : ''}`).join('; ')} | mass ${worstMass.slice(0, 4).map((r) => `${r.id} ${r.mass.toFixed(3)}${r.rich ? ' rich' : ''}${r.framed ? ' framed' : ''}`).join('; ')}`);
+      const tag = (r) => `${r.rich ? ' rich' : ''}${r.framed ? ' framed' : ''}${r.deco ? ' deco' : ''}`;
+      console.log(`textlayout ${engine}   furthest: ${worstOff.slice(0, 4).map((r) => `${r.id} off ${r.cdx.toFixed(2)},${r.cdy.toFixed(2)}${tag(r)}`).join('; ')} | mass ${worstMass.slice(0, 4).map((r) => `${r.id} ${r.mass.toFixed(3)}${tag(r)}`).join('; ')} | ${rows.filter((r) => r.deco).length} with underline / strike-through`);
     }
     for (const [name, f] of Object.entries(byFamily)) console.log(`textlayout   ${name.padEnd(18)} ${f.same}/${f.boxes}${f.found ? '' : '  (Rust used another font)'}`);
     const byText = {};

@@ -45,6 +45,8 @@ pub struct SpanStyle {
     pub family: Option<String>,
     /// CSS colour (#rgb / #rrggbb).
     pub color: Option<String>,
+    pub underline: Option<bool>,
+    pub strike: Option<bool>,
 }
 
 /// A paragraph's list and alignment (TextPara).
@@ -92,7 +94,16 @@ pub struct BoxText {
     pub radius: Option<f32>,
     #[serde(default)]
     pub padding: Option<[f32; 2]>,
+    /// The box's own underline and strike-through (its runs may override them).
+    #[serde(default)]
+    pub underline: bool,
+    #[serde(default)]
+    pub strike: bool,
 }
+
+/// A glyph's decorations, in its `metadata` (LayoutGlyph): bit 0 underline, bit 1 strike-through.
+pub(crate) const UNDERLINE: usize = 1;
+pub(crate) const STRIKE: usize = 2;
 
 fn normal_weight() -> u16 {
     400
@@ -375,6 +386,8 @@ fn byte_offset(s: &str, u16: usize) -> usize {
 pub(crate) struct DrawLine {
     pub start: usize,
     pub end: usize,
+    /// Where the next line starts (the spaces it ends with included).
+    pub next: usize,
     pub x0: f32,
     pub width: f32,
     pub up: f32,
@@ -424,7 +437,8 @@ pub(crate) fn lay_out_full(b: &BoxText) -> (Laid, Vec<DrawPara>) {
         .family(Family::Name(&b.family))
         .weight(Weight(b.weight))
         .style(if b.italic { Style::Italic } else { Style::Normal })
-        .color(parse_color(b.color.as_deref()));
+        .color(parse_color(b.color.as_deref()))
+        .metadata(if b.underline { UNDERLINE } else { 0 } | if b.strike { STRIKE } else { 0 });
     let n_paras = b.text.split('\n').count();
     let paras: Vec<ParaStyle> = (0..n_paras).map(|i| b.paras.get(i).cloned().unwrap_or_default()).collect();
     let markers = list_markers(&paras);
@@ -503,6 +517,16 @@ pub(crate) fn lay_out_full(b: &BoxText) -> (Laid, Vec<DrawPara>) {
                     if sp.color.is_some() {
                         a = a.color(parse_color(sp.color.as_deref()));
                     }
+                    if sp.underline.is_some() || sp.strike.is_some() {
+                        let mut m = a.metadata;
+                        if let Some(u) = sp.underline {
+                            m = if u { m | UNDERLINE } else { m & !UNDERLINE };
+                        }
+                        if let Some(st) = sp.strike {
+                            m = if st { m | STRIKE } else { m & !STRIKE };
+                        }
+                        a = a.metadata(m);
+                    }
                 }
                 run_sizes.push(size);
                 (&p[w[0]..w[1]], a)
@@ -552,7 +576,7 @@ pub(crate) fn lay_out_full(b: &BoxText) -> (Laid, Vec<DrawPara>) {
             }
             para_h += up + down;
             let ce = a + p[a..e].trim_end_matches([' ', '\t']).len();
-            dlines.push(DrawLine { start: a, end: ce, x0: x_at(a), width: br.widths[k], up, down });
+            dlines.push(DrawLine { start: a, end: ce, next: e, x0: x_at(a), width: br.widths[k], up, down });
         }
         let mut alone = None;
         if br.marker_alone {
@@ -610,7 +634,7 @@ mod tests {
     #[test]
     fn wraps_at_spaces_breaks_long_words_and_keeps_paragraphs() {
         let f = family();
-        let b = BoxText { text: "one two three four five six seven\n\nsupercalifragilisticexpialidocious".into(), width: 80.0, font_size: 16.0, line_height: 1.35, family: f, weight: 400, italic: false, align: None, paras: vec![], spans: vec![], color: None, background: None, radius: None, padding: None };
+        let b = BoxText { text: "one two three four five six seven\n\nsupercalifragilisticexpialidocious".into(), width: 80.0, font_size: 16.0, line_height: 1.35, family: f, weight: 400, italic: false, align: None, paras: vec![], spans: vec![], color: None, background: None, radius: None, padding: None, underline: false, strike: false };
         let l = lay_out(&b);
         assert_eq!(l.lines.len(), 3, "{l:?}");
         assert!(l.lines[0].len() >= 3, "wrapped at spaces: {l:?}");

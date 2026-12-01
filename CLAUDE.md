@@ -263,7 +263,12 @@ Smoothness lives in the camera, which the DOM and the canvas share; never in one
   rounded corners, lines at their baselines (rounded to the screen's device px, where WebKit
   snaps them: the box's own sub-pixel origin goes in), alignment, colours, markers beside the
   text or inline, checkboxes (their border in whole device px, rounded down, as WebKit draws
-  it), a checked item at 55 %; underline and strike-through not yet. `--only textlayout --draw
+  it), a checked item at 55 % and struck through; underline and strike-through as WebKit draws
+  them (measured on WebKit 26.5, every test font at 12-28 px, the fonts' own metrics do not
+  place them): font size / 16 thick in whole device px, the underline from 1 CSS px below the
+  baseline, the strike-through's top ⌊0.3 x ascent + thickness / 2⌋ above it, a rule running on
+  over the spaces a wrapped line ends with (each glyph's decorations in its cosmic-text
+  `metadata`). `--only textlayout --draw
   [--shots <dir>]`: each 7th box alone in WebKit at exactly 100 % (the probe sets the note's
   view), photographed and laid under Rust's drawing, scored inside the box (not boxes over a gap
   between pages): ink centroid 0.325 device px off on average, 0.99 at most, ink mass 1.004x

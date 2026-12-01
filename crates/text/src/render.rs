@@ -3,10 +3,14 @@
 //! rounded corners, each paragraph's lines at their baselines, aligned, in their runs' colours;
 //! list markers beside the text (a number or letter left in 1.4 em, a bullet centred in 1 em) or,
 //! in a list aligned center or right, inline before it; checkboxes (a ring of max(1 px, 0.08 em),
-//! filled with a white tick when checked, a checked item at 55 % opacity). Glyphs rasterised by
-//! swash (cosmic-text's SwashCache), shapes by zeno. Underline and strike-through come later.
+//! filled with a white tick when checked, a checked item at 55 % opacity, struck through).
+//! Underline and strike-through as WebKit draws them (measured on WebKit 26.5, every test font at
+//! 12-28 px): as thick as the font size / 16 in whole device px (rounded); the underline from 1 CSS
+//! px below the baseline, the strike-through's top at 0.3 of its font's ascent plus half its
+//! thickness above it (rounded down: one font at one size was a row off). Glyphs rasterised by
+//! swash (cosmic-text's SwashCache), shapes by zeno.
 
-use crate::{fonts, lay_out_full, parse_color, BoxText, DrawPara};
+use crate::{fonts, lay_out_full, parse_color, BoxText, DrawPara, STRIKE, UNDERLINE};
 use cosmic_text::{Color, LayoutGlyph, SwashCache, SwashContent};
 use zeno::{Fill, Mask, Stroke, Style};
 
@@ -95,6 +99,40 @@ fn glyphs(cv: &mut Canvas, cache: &mut SwashCache, gl: &[&LayoutGlyph], dx: f32,
                 }
             }
         }
+    }
+}
+
+/// Underlines and strikes through the decorated runs of a line's glyphs (each run of glyphs with
+/// the same decorations and colour one rule, from its first glyph's left to its last's right).
+#[allow(clippy::too_many_arguments)]
+fn decorate(cv: &mut Canvas, gl: &[&LayoutGlyph], dx: f32, baseline: f32, scale: f32, origin: (f32, f32), ink: Color, opacity: f32, force_strike: bool) {
+    let base = (baseline * scale + origin.1).round();
+    let mut fs = fonts().lock().unwrap_or_else(|e| e.into_inner());
+    let mut k = 0;
+    while k < gl.len() {
+        let deco = gl[k].metadata | if force_strike { STRIKE } else { 0 };
+        let color = gl[k].color_opt.unwrap_or(ink);
+        let mut e = k;
+        while e + 1 < gl.len() && (gl[e + 1].metadata | if force_strike { STRIKE } else { 0 }) == deco && gl[e + 1].color_opt.unwrap_or(ink) == color && gl[e + 1].font_size == gl[k].font_size {
+            e += 1;
+        }
+        if deco != 0 {
+            let (x0, x1) = ((gl[k].x + dx) * scale + origin.0, (gl[e].x + gl[e].w + dx) * scale + origin.0);
+            let size = gl[k].font_size;
+            let t = (size / 16.0 * scale).round().max(1.0);
+            let rect = |cv: &mut Canvas, top: f32| cv.path(&format!("M{x0} {top}H{x1}V{}H{x0}Z", top + t), Style::Fill(Fill::NonZero), color, opacity);
+            if deco & UNDERLINE != 0 {
+                rect(cv, base + scale.round());
+            }
+            if deco & STRIKE != 0 {
+                let ascent = fs.get_font(gl[k].font_id, gl[k].font_weight).map_or(size * 0.9, |f| {
+                    let m = f.metrics();
+                    m.ascent * size / f32::from(m.units_per_em.max(1))
+                });
+                rect(cv, base - (0.3 * ascent * scale + t / 2.0).floor());
+            }
+        }
+        k = e + 1;
     }
 }
 
@@ -200,6 +238,10 @@ pub fn render(b: &BoxText, scale: f32, origin: (f32, f32)) -> Rendered {
             let tx = x + if with_marker { d.inline } else { 0.0 } - line.x0;
             let gl: Vec<&LayoutGlyph> = d.glyphs.iter().filter(|g| g.start >= line.start && g.start < line.end).collect();
             glyphs(&mut cv, &mut cache, &gl, tx, baseline, scale, origin, ink, opacity);
+            // A ticked checkbox's item is struck through (RICH_TEXT_CSS); a rule runs on over the
+            // spaces a wrapped line ends with, as WebKit draws it.
+            let gl_all: Vec<&LayoutGlyph> = d.glyphs.iter().filter(|g| g.start >= line.start && g.start < line.next).collect();
+            decorate(&mut cv, &gl_all, tx, baseline, scale, origin, ink, opacity, check && d.checked);
             y += line.up + line.down;
         }
     }
