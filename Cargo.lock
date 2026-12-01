@@ -2939,6 +2939,7 @@ dependencies = [
  "serde",
  "unicode-linebreak",
  "unicode-segmentation",
+ "zeno",
 ]
 
 [[package]]
