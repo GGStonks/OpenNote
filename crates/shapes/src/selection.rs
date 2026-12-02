@@ -163,7 +163,8 @@ pub fn text_height(t: &model::TextBlock) -> f64 {
     let lines: usize = t
         .text
         .split('\n')
-        .map(|l| (l.len() as f64 / chars_per_line).ceil().max(1.0) as usize)
+        // The page counts a line's length in UTF-16 code units (JS `length`), not bytes.
+        .map(|l| (l.encode_utf16().count() as f64 / chars_per_line).ceil().max(1.0) as usize)
         .sum();
     let line_height = t.line_height.unwrap_or(1.35);
     let calculated = (lines as f64) * t.font_size * line_height + 2.0 * pad[1];
@@ -870,7 +871,8 @@ pub fn norm_deg(a: f64) -> f64 {
     if (d - -180.0).abs() < 1e-9 {
         d = 180.0;
     }
-    (d * 100.0).round() / 100.0
+    // JS Math.round (halves up, -12.345 -> -12.34): f64::round takes halves away from zero.
+    (d * 100.0 + 0.5).floor() / 100.0
 }
 
 pub fn transform_selection(
@@ -1051,4 +1053,27 @@ pub fn transform_selection(
     }
 
     out_page
+}
+
+#[cfg(test)]
+mod js_parity {
+    use super::*;
+
+    #[test]
+    fn angles_and_text_heights_as_the_page_computes_them() {
+        // normDeg rounds as Math.round: a half goes up, also below zero.
+        // (-0.125 x 100 is exactly -12.5: Math.round gives -12, f64::round -13.)
+        assert_eq!(norm_deg(-0.125), -0.12);
+        assert_eq!(norm_deg(0.125), 0.13);
+        assert_eq!(norm_deg(-180.0), 180.0);
+        // textHeight counts UTF-16 units: 20 'é' are 20 (40 bytes), one line at 8 a line... 3.
+        let t = model::TextBlock {
+            id: "t".into(), x: 0.0, y: 0.0, width: 80.0, height: None, text: "é".repeat(20), font_size: 10.0,
+            color: "#000".into(), bold: None, italic: None, underline: None, font_family: None, align: None,
+            line_height: Some(1.0), strike: None, spans: None, paras: None, background: None, radius: None,
+            padding: None, rotation: None, created_at: 0.0,
+        };
+        // 16 characters a line: 2 lines of 10 px.
+        assert_eq!(text_height(&t), 20.0);
+    }
 }

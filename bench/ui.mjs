@@ -2468,6 +2468,7 @@ if (ONLY.has('doccheck')) {
   await page.click('[title^="Lasso"]');
   await lasso(cx * 0.6, cy * 0.7, 120, 80, true);
   // Drag the selection (the lasso's own drag), then let it go.
+  let transformsMissing = 0;
   const box = await page.evaluate(() => { const r = document.querySelector('[data-selection-box]')?.getBoundingClientRect(); return r ? [r.left + r.width / 2, r.top + r.height / 2] : null; });
   if (box) {
     await page.mouse.move(box[0], box[1]);
@@ -2475,9 +2476,20 @@ if (ONLY.has('doccheck')) {
     for (let i = 1; i <= 12; i++) await page.mouse.move(box[0] + i * 6, box[1] + i * 4);
     await page.mouse.up();
     await sleep(400);
+    // Resized at a corner, stretched by a side, turned (S2 step 5: each redone by Rust).
+    for (const [sel, ddx, ddy] of [['[data-resize="1,1"]', 40, 30], ['[data-resize="1,0"]', 50, 0], ['[title^="Rotate"]', 60, 50]]) {
+      const h = await page.locator(sel).first().boundingBox();
+      if (!h) { transformsMissing++; continue; }
+      const hx = h.x + h.width / 2, hy = h.y + h.height / 2;
+      await page.mouse.move(hx, hy);
+      await page.mouse.down();
+      for (let i = 1; i <= 15; i++) await page.mouse.move(hx + (ddx * i) / 15, hy + (ddy * i) / 15);
+      await page.mouse.up();
+      await sleep(400);
+    }
     await page.keyboard.press('Escape');
   }
-  const steps = 6;
+  const steps = 9;
   for (let i = 0; i < steps; i++) { await page.keyboard.press('Control+z'); await sleep(250); }
   for (let i = 0; i < steps; i++) { await page.keyboard.press('Control+Shift+z'); await sleep(250); }
   await sleep(600);
@@ -2486,8 +2498,8 @@ if (ONLY.has('doccheck')) {
   // of thousands of erased pieces brought back).
   const stb = await rust('documentStatus', framed({}));
   const st = JSON.parse(stb.subarray(4, 4 + stb.readUInt32LE(0)).toString());
-  // 3 strokes, the two erases, the move: 6 steps, each undone and redone.
-  const histOk = !!box && st.checks === 12 && st.undo === 6 && st.differ === 0 && st.whole === st.checks && st.redo === 0 && !st.gesture;
+  // 3 strokes, the two erases, the move, the resize, the stretch, the turn: 9 steps, each undone and redone.
+  const histOk = !!box && !transformsMissing && st.checks === 18 && st.undo === 9 && st.differ === 0 && st.whole === st.checks && st.redo === 0 && !st.gesture;
   console.log(`doccheck history: ${st.checks} undo / redo done by Rust and checked whole against the page (${st.whole} whole), ${st.differ} differing; ${st.undo} steps held, redo ${st.redo}${histOk ? '  ok' : '  FAIL'}`);
   if (!histOk) process.exitCode = 1;
   // The two eraser gestures, redone by Rust (crates/ink) from the page before each.
@@ -2496,6 +2508,12 @@ if (ONLY.has('doccheck')) {
   console.log(`doccheck erasers: ${st.eraseChecks} gestures redone by Rust (${erases.map((c) => `${c.mode} ${c.rust}/${c.strokes}, ${c.pieces} cut`).join(', ')}), ${st.eraseDiffer} differing${eraseOk ? '  ok' : '  FAIL'}`);
   for (const c of erases.filter((x) => !x.same)) console.log('doccheck erase differs', c.diff);
   if (!eraseOk) process.exitCode = 1;
+  // The four selection transforms, redone by Rust (crates/shapes) from the page before each.
+  const tfs = crumbs.filter((c) => c.kind === 'doc-transform');
+  const tfOk = st.transformChecks === 4 && st.transformDiffer === 0 && !transformsMissing;
+  console.log(`doccheck transforms: ${st.transformChecks} redone by Rust (${tfs.map((c) => `${c.fx.toFixed(2)}x${c.fy.toFixed(2)} ${c.rot.toFixed(1)}°`).join(', ')}), ${st.transformDiffer} differing, handles missing ${transformsMissing}${tfOk ? '  ok' : '  FAIL'}`);
+  for (const c of tfs.filter((x) => !x.same)) console.log('doccheck transform differs', c.diff);
+  if (!tfOk) process.exitCode = 1;
   const checks = crumbs.filter((c) => c.kind === 'doc-check');
   const differ = checks.filter((c) => !c.same);
   const unanswered = checks.filter((c) => c.rust === null).length;

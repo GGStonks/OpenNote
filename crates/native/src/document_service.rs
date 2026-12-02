@@ -331,12 +331,16 @@ struct Doc {
     redo: Vec<Step>,
     /// A gesture's changes so far (begin .. end).
     gesture: Option<Step>,
-    /// The last gesture ended (`end`), a step or not: what an eraser check takes back.
-    last_gesture: Option<Step>,
+    /// Whether the newest undo step is the last change made (a commit, a gesture's end; not
+    /// after an undo, a redo or a gesture that changed nothing): what the checks take back.
+    last_step: bool,
     /// Eraser gestures redone by Rust from the page as it was before them (`documentEraseCheck`):
     /// those that came out as the page's, and those that did not.
     erase_checks: u64,
     erase_differ: u64,
+    /// Selection transforms redone the same way (`documentTransformCheck`).
+    transform_checks: u64,
+    transform_differ: u64,
     /// Undo / redo results that matched the page's, and those that did not (since the last reset).
     checks: u64,
     differ: u64,
@@ -410,6 +414,7 @@ pub fn document_page(meta: &str, data: &[u8]) -> Result<(String, Vec<u8>), Strin
             d.pages.clear();
         }
         d.pages.insert(page.id.clone(), page);
+        d.last_step = false;
         d.undo.clear();
         d.redo.clear();
         d.gesture = None;
@@ -507,6 +512,7 @@ fn patch_history(d: &mut Doc, c: &Change) -> bool {
 
 fn push_undo(d: &mut Doc, step: Step) {
     d.undo.push(step);
+    d.last_step = true;
     if d.undo.len() > HISTORY_LIMIT {
         d.undo.remove(0);
     }
@@ -521,6 +527,9 @@ pub fn document_change(meta: &str, data: &[u8]) -> Result<(String, Vec<u8>), Str
     let r: ChangeReq = serde_json::from_str(meta).map_err(|e| format!("documentChange: {e}"))?;
     let mut pts = Points { data, at: 0 };
     let out = with_doc(|d| {
+        if matches!(r.kind.as_str(), "end" | "undo" | "redo") || (r.kind == "commit" && d.gesture.is_none()) {
+            d.last_step = false;
+        }
         match r.kind.as_str() {
             "begin" => {
                 d.gesture.get_or_insert_with(Vec::new);
@@ -528,7 +537,6 @@ pub fn document_change(meta: &str, data: &[u8]) -> Result<(String, Vec<u8>), Str
             }
             "end" => {
                 if let Some(g) = d.gesture.take() {
-                    d.last_gesture = Some(g.clone());
                     if r.push.unwrap_or_else(|| g.iter().any(|c| !c.is_empty())) {
                         push_undo(d, g);
                     }
@@ -752,6 +760,23 @@ fn first_difference(rust: &[Stroke], page: &[Stroke]) -> Option<serde_json::Valu
     None
 }
 
+/// A page now, and as it was before the last change made (the newest undo step taken back, as
+/// silent changes patched it; the page itself when that change made no step).
+fn before_last<'a>(d: &'a Doc, page: &str) -> Result<(&'a DocPage, DocPage), String> {
+    let p = d.pages.get(page).ok_or_else(|| format!("page {page} not held"))?;
+    let mut before = p.clone();
+    if d.last_step {
+        for c in d.undo.last().into_iter().flatten().rev().filter(|c| c.page == page) {
+            let (s, l, t, i) = list_mut(&mut before);
+            replay(s, &c.strokes, true)?;
+            replay(l, &c.latex, true)?;
+            replay(t, &c.text, true)?;
+            replay(i, &c.image, true)?;
+        }
+    }
+    Ok((p, before))
+}
+
 /// `documentEraseCheck` (with `opennote_doc_check`; docs/native-editor.md S2 step 3, shadow):
 /// the last eraser gesture redone by Rust (crates/ink) on the page as it was before it (the
 /// gesture's changes taken back), compared with the page's own result, which Rust's copy holds.
@@ -759,13 +784,9 @@ fn first_difference(rust: &[Stroke], page: &[Stroke]) -> Option<serde_json::Valu
 pub fn document_erase_check(meta: &str) -> Result<(String, Vec<u8>), String> {
     let r: EraseReq = serde_json::from_str(meta).map_err(|e| format!("documentEraseCheck: {e}"))?;
     with_doc(|d| {
-        let p = d.pages.get(&r.page_id).ok_or_else(|| format!("page {} not held", r.page_id))?;
-        let mut before = p.strokes.clone();
-        for c in d.last_gesture.iter().flatten().rev().filter(|c| c.page == r.page_id) {
-            replay(&mut before, &c.strokes, true)?;
-        }
+        let (p, before) = before_last(d, &r.page_id)?;
         let page: Vec<Stroke> = p.strokes.iter().map(DocStroke::stroke).collect();
-        let rust = erase(before.iter().map(DocStroke::stroke).collect(), &r);
+        let rust = erase(before.strokes.iter().map(DocStroke::stroke).collect(), &r);
         let diff = first_difference(&rust, &page);
         d.erase_checks += 1;
         d.erase_differ += u64::from(diff.is_some());
@@ -774,11 +795,63 @@ pub fn document_erase_check(meta: &str) -> Result<(String, Vec<u8>), String> {
     })
 }
 
+/// A selection's transform to redo (`documentTransformCheck`): as the page's selection.ts
+/// `transformSelection` takes it.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TransformReq {
+    page_id: String,
+    #[serde(default)]
+    stroke_ids: Vec<String>,
+    #[serde(default)]
+    latex_ids: Vec<String>,
+    #[serde(default)]
+    text_ids: Vec<String>,
+    #[serde(default)]
+    image_ids: Vec<String>,
+    bounds: shapes::selection::Rect,
+    dx: f64,
+    dy: f64,
+    fx: f64,
+    fy: f64,
+    rot: f64,
+}
+
+/// `documentTransformCheck` (with `opennote_doc_check`; docs/native-editor.md S2 step 5, shadow):
+/// the selection's move, resize or turn just committed redone by Rust (crates/shapes
+/// `transform_selection`) on the page as it was before it, compared with the page's own result,
+/// list by list (numbers within 1e-6). Replies `{ same, diff }`.
+pub fn document_transform_check(meta: &str) -> Result<(String, Vec<u8>), String> {
+    let r: TransformReq = serde_json::from_str(meta).map_err(|e| format!("documentTransformCheck: {e}"))?;
+    with_doc(|d| {
+        let all = [f64::NEG_INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::INFINITY];
+        let (p, before) = before_last(d, &r.page_id)?;
+        let page = p.page_for(all);
+        let rust = shapes::selection::transform_selection(&before.page_for(all), &r.stroke_ids, &r.latex_ids, &r.text_ids, &r.image_ids, r.bounds, r.dx, r.dy, r.fx, r.rot, Some(r.fy));
+        let lists = |np: &NotePage| -> [serde_json::Value; 4] {
+            [json!(np.strokes), json!(np.latex_blocks), json!(np.text_blocks.clone().unwrap_or_default()), json!(np.image_blocks.clone().unwrap_or_default())]
+        };
+        let (a, b) = (lists(&rust), lists(&page));
+        let mut diff = None;
+        for (k, name) in ["strokes", "latexBlocks", "textBlocks", "imageBlocks"].iter().enumerate() {
+            let (x, y) = (a[k].as_array().cloned().unwrap_or_default(), b[k].as_array().cloned().unwrap_or_default());
+            if let Some(i) = (0..x.len().max(y.len())).find(|&i| !matches!((x.get(i), y.get(i)), (Some(u), Some(v)) if close(u, v, 1e-6))) {
+                let short = |v: Option<&serde_json::Value>| v.map(|v| { let mut v = v.clone(); if let Some(o) = v.as_object_mut() { o.remove("points"); } v });
+                diff = Some(json!({ "list": name, "at": i, "rust": short(x.get(i)), "page": short(y.get(i)) }));
+                break;
+            }
+        }
+        d.transform_checks += 1;
+        d.transform_differ += u64::from(diff.is_some());
+        Ok((json!({ "same": diff.is_none(), "diff": diff }).to_string(), Vec::new()))
+    })
+}
+
 /// `documentStatus`: the pages held (digests), the history's depth and its checks so far.
 pub fn document_status(_meta: &str) -> Result<(String, Vec<u8>), String> {
     let out = with_doc(|d| {
         let pages: HashMap<&str, String> = d.pages.iter().map(|(k, p)| (k.as_str(), digest(p))).collect();
-        json!({ "pages": pages, "undo": d.undo.len(), "redo": d.redo.len(), "gesture": d.gesture.is_some(), "checks": d.checks, "differ": d.differ, "whole": d.whole, "eraseChecks": d.erase_checks, "eraseDiffer": d.erase_differ })
+        json!({ "pages": pages, "undo": d.undo.len(), "redo": d.redo.len(), "gesture": d.gesture.is_some(), "checks": d.checks, "differ": d.differ, "whole": d.whole, "eraseChecks": d.erase_checks, "eraseDiffer": d.erase_differ, "transformChecks": d.transform_checks, "transformDiffer": d.transform_differ })
     });
     Ok((out.to_string(), Vec::new()))
 }
@@ -1016,5 +1089,27 @@ mod tests {
         assert_eq!(check("partial", json!([[[20, 200]]]))["same"], json!(false));
         let st = status();
         assert_eq!((st["eraseChecks"].as_u64(), st["eraseDiffer"].as_u64()), (Some(4), Some(2)));
+    }
+
+    /// A selection's move committed by the page, redone by Rust from the page before it: the
+    /// same; another move is not.
+    #[test]
+    fn a_selection_transform_redone_by_rust_comes_out_as_the_page() {
+        let _l = lock();
+        abc();
+        let a = with_doc(|d| d.pages["p"].strokes[0].stroke());
+        let mut moved = a.clone();
+        for q in &mut moved.points {
+            q.x += 10.0;
+            q.y += 5.0;
+        }
+        let mut m = serde_json::to_value(&moved).unwrap();
+        m.as_object_mut().unwrap().remove("points");
+        m["n"] = json!(moved.points.len());
+        let pts: Vec<f64> = moved.points.iter().flat_map(|q| [q.x, q.y, q.pressure, q.t.unwrap_or(f64::NAN), q.alt.unwrap_or(f64::NAN), q.az.unwrap_or(f64::NAN)]).collect();
+        change("commit", json!([[0, "a"]]), vec![(0, (m, pts))]);
+        let check = |dx: f64| call(|m, _| document_transform_check(m), json!({ "pageId": "p", "strokeIds": ["a"], "bounds": { "x": 10, "y": 10, "width": 45, "height": 0 }, "dx": dx, "dy": 5, "fx": 1, "fy": 1, "rot": 0 }), &[]);
+        assert_eq!(check(10.0)["same"], json!(true), "{}", check(10.0));
+        assert_eq!(check(12.0)["same"], json!(false));
     }
 }

@@ -554,6 +554,21 @@ export function documentEraseCheck(pageId: string, mode: string, radius: number,
   });
 }
 
+/**
+ * A selection's move, resize or turn just committed: with `opennote_doc_check`, Rust redoes it on
+ * the page as it was before it (crates/native `documentTransformCheck`, crates/shapes
+ * `transform_selection`) and compares with the page's own result (docs/native-editor.md S2 step 5,
+ * shadow); each check is logged (`doc-transform`).
+ */
+export function documentTransformCheck(pageId: string, sel: { strokeIds: string[]; latexIds: string[]; textIds: string[]; imageIds: string[]; bounds: { x: number; y: number; width: number; height: number } }, t: { dx: number; dy: number; fx: number; fy: number; rot: number }): void {
+  if (!docOn || !docCheckWhole || !docHeld.has(pageId)) return;
+  const req = { pageId, strokeIds: sel.strokeIds, latexIds: sel.latexIds, textIds: sel.textIds, imageIds: sel.imageIds, bounds: sel.bounds, dx: t.dx, dy: t.dy, fx: t.fx, fy: t.fy, rot: t.rot };
+  void docQueue(async () => {
+    const { meta } = await rustCall('documentTransformCheck', req);
+    crashLog.event('doc-transform', { same: !!meta.same, fx: t.fx, fy: t.fy, rot: t.rot, ...(meta.same ? {} : { diff: JSON.stringify(meta.diff ?? null).slice(0, 1500) }) });
+  });
+}
+
 /** The note closed: Rust's copy is no longer followed. */
 export function documentStop(): void {
   docOn = false;

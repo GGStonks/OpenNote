@@ -97,7 +97,10 @@ replacement has shipped and matched it.
   4. Undo / redo and z-order in Rust; the page only saves what Rust changed. First in shadow
      (in): Rust keeps the history by the editor's rules from ordered edits and checks every undo
      and redo against the page's own result; then Rust's result becomes the one applied.
-  5. Shapes, the Draw tool, text placement, the laser; selection moves (crates/shapes).
+  5. Shapes, the Draw tool, text placement, the laser; selection moves (crates/shapes). Selection
+     moves in shadow (in): with `opennote_doc_check` each committed move, resize, stretch or turn
+     is redone by Rust (`transform_selection`) on the page as it was before it and compared with
+     the page's result (`documentTransformCheck`; `doccheck`: 4 of 4, a 37° turn among them).
 
 ### S3. Text in Rust
 

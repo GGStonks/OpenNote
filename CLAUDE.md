@@ -232,9 +232,12 @@ Smoothness lives in the camera, which the DOM and the canvas share; never in one
   is answered from the copy (`documentSelect`; the page's selectInLasso when it cannot).
   `opennote_doc_check` = '1' also computes each lasso both ways (`doc-check`). and redoes each eraser gesture in Rust
   (crates/ink, on the page as it was before it: the gesture's changes taken back) against the
-  page's result (`documentEraseCheck`, `doc-erase`; S2 step 3 in shadow). `--native --only
+  page's result (`documentEraseCheck`, `doc-erase`; S2 step 3 in shadow), and each committed
+  selection move, resize or turn (crates/shapes `transform_selection`: `documentTransformCheck`,
+  `doc-transform`; S2 step 5). Both take back the newest undo step when it is the last change
+  (`before_last`). `--native --only
   doccheck`: 11 lassos before and after writing, then strokes, two erases (whole strokes,
-  precision) and a move undone and redone, every result Rust's own and the page's whole (`documentStatus`: checks, differ, whole).
+  precision), a move, a resize, a stretch and a turn undone and redone, every result Rust's own and the page's whole (`documentStatus`: checks, differ, whole).
   Text in Rust (docs/native-editor.md S3, crates/text, cosmic-text 0.19.0 pinned): cosmic-text
   only shapes; lines are broken in crates/text by WebKit's own procedure (`nextBreakablePosition`),
   not Unicode's alone nor cosmic-text's wrapping: after every space (spaces hang at the line's
