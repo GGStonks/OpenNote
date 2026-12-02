@@ -12,7 +12,7 @@
  */
 import { useEffect, useState } from 'react';
 import { Capacitor, registerPlugin } from '@capacitor/core';
-import { ImageBlock, NoteDocument, NotePage, Stroke } from '../types';
+import { ImageBlock, NoteDocument, NotePage, Stroke, TextBlock } from '../types';
 import type { ZLayer } from '../editor/zorder';
 import { bytesToBase64, fromBase64, hasNativeCanvas, hasNativeViewport, platformKind } from '../platform';
 import { hasStrokeGeometry, setStrokeGeometry, type InkGeometry } from '../ink/strokeRenderer';
@@ -534,9 +534,24 @@ function fontCensusOnce(): void {
   censusTaken = true;
   setTimeout(() => {
     void rustCall('fontCensus', {})
-      .then(({ meta }) => crashLog.event('font-census', meta as Record<string, unknown>))
-      .catch((err) => crashLog.event('font-census', { error: err instanceof Error ? err.message : String(err) }));
+      .then(({ meta }) => crashLog.keep('font-census', meta as Record<string, unknown>))
+      .catch((err) => crashLog.keep('font-census', { error: err instanceof Error ? err.message : String(err) }));
   }, 4000);
+}
+
+/**
+ * An eraser gesture just ended (after the editor's `end`): with `opennote_doc_check`, Rust redoes
+ * it on the page as it was before it (crates/native `documentEraseCheck`, crates/ink) and compares
+ * with the page's own result (docs/native-editor.md S2 step 3, shadow); each check is logged
+ * (`doc-erase`). `at`: the places of each of the page's erase calls, in order.
+ */
+export function documentEraseCheck(pageId: string, mode: string, radius: number, at: { x: number; y: number }[][]): void {
+  if (!docOn || !docCheckWhole || !docHeld.has(pageId) || !at.length) return;
+  const req = { pageId, mode, radius, at: at.map((call) => call.map((q) => [q.x, q.y])) };
+  void docQueue(async () => {
+    const { meta } = await rustCall('documentEraseCheck', req);
+    crashLog.event('doc-erase', { mode, same: !!meta.same, strokes: meta.strokes, rust: meta.rust, pieces: meta.pieces, ...(meta.same ? {} : { diff: JSON.stringify(meta.diff ?? null).slice(0, 1500) }) });
+  });
 }
 
 /** The note closed: Rust's copy is no longer followed. */
@@ -571,6 +586,47 @@ export function documentMirror(kind: DocKind, to?: NoteDocument, push?: boolean)
   void docQueue(() => (to ? docSendChange(kind, to) : rustCall('documentChange', { kind, pages: [], ...(push !== undefined ? { push } : {}) }).then(() => undefined)));
 }
 
+let methods: Promise<ReadonlySet<string>> | null = null;
+/** The methods the library answers (`info`); none without it. */
+function rustMethods(): Promise<ReadonlySet<string>> {
+  methods ??= rustUnavailable()
+    .then(async (why) => (why ? new Set<string>() : new Set<string>(((await rustCall('info', {})).meta.methods as string[] | undefined) ?? [])))
+    .catch(() => new Set<string>());
+  return methods;
+}
+
+/** The names of pictures Rust draws itself (no file): `rust-text:<n>`. */
+const RUST_TEXT = 'rust-text:';
+let nextRustText = 1;
+
+/**
+ * A text box drawn by Rust from its copy of the note (crates/native `textPicture`,
+ * docs/native-editor.md S3 step 4) as the canvas's picture, at whatever size the zoom needs: the
+ * name standing for it among the page's pictures (as a data URL would), or null when Rust cannot
+ * (no `textPicture`: a build without the text engine; the copy not holding this page as it is).
+ * `box`: the picture's box (page px, whole px wide and high); `fonts`: the CSS stacks of the
+ * typefaces it uses, by id.
+ */
+export async function rustTextPicture(page: NotePage, block: TextBlock, ink: string, box: [number, number, number, number], fonts: Record<string, string>): Promise<string | null> {
+  if (!docOn || !(await rustMethods()).has('textPicture')) return null;
+  docFlush();
+  await docTail;
+  if (docHeld.get(page.id) !== page) return null;
+  const name = `${RUST_TEXT}${nextRustText++}`;
+  const key = imageKey(name);
+  try {
+    const { meta } = await rustCall('textPicture', { key, pageId: page.id, id: block.id, ink, box, fonts });
+    if (meta.ok === true) {
+      imagesHeld.add(key);
+      return name;
+    }
+  } catch (err) {
+    crashLog.event('text-picture', { error: err instanceof Error ? err.message : String(err) });
+  }
+  forgetImage(name);
+  return null;
+}
+
 /** What a lasso takes on `page`, answered by Rust's copy; null when it cannot (then the page's own). */
 export async function documentSelect(page: NotePage, lasso: { x: number; y: number }[]): Promise<{ strokeIds: string[]; latexIds: string[]; textIds: string[]; imageIds: string[] } | null> {
   if (!docOn || !docHeld.has(page.id)) return null;
@@ -601,6 +657,9 @@ async function sendImages(blocks: ImageBlock[], force: ReadonlySet<number> = new
   for (const b of blocks) {
     const k = imageKey(b.dataUrl);
     if (imagesHeld.has(k) && !force.has(k)) continue;
+    // Drawn by Rust itself (rustTextPicture): no file to send. One the canvas let go stays
+    // missing, and the page keeps showing its own box.
+    if (b.dataUrl.startsWith(RUST_TEXT)) continue;
     const t0 = performance.now();
     try {
       const { meta } = await rustCall('canvasImage', { key: k }, new TextEncoder().encode(b.dataUrl));

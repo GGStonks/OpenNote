@@ -12,7 +12,9 @@
 //! screen allows (a band: never smaller than it is shown, never larger than the file), an SVG
 //! rendered by resvg at its size times a power of two (sharp at any zoom); each comes with its mip
 //! levels (area averages of premultiplied pixels), so the GPU's trilinear sampling shrinks it as
-//! the browser does. One decode at a time, and a file whose decode would need more than
+//! the browser does. A drawn picture (`Kind::Drawn`: a text box drawn by crates/text from the
+//! note's own copy, docs/native-editor.md S3 step 4) has no file: its drawer is called at the size
+//! asked for, as an SVG is rendered. One decode at a time, and a file whose decode would need more than
 //! `MAX_DECODE_BYTES` is refused: the transient memory stays bounded whatever the page sends.
 
 use base64::Engine;
@@ -32,6 +34,21 @@ pub const MAX_FILE_BYTES: usize = 256 << 20;
 pub enum Kind {
     Raster,
     Svg,
+    /// No file: drawn by its `Drawer` at the size asked for.
+    Drawn,
+}
+
+/// Draws a picture at a size (premultiplied RGBA8, `w` x `h`): a `Kind::Drawn` source's pixels.
+pub type DrawFn = dyn Fn(Size) -> Result<Level, String> + Send + Sync;
+
+/// A drawn picture's drawer.
+#[derive(Clone)]
+pub struct Drawer(pub Arc<DrawFn>);
+
+impl std::fmt::Debug for Drawer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Drawer")
+    }
 }
 
 /// A picture's file as the page sent it.
@@ -44,6 +61,7 @@ pub struct Source {
     pub width: u32,
     pub height: u32,
     bytes: Arc<[u8]>,
+    draw: Option<Drawer>,
 }
 
 /// A texture size (px).
@@ -125,6 +143,8 @@ impl std::fmt::Debug for Library {
 #[derive(Clone, Debug, Default)]
 pub struct LibraryStats {
     pub files: usize,
+    /// Of them, pictures drawn by Rust (`Kind::Drawn`: text boxes).
+    pub drawn: usize,
     pub file_bytes: usize,
     pub pending: usize,
     pub decodes: u64,
@@ -172,10 +192,33 @@ impl Library {
             width,
             height,
             bytes: bytes.into(),
+            draw: None,
         });
         st.by_hash.insert(hash, src.id);
         st.sources.insert(key, src.clone());
         Ok(src)
+    }
+
+    /// A picture with no file, `width` x `height` (its units, as an SVG's), drawn by `draw` at the
+    /// size the zoom needs; `hash` names what it draws (the same drawing under another key is
+    /// kept once).
+    pub fn insert_drawn(&self, key: u64, width: u32, height: u32, hash: u64, draw: Drawer) -> Arc<Source> {
+        if let Some(src) = self.linked(key, hash) {
+            return src;
+        }
+        let mut st = lock(&self.inner.state);
+        st.next_id += 1;
+        let src = Arc::new(Source {
+            id: st.next_id,
+            kind: Kind::Drawn,
+            width: width.max(1),
+            height: height.max(1),
+            bytes: Arc::from(&b""[..]),
+            draw: Some(draw),
+        });
+        st.by_hash.insert(hash, src.id);
+        st.sources.insert(key, src.clone());
+        src
     }
 
     /// The source already holding the bytes of `hash`, now also under `key`.
@@ -272,7 +315,7 @@ impl Library {
                 continue;
             };
             let t0 = Instant::now();
-            let result = std::panic::catch_unwind(|| decode(&src, size))
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| decode(&src, size)))
                 .unwrap_or_else(|_| Err("the decoder panicked".into()));
             let mut st = lock(&self.inner.state);
             st.decodes += 1;
@@ -340,6 +383,10 @@ impl Library {
             .sum();
         LibraryStats {
             files: seen.len(),
+            drawn: {
+                let mut ids = HashSet::new();
+                st.sources.values().filter(|s| s.kind == Kind::Drawn && ids.insert(s.id)).count()
+            },
             file_bytes,
             pending: st.pending.len(),
             decodes: st.decodes,
@@ -482,7 +529,7 @@ pub fn band(src: &Source, need_w: f32, need_h: f32, max_side: u32, max_px: u64) 
             }
             at(l)
         }
-        Kind::Svg => {
+        Kind::Svg | Kind::Drawn => {
             let k = (need_w / nw as f32).max(need_h / nh as f32).max(1e-6);
             let mut e = k.log2().ceil().clamp(-30.0, 30.0) as i32;
             let at = |e: i32| {
@@ -508,6 +555,14 @@ pub fn decode(src: &Source, size: Size) -> Result<Vec<Level>, String> {
     let base = match src.kind {
         Kind::Svg => render_svg(&src.bytes, size)?,
         Kind::Raster => decode_raster(&src.bytes, size)?,
+        Kind::Drawn => {
+            let d = src.draw.as_ref().ok_or("a drawn picture without its drawer")?;
+            let l = (d.0)(size)?;
+            if l.w != size.w || l.h != size.h || l.rgba.len() != (size.w * size.h * 4) as usize {
+                return Err(format!("drawn picture: {}x{} asked, {}x{} drawn", size.w, size.h, l.w, l.h));
+            }
+            l
+        }
     };
     Ok(mips(base))
 }
@@ -752,6 +807,7 @@ mod tests {
             width: 12000,
             height: 9000,
             bytes: Arc::from(&b""[..]),
+            draw: None,
         };
         let b = band(&src, 1000.0, 700.0, 8192, 1 << 26);
         assert_eq!(b, Size { w: 1500, h: 1125 });
@@ -767,5 +823,26 @@ mod tests {
             band(&svg, 300.0, 150.0, 8192, 1 << 26),
             Size { w: 400, h: 200 }
         );
+    }
+
+    #[test]
+    fn a_drawn_picture_is_drawn_at_the_size_the_zoom_needs() {
+        let lib = Library::new();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let seen = calls.clone();
+        let draw = Drawer(Arc::new(move |s: Size| {
+            seen.lock().unwrap().push(s);
+            Ok(Level { w: s.w, h: s.h, rgba: vec![255; (s.w * s.h * 4) as usize] })
+        }));
+        let src = lib.insert_drawn(5, 100, 50, 77, draw.clone());
+        assert_eq!((src.kind, src.width, src.height), (Kind::Drawn, 100, 50));
+        // The same drawing under another key: one source.
+        assert_eq!(lib.insert_drawn(6, 100, 50, 77, draw).id, src.id);
+        let size = band(&src, 300.0, 150.0, 8192, 1 << 26);
+        assert_eq!(size, Size { w: 400, h: 200 });
+        let levels = decode(&src, size).unwrap();
+        assert_eq!((levels[0].w, levels[0].h), (400, 200));
+        assert!(levels.len() > 1, "mip levels");
+        assert_eq!(*calls.lock().unwrap(), vec![Size { w: 400, h: 200 }]);
     }
 }

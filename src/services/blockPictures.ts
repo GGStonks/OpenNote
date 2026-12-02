@@ -1,7 +1,9 @@
-import type { LatexBlock, TextBlock } from '../types';
+import type { LatexBlock, NotePage, TextBlock } from '../types';
 import type { ZLayer } from '../editor/zorder';
 import { textHeight } from '../editor/selection';
 import { layerSvg, svgHead } from './svgExport';
+import { fontStack } from '../editor/textStyle';
+import { rustTextPicture } from './rustCore';
 
 /**
  * Text boxes, formulas and TikZ drawn by the native canvas (docs/native-editor.md S1): each block
@@ -26,6 +28,8 @@ export interface BlockPicture {
   h: number;
   /** Bitmap px per page px. */
   scale: number;
+  /** Drawn by Rust at whatever size the zoom needs (rustBlock): never drawn again for a zoom. */
+  anyZoom?: boolean;
   /**
    * The picture this one replaces at another zoom: it stays in the canvas's scene (and the page's
    * copy hidden) until this one is decoded, then goes.
@@ -106,4 +110,21 @@ export async function drawBlock(l: BlockLayer, ink: string, scale: number, shown
   // "data:," : nothing drawn (a size the canvas could not take).
   if (!dataUrl.startsWith('data:image/png')) return null;
   return { src: l.block, ink, dataUrl, x, y, w, h, scale: s };
+}
+
+/**
+ * A text box drawn by Rust from its own copy of the note (docs/native-editor.md S3 step 4: no
+ * bitmap from the web view, sharp at every zoom, pinches included), or null when Rust cannot draw
+ * it (then `drawBlock`). Its box is whole px wide and high, still centred on the block.
+ */
+export async function rustBlock(l: Extract<BlockLayer, { kind: 'text' }>, ink: string, page: NotePage, shownHeight?: number): Promise<BlockPicture | null> {
+  const [bx, by, bw, bh] = blockBox(l, shownHeight);
+  if (![bx, by, bw, bh].every(Number.isFinite)) return null;
+  const w = Math.ceil(bw), h = Math.ceil(bh);
+  const x = bx - (w - bw) / 2, y = by - (h - bh) / 2;
+  const t = l.block;
+  const ids = [t.fontFamily, ...(t.spans ?? []).map((sp) => sp.font)].map((f) => f ?? 'sans');
+  const fonts = Object.fromEntries(ids.map((f) => [f, fontStack(f)]));
+  const name = await rustTextPicture(page, t, ink, [x, y, w, h], fonts);
+  return name ? { src: t, ink, dataUrl: name, x, y, w, h, scale: 1, anyZoom: true } : null;
 }

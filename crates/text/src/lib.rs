@@ -138,6 +138,34 @@ fn fonts() -> &'static Mutex<FontSystem> {
     FONTS.get_or_init(|| Mutex::new(FontSystem::new()))
 }
 
+/// The family a CSS font stack (`font-family`, as the page's TEXT_FONTS give it) resolves to in
+/// the font database, as a browser picks it: the first named family the database holds, a
+/// generic one (`sans-serif`, `serif`, `monospace`, `cursive`, `fantasy`; the system's UI font
+/// names count as sans-serif) as the database's own choice for it. None found: its sans-serif.
+pub fn resolve_family(css: &str) -> String {
+    use cosmic_text::fontdb::Family as F;
+    let fs = fonts().lock().unwrap_or_else(|e| e.into_inner());
+    let db = fs.db();
+    for name in css.split(',') {
+        let name = name.trim().trim_matches(|c| c == '"' || c == '\'');
+        let generic = match name.to_ascii_lowercase().as_str() {
+            "sans-serif" | "system-ui" | "-apple-system" | "blinkmacsystemfont" | "ui-sans-serif" => Some(F::SansSerif),
+            "serif" | "ui-serif" => Some(F::Serif),
+            "monospace" | "ui-monospace" => Some(F::Monospace),
+            "cursive" => Some(F::Cursive),
+            "fantasy" => Some(F::Fantasy),
+            _ => None,
+        };
+        if let Some(g) = generic {
+            return db.family_name(&g).to_string();
+        }
+        if let Some(found) = db.faces().flat_map(|f| f.families.iter()).find(|(n, _)| n.eq_ignore_ascii_case(name)) {
+            return found.0.clone();
+        }
+    }
+    db.family_name(&F::SansSerif).to_string()
+}
+
 fn utf16_offset(s: &str, byte: usize) -> usize {
     s[..byte.min(s.len())].encode_utf16().count()
 }
@@ -654,5 +682,17 @@ mod tests {
         let paras = vec![p(Some("number"), 0), p(Some("number"), 1), p(Some("number"), 1), p(Some("number"), 2), p(Some("number"), 0), p(Some("bullet"), 1), p(Some("check"), 0), p(None, 0), p(Some("number"), 0), p(Some("letter"), 0)];
         assert_eq!(list_markers(&paras), ["1.", "A.", "B.", "a.", "2.", "◦", "", "", "1.", "b."]);
         assert_eq!(letters(27, true), "AA");
+    }
+
+    #[test]
+    fn font_stacks_resolve_as_a_browser_picks() {
+        let f = family();
+        // A family the system lacks is skipped; the first it holds is taken, by its own name.
+        assert_eq!(resolve_family(&format!("\"No Such Font\", '{}', serif", f.to_lowercase())), f);
+        // Generic and UI names: the database's choices, never empty.
+        let sans = resolve_family("-apple-system, system-ui, sans-serif");
+        assert!(!sans.is_empty());
+        assert_eq!(resolve_family("\"Nothing Here\""), sans);
+        assert!(!resolve_family("Nothing, monospace").is_empty());
     }
 }

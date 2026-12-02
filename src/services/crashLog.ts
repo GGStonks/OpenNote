@@ -38,9 +38,12 @@ interface Session {
   crumbs: Crumb[];
   /**
    * The session's gestures (pinches, scrolls, flings) with the lowest frame rate over their worst
-   * 100 ms (`worstFps`), worst first: kept apart from the crumbs, which roll over.
+   * 100 ms of movement (`worstFps`; null, and not kept, for one with no such 100 ms), worst first:
+   * kept apart from the crumbs, which roll over.
    */
   fpsDrops?: Crumb[];
+  /** Entries logged once a session (`crashLog.keep`: the font census), by kind: kept apart too. */
+  kept?: Record<string, Crumb>;
 }
 
 /** The gestures `fpsDrops` keeps. */
@@ -172,6 +175,12 @@ export const crashLog = {
       drops.sort((a, b) => (a.worstFps as number) - (b.worstFps as number));
       drops.length = Math.min(drops.length, FPS_DROPS);
     }
+  },
+  /** An entry logged once a session that the report must carry however long the session runs. */
+  keep(kind: string, data: Record<string, unknown> = {}) {
+    push({ kind, ...data });
+    if (session) (session.kept ??= {})[kind] = { t: Date.now(), kind, ...data } as Crumb;
+    save();
   },
   /** The app hit an error it recovered from: this session is the crash report right away. */
   fail(reason: string, data: Record<string, unknown> = {}) {

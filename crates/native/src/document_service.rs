@@ -331,6 +331,12 @@ struct Doc {
     redo: Vec<Step>,
     /// A gesture's changes so far (begin .. end).
     gesture: Option<Step>,
+    /// The last gesture ended (`end`), a step or not: what an eraser check takes back.
+    last_gesture: Option<Step>,
+    /// Eraser gestures redone by Rust from the page as it was before them (`documentEraseCheck`):
+    /// those that came out as the page's, and those that did not.
+    erase_checks: u64,
+    erase_differ: u64,
     /// Undo / redo results that matched the page's, and those that did not (since the last reset).
     checks: u64,
     differ: u64,
@@ -522,6 +528,7 @@ pub fn document_change(meta: &str, data: &[u8]) -> Result<(String, Vec<u8>), Str
             }
             "end" => {
                 if let Some(g) = d.gesture.take() {
+                    d.last_gesture = Some(g.clone());
                     if r.push.unwrap_or_else(|| g.iter().any(|c| !c.is_empty())) {
                         push_undo(d, g);
                     }
@@ -649,11 +656,129 @@ pub fn document_select(meta: &str) -> Result<(String, Vec<u8>), String> {
     Ok((out.to_string(), Vec::new()))
 }
 
+/// A text box of Rust's copy (`page`, its id): what the canvas draws it from
+/// (`textPicture`).
+pub fn text_block(page: &str, id: &str) -> Option<TextBlock> {
+    with_doc(|d| d.pages.get(page)?.text.iter().find(|t| t.id == id).cloned())
+}
+
+/// The eraser gesture to redo (`documentEraseCheck`): its tool's mode (`partial`: the precision
+/// eraser; else whole strokes), its radius (page px) and the places it erased at, in order (each
+/// of the page's `eraseAlong` calls one list).
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct EraseReq {
+    page_id: String,
+    mode: String,
+    radius: f64,
+    at: Vec<Vec<[f64; 2]>>,
+}
+
+/// Ids Rust gives the pieces it cuts (never the page's: compared by what they hold).
+const PIECE: &str = "\u{1}piece:";
+
+/// The eraser's work on `strokes`, as the page's CanvasPage `eraseAlong` does it: the precision
+/// eraser cuts at each place in turn (crates/ink `erase_strokes_partial`, the gesture's own fill
+/// pieces kept), the stroke eraser removes every stroke any place hits.
+fn erase(strokes: Vec<Stroke>, r: &EraseReq) -> Vec<Stroke> {
+    if r.mode == "partial" {
+        let mut made: HashSet<String> = HashSet::new();
+        let mut n = 0usize;
+        let mut out = strokes;
+        for call in &r.at {
+            for q in call {
+                let mut ids = Vec::new();
+                let (next, changed) = ink::eraser::erase_strokes_partial(
+                    &out,
+                    q[0],
+                    q[1],
+                    r.radius,
+                    || {
+                        n += 1;
+                        let id = format!("{PIECE}{n}");
+                        ids.push(id.clone());
+                        id
+                    },
+                    Some(&made),
+                );
+                made.extend(ids);
+                if changed {
+                    out = next;
+                }
+            }
+        }
+        out
+    } else {
+        strokes
+            .into_iter()
+            .filter(|s| !r.at.iter().flatten().any(|q| ink::eraser::stroke_hit_test(s, q[0], q[1], r.radius)))
+            .collect()
+    }
+}
+
+/// Two JSON values alike, numbers within `tol`.
+fn close(a: &serde_json::Value, b: &serde_json::Value, tol: f64) -> bool {
+    use serde_json::Value as V;
+    match (a, b) {
+        (V::Number(x), V::Number(y)) => (x.as_f64().unwrap_or(f64::NAN) - y.as_f64().unwrap_or(f64::NAN)).abs() <= tol,
+        (V::Array(x), V::Array(y)) => x.len() == y.len() && x.iter().zip(y).all(|(p, q)| close(p, q, tol)),
+        (V::Object(x), V::Object(y)) => x.len() == y.len() && x.iter().all(|(k, v)| y.get(k).is_some_and(|w| close(v, w, tol))),
+        _ => a == b,
+    }
+}
+
+/// Where Rust's erased strokes and the page's first differ (None: alike; a piece Rust cut is
+/// matched by what it holds, its id aside).
+fn first_difference(rust: &[Stroke], page: &[Stroke]) -> Option<serde_json::Value> {
+    let pts = |s: &Stroke| -> Vec<[f64; 3]> { s.points.iter().map(|p| [p.x, p.y, p.pressure]).collect() };
+    for i in 0..rust.len().max(page.len()) {
+        let (Some(a), Some(b)) = (rust.get(i), page.get(i)) else {
+            return Some(json!({ "at": i, "rust": rust.len(), "page": page.len() }));
+        };
+        let mut a = a.clone();
+        if a.id.starts_with(PIECE) {
+            a.id = b.id.clone();
+        }
+        let (pa, pb) = (pts(&a), pts(b));
+        let (mut ma, mut mb) = (a.clone(), b.clone());
+        ma.points.clear();
+        mb.points.clear();
+        let (ja, jb) = (serde_json::to_value(&ma).unwrap_or_default(), serde_json::to_value(&mb).unwrap_or_default());
+        let same_pts = pa.len() == pb.len() && pa.iter().zip(&pb).all(|(p, q)| (0..3).all(|k| (p[k] - q[k]).abs() <= 1e-6));
+        if !close(&ja, &jb, 1e-6) || !same_pts {
+            return Some(json!({ "at": i, "id": b.id, "points": [pa.len(), pb.len()], "rust": ja, "page": jb }));
+        }
+    }
+    None
+}
+
+/// `documentEraseCheck` (with `opennote_doc_check`; docs/native-editor.md S2 step 3, shadow):
+/// the last eraser gesture redone by Rust (crates/ink) on the page as it was before it (the
+/// gesture's changes taken back), compared with the page's own result, which Rust's copy holds.
+/// Replies `{ same, strokes, rust, pieces, diff }` (`pieces`: those Rust cut).
+pub fn document_erase_check(meta: &str) -> Result<(String, Vec<u8>), String> {
+    let r: EraseReq = serde_json::from_str(meta).map_err(|e| format!("documentEraseCheck: {e}"))?;
+    with_doc(|d| {
+        let p = d.pages.get(&r.page_id).ok_or_else(|| format!("page {} not held", r.page_id))?;
+        let mut before = p.strokes.clone();
+        for c in d.last_gesture.iter().flatten().rev().filter(|c| c.page == r.page_id) {
+            replay(&mut before, &c.strokes, true)?;
+        }
+        let page: Vec<Stroke> = p.strokes.iter().map(DocStroke::stroke).collect();
+        let rust = erase(before.iter().map(DocStroke::stroke).collect(), &r);
+        let diff = first_difference(&rust, &page);
+        d.erase_checks += 1;
+        d.erase_differ += u64::from(diff.is_some());
+        let pieces = rust.iter().filter(|s| s.id.starts_with(PIECE)).count();
+        Ok((json!({ "same": diff.is_none(), "strokes": page.len(), "rust": rust.len(), "pieces": pieces, "diff": diff }).to_string(), Vec::new()))
+    })
+}
+
 /// `documentStatus`: the pages held (digests), the history's depth and its checks so far.
 pub fn document_status(_meta: &str) -> Result<(String, Vec<u8>), String> {
     let out = with_doc(|d| {
         let pages: HashMap<&str, String> = d.pages.iter().map(|(k, p)| (k.as_str(), digest(p))).collect();
-        json!({ "pages": pages, "undo": d.undo.len(), "redo": d.redo.len(), "gesture": d.gesture.is_some(), "checks": d.checks, "differ": d.differ, "whole": d.whole })
+        json!({ "pages": pages, "undo": d.undo.len(), "redo": d.redo.len(), "gesture": d.gesture.is_some(), "checks": d.checks, "differ": d.differ, "whole": d.whole, "eraseChecks": d.erase_checks, "eraseDiffer": d.erase_differ })
     });
     Ok((out.to_string(), Vec::new()))
 }
@@ -809,5 +934,87 @@ mod tests {
         // A silent change that adds an item cannot be patched in: the history goes.
         let r = change("silent", json!([]), vec![(0, stroke("t", 0.0, 0.0))]);
         assert_eq!(r["historyReset"], json!(true));
+    }
+
+    /// A text box of the copy drawn as the canvas's picture (`textPicture`): its ink inside the
+    /// box, in its colour, at the size the zoom asks; again at another size; a box the copy lacks
+    /// is refused.
+    #[cfg(feature = "text")]
+    #[test]
+    fn a_text_box_of_the_copy_is_drawn_as_a_picture() {
+        let _l = lock();
+        let tb = json!({ "id": "t1", "x": 108, "y": 208, "width": 200, "text": "Hello world, drawn by Rust", "fontSize": 20, "color": "#111827", "createdAt": 1 });
+        setup(vec![], json!({ "textBlocks": [tb] }));
+        let req = |id: &str| json!({ "key": 9001, "pageId": "p", "id": id, "ink": "#ff0000", "box": [100, 200, 216, 80], "fonts": { "sans": "sans-serif" } });
+        let missing = call(|m, _| crate::text_picture(m), req("nope"), &[]);
+        assert_eq!(missing["ok"], json!(false));
+        let r = call(|m, _| crate::text_picture(m), req("t1"), &[]);
+        assert_eq!(r["ok"], json!(true), "{r}");
+        let h = r["height"].as_f64().unwrap();
+        assert!(h > 40.0 && h < 80.0, "two lines of 20 px: {h}");
+        let lib = crate::canvas_service::library();
+        let src = lib.source(9001).expect("the picture");
+        assert_eq!((src.kind, src.width, src.height), (canvas::picture::Kind::Drawn, 216, 80));
+        for k in [1u32, 2] {
+            let size = canvas::picture::Size { w: 216 * k, h: 80 * k };
+            let lv = &canvas::picture::decode(&src, size).unwrap()[0];
+            let (mut n, mut red, mut outside) = (0, 0, 0);
+            for (i, p) in lv.rgba.chunks_exact(4).enumerate() {
+                if p[3] < 128 {
+                    continue;
+                }
+                n += 1;
+                // Premultiplied: the colour is the channel over the alpha.
+                red += usize::from(u32::from(p[0]) * 255 / u32::from(p[3]) > 200 && u32::from(p[1]) * 255 / u32::from(p[3]) < 60);
+                let (x, y) = ((i as u32 % lv.w) / k, (i as u32 / lv.w) / k);
+                // The box: 8 px in from the picture's corner, 200 px wide.
+                outside += usize::from(x < 7 || x > 209 || y < 7);
+            }
+            assert!(n > 200 * k as usize * k as usize, "ink drawn at {k}x: {n}");
+            assert!(red * 10 >= n * 9, "in the ink's colour: {red} of {n}");
+            assert_eq!(outside, 0, "ink outside the box at {k}x");
+        }
+    }
+
+    /// An eraser gesture redone by Rust from the page before it: the stroke eraser and the
+    /// precision eraser (pieces matched by what they hold, their ids the page's own) come out as
+    /// the page's; an eraser elsewhere does not.
+    #[test]
+    fn an_eraser_gesture_redone_by_rust_comes_out_as_the_page() {
+        let _l = lock();
+        let check = |mode: &str, at: Value| call(|m, _| document_erase_check(m), json!({ "pageId": "p", "mode": mode, "radius": 6, "at": at }), &[]);
+        // The stroke eraser over b.
+        abc();
+        kind("begin");
+        change("preview", json!([[1, "b"]]), vec![]);
+        kind("end");
+        assert_eq!(check("stroke", json!([[[30, 200]]]))["same"], json!(true));
+        assert_eq!(check("stroke", json!([[[30, 400]]]))["same"], json!(false));
+        // The precision eraser through b's middle: the page's pieces, under its own ids.
+        abc();
+        let b = with_doc(|d| d.pages["p"].strokes[1].stroke());
+        let mut n = 0;
+        let (pieces, changed) = ink::eraser::erase_strokes_partial(&[b], 32.0, 200.0, 6.0, || { n += 1; format!("page-{n}") }, None);
+        assert!(changed && pieces.len() == 2, "{pieces:?}");
+        let sent: Vec<(usize, (Value, Vec<f64>))> = pieces
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                let mut m = serde_json::to_value(s).unwrap();
+                m.as_object_mut().unwrap().remove("points");
+                m["n"] = json!(s.points.len());
+                let pts = s.points.iter().flat_map(|q| [q.x, q.y, q.pressure, q.t.unwrap_or(f64::NAN), q.alt.unwrap_or(f64::NAN), q.az.unwrap_or(f64::NAN)]).collect();
+                (1 + i, (m, pts))
+            })
+            .collect();
+        kind("begin");
+        change("preview", json!([[1, "b"]]), sent);
+        kind("end");
+        let r = check("partial", json!([[[32, 200]]]));
+        assert_eq!(r["same"], json!(true), "{r}");
+        assert_eq!(r["rust"], json!(4));
+        assert_eq!(check("partial", json!([[[20, 200]]]))["same"], json!(false));
+        let st = status();
+        assert_eq!((st["eraseChecks"].as_u64(), st["eraseDiffer"].as_u64()), (Some(4), Some(2)));
     }
 }

@@ -537,6 +537,7 @@ pub fn status_json() -> Value {
         "firstError": s.first_error,
         "pictures": json!({
                 "files": l.files,
+                "drawn": l.drawn,
                 "fileBytes": l.file_bytes,
                 "pending": l.pending,
                 "decodes": l.decodes,

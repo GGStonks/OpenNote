@@ -2238,7 +2238,7 @@ if (ONLY.has('nativepdf')) {
 // absolute difference under 2% of 255, nothing missing, and the page shows none of the blocks.
 if (ONLY.has('nativeblocks')) {
   const root = join(dirname(fileURLToPath(import.meta.url)), '..');
-  execFileSync('cargo', ['build', '--release', '-q', '-p', 'opennote_native', '--bin', 'opennote_native_cli'], { cwd: root, stdio: 'inherit' });
+  execFileSync('cargo', ['build', '--release', '-q', '-p', 'opennote_native', '--bin', 'opennote_native_cli', '--features', 'text'], { cwd: root, stdio: 'inherit' });
   await cdp.send('Emulation.setCPUThrottlingRate', { rate: 1 });
   const T = 1700000000000;
   const line = (id, y0, t, color) => ({
@@ -2456,6 +2456,15 @@ if (ONLY.has('doccheck')) {
   for (let i = 1; i <= 40; i++) await page.mouse.move(cx - 160 + i * 8, cy - 10 + 45 * (i % 2));
   await page.mouse.up();
   await sleep(400);
+  // The precision eraser too (S2 step 3): each eraser gesture redone by Rust and compared.
+  await page.click('[title^="Eraser"]');
+  await page.getByText('Precision (Pixel)').click();
+  await page.keyboard.press('Escape');
+  await page.mouse.move(cx - 150, cy + 120);
+  await page.mouse.down();
+  for (let i = 1; i <= 40; i++) await page.mouse.move(cx - 150 + i * 8, cy + 120 + 40 * (i % 2));
+  await page.mouse.up();
+  await sleep(400);
   await page.click('[title^="Lasso"]');
   await lasso(cx * 0.6, cy * 0.7, 120, 80, true);
   // Drag the selection (the lasso's own drag), then let it go.
@@ -2468,7 +2477,7 @@ if (ONLY.has('doccheck')) {
     await sleep(400);
     await page.keyboard.press('Escape');
   }
-  const steps = 5;
+  const steps = 6;
   for (let i = 0; i < steps; i++) { await page.keyboard.press('Control+z'); await sleep(250); }
   for (let i = 0; i < steps; i++) { await page.keyboard.press('Control+Shift+z'); await sleep(250); }
   await sleep(600);
@@ -2477,10 +2486,16 @@ if (ONLY.has('doccheck')) {
   // of thousands of erased pieces brought back).
   const stb = await rust('documentStatus', framed({}));
   const st = JSON.parse(stb.subarray(4, 4 + stb.readUInt32LE(0)).toString());
-  // 3 strokes, the erase, the move: 5 steps, each undone and redone.
-  const histOk = !!box && st.checks === 10 && st.undo === 5 && st.differ === 0 && st.whole === st.checks && st.redo === 0 && !st.gesture;
+  // 3 strokes, the two erases, the move: 6 steps, each undone and redone.
+  const histOk = !!box && st.checks === 12 && st.undo === 6 && st.differ === 0 && st.whole === st.checks && st.redo === 0 && !st.gesture;
   console.log(`doccheck history: ${st.checks} undo / redo done by Rust and checked whole against the page (${st.whole} whole), ${st.differ} differing; ${st.undo} steps held, redo ${st.redo}${histOk ? '  ok' : '  FAIL'}`);
   if (!histOk) process.exitCode = 1;
+  // The two eraser gestures, redone by Rust (crates/ink) from the page before each.
+  const erases = crumbs.filter((c) => c.kind === 'doc-erase');
+  const eraseOk = st.eraseChecks === 2 && st.eraseDiffer === 0;
+  console.log(`doccheck erasers: ${st.eraseChecks} gestures redone by Rust (${erases.map((c) => `${c.mode} ${c.rust}/${c.strokes}, ${c.pieces} cut`).join(', ')}), ${st.eraseDiffer} differing${eraseOk ? '  ok' : '  FAIL'}`);
+  for (const c of erases.filter((x) => !x.same)) console.log('doccheck erase differs', c.diff);
+  if (!eraseOk) process.exitCode = 1;
   const checks = crumbs.filter((c) => c.kind === 'doc-check');
   const differ = checks.filter((c) => !c.same);
   const unanswered = checks.filter((c) => c.rust === null).length;

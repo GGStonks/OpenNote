@@ -66,13 +66,16 @@ pub struct GestureSummary {
     /// nothing new (fingers down before a pinch engages, the end of a glide).
     pub held: u64,
     /// Where the gesture's frames dropped: the frames drawn per second over its first 200 ms
-    /// (`startFps`) and over its worst 100 ms (`worstFps`, `worstAt` ms into it); how long the
+    /// (`startFps`) and over its worst 100 ms of movement (`worstFps`, `worstAt` ms into it:
+    /// windows where the camera moved or a moving finger's samples were late on at least four
+    /// ticks in five, the rate over those ticks' time; a finger resting mid-gesture is not a
+    /// drop, and a gesture with no such window has none, `null`); how long the
     /// display link took to reach the display's best rate (`rampMs`: 0 when it was there from the
     /// start); ticks in the first 200 ms where the canvas waited for the page (`heldStart`).
     /// "Everything at 60 fps as a movement starts" shows as a low `startFps` with a long `rampMs`
     /// (the display link) or many `heldStart` (the page's DOM).
     pub start_fps: f64,
-    pub worst_fps: f64,
+    pub worst_fps: Option<f64>,
     pub worst_at: f64,
     pub ramp_ms: f64,
     pub held_start: u64,
@@ -83,12 +86,14 @@ pub struct GestureSummary {
     /// to draw; one where it moved and nothing was drawn is a refresh shown twice.
     pub moving: u64,
     pub moving_drawn_pct: f64,
-    /// Ticks where a finger moving (over 0.06 px/ms between its last two samples) had its newest
-    /// sample over three sampling intervals old: the camera holds such a finger still until its
-    /// samples come (they reach Rust through the main thread). `sampleAgeMax`: the oldest newest
-    /// sample of a finger down at a tick (ms).
+    /// Ticks where a moving finger's newest sample was over three sampling intervals old and the
+    /// samples that came next showed it had gone on moving (over 0.06 px/ms): the camera held it
+    /// still meanwhile (samples reach Rust through the main thread). A finger at rest sends none
+    /// and is not counted. `arriveP50` / `arriveMax`: how long the fingers' samples took from
+    /// their own time to Rust (ms).
     pub stalled: u64,
-    pub sample_age_max: f64,
+    pub arrive_p50: f64,
+    pub arrive_max: f64,
     /// Whether the page followed the camera at any tick (Layout `follow`: it shows something the
     /// canvas does not draw, so the canvas waits for its DOM), and the DOM cameras it reported per
     /// second meanwhile (`pageFps`: its own frame rate in the gesture; 0 when it did not follow).
@@ -107,8 +112,9 @@ pub struct GestureSummary {
 pub struct GestureRecorder {
     start: f64,
     ticks: Vec<f64>,
-    /// Each tick: drawn, held, the display link's interval then (ms).
-    per_tick: Vec<(bool, bool, f64)>,
+    /// Each tick: drawn, held, the display link's interval then (ms), active (the camera moved,
+    /// or a moving finger's samples were late).
+    per_tick: Vec<(bool, bool, f64, bool)>,
     cur_link: f64,
     max_fingers: usize,
     drawn: u64,
@@ -133,7 +139,7 @@ pub struct GestureRecorder {
     moving_drawn: u64,
     moved_now: bool,
     stalled: u64,
-    sample_age_max: f64,
+    arrive: Vec<f64>,
     follow: bool,
     page_frames: u64,
     acquire: Vec<f64>,
@@ -180,7 +186,7 @@ impl GestureRecorder {
             moving_drawn: 0,
             moved_now: false,
             stalled: 0,
-            sample_age_max: 0.0,
+            arrive: Vec::with_capacity(4096),
             follow: false,
             page_frames: 0,
             acquire: Vec::with_capacity(4096),
@@ -210,7 +216,7 @@ impl GestureRecorder {
     /// A display tick at `t_ms`; `drawn`: the canvas drew a frame in it.
     pub fn tick(&mut self, t_ms: f64, drawn: bool) {
         self.ticks.push(t_ms);
-        self.per_tick.push((drawn, false, self.cur_link));
+        self.per_tick.push((drawn, false, self.cur_link, false));
         if drawn {
             self.drawn += 1;
         }
@@ -279,15 +285,25 @@ impl GestureRecorder {
     pub fn camera_moved(&mut self, moved: bool) {
         self.moved_now = moved;
         self.moving += u64::from(moved);
+        if let Some(t) = self.per_tick.last_mut() {
+            t.3 |= moved;
+        }
     }
 
-    /// The fingers' samples at a tick: the oldest newest sample (ms) and whether a moving finger
-    /// waited for samples over three intervals late.
-    pub fn samples(&mut self, age_ms: f64, stalled: bool) {
-        if age_ms.is_finite() {
-            self.sample_age_max = self.sample_age_max.max(age_ms);
+    /// A finger's sample reached Rust `late_ms` after its own time.
+    pub fn arrived(&mut self, late_ms: f64) {
+        if late_ms.is_finite() {
+            self.arrive.push(late_ms.max(0.0));
         }
-        self.stalled += u64::from(stalled);
+    }
+
+    /// A moving finger waited for its samples from tick `from` (`ticks_len` then) to the last
+    /// tick: those ticks were stalled.
+    pub fn stalled_since(&mut self, from: usize) {
+        for t in self.per_tick.iter_mut().skip(from) {
+            self.stalled += u64::from(!t.3);
+            t.3 = true;
+        }
     }
 
     /// Whether the page followed the camera at this tick, and whether it reported a new DOM
@@ -299,10 +315,10 @@ impl GestureRecorder {
 
     /// `startFps`, `worstFps`, `worstAt`, `rampMs`, `heldStart` (GestureSummary) for a display of
     /// `frame` ms.
-    fn drops(&self, frame: f64) -> (f64, f64, f64, f64, u64) {
+    fn drops(&self, frame: f64) -> (f64, Option<f64>, f64, f64, u64) {
         let (t, p) = (&self.ticks, &self.per_tick);
         let Some(&t0) = t.first() else {
-            return (0.0, 0.0, 0.0, 0.0, 0);
+            return (0.0, None, 0.0, 0.0, 0);
         };
         let last = *t.last().unwrap_or(&t0);
         let in_start = |i: usize| t[i] < t0 + 200.0;
@@ -310,25 +326,30 @@ impl GestureRecorder {
         let start_span = (last - t0 + frame).clamp(frame, 200.0);
         let start_fps = start_n as f64 * 1000.0 / start_span;
         let held_start = (0..t.len()).filter(|&i| in_start(i) && p[i].1).count() as u64;
-        // The worst 100 ms: each window of ticks starting at a tick (the last ones as long as the
-        // gesture lets them be).
+        // The worst 100 ms of movement: each window of ticks starting at a tick (the last ones as
+        // long as the gesture lets them be) where at least four ticks in five were active, its
+        // rate over the active ticks' share of its time (a finger resting is not a drop).
         let (mut worst, mut worst_at) = (f64::INFINITY, 0.0);
         let mut j = 0;
-        let mut drawn = 0usize;
+        let (mut drawn, mut active, mut n) = (0usize, 0usize, 0usize);
         for i in 0..t.len() {
             while j < t.len() && t[j] - t[i] < 100.0 {
-                drawn += usize::from(p[j].0);
+                drawn += usize::from(p[j].0 && p[j].3);
+                active += usize::from(p[j].3);
+                n += 1;
                 j += 1;
             }
-            if i == 0 || t[i] + 100.0 <= last + frame {
-                let span = (t[j - 1] - t[i] + frame).clamp(frame, 100.0);
+            if (i == 0 || t[i] + 100.0 <= last + frame) && active * 5 >= n * 4 {
+                let span = (t[j - 1] - t[i] + frame).clamp(frame, 100.0) * active as f64 / n as f64;
                 let fps = drawn as f64 * 1000.0 / span;
                 if fps < worst {
                     worst = fps;
                     worst_at = t[i] - t0;
                 }
             }
-            drawn -= usize::from(p[i].0);
+            drawn -= usize::from(p[i].0 && p[i].3);
+            active -= usize::from(p[i].3);
+            n -= 1;
         }
         // The link at the display's best rate: six ticks in a row within a quarter of its frame.
         let ok = |i: usize| p[i].2 > 0.0 && p[i].2 <= frame * 1.25;
@@ -340,7 +361,7 @@ impl GestureRecorder {
                 .find(|&i| (i..(i + 6).min(t.len())).all(ok))
                 .map_or(last - t0, |i| t[i] - t0)
         };
-        (start_fps, if worst.is_finite() { worst } else { 0.0 }, worst_at, ramp, held_start)
+        (start_fps, worst.is_finite().then_some(worst), worst_at, ramp, held_start)
     }
 
     /// The camera glided after the fingers lifted.
@@ -416,10 +437,12 @@ impl GestureRecorder {
         let (start_fps, worst_fps, worst_at, ramp_ms, held_start) = self.drops(frame);
         let mut acquire = self.acquire.clone();
         acquire.sort_by(|a, b| a.total_cmp(b));
+        let mut arrive = self.arrive.clone();
+        arrive.sort_by(|a, b| a.total_cmp(b));
         GestureSummary {
             id,
             start_fps: r(start_fps),
-            worst_fps: r(worst_fps),
+            worst_fps: worst_fps.map(r),
             worst_at: r(worst_at),
             ramp_ms: r(ramp_ms),
             held_start,
@@ -431,7 +454,8 @@ impl GestureRecorder {
                 0.0
             },
             stalled: self.stalled,
-            sample_age_max: (self.sample_age_max * 10.0).round() / 10.0,
+            arrive_p50: r(arrive.get(arrive.len() / 2).copied().unwrap_or(0.0)),
+            arrive_max: r(arrive.last().copied().unwrap_or(0.0)),
             follow: self.follow,
             page_fps: if t_ms > self.start {
                 r(self.page_frames as f64 * 1000.0 / (t_ms - self.start))
@@ -537,6 +561,7 @@ mod tests {
             let slow = i < 6;
             r.link(if slow { 16.67 } else { 8.33 });
             r.tick(t, false);
+            r.camera_moved(true);
             r.held(false);
             r.fingers(1);
             r.drew();
@@ -545,7 +570,8 @@ mod tests {
         let s = r.finish(1, t, 1.0, 10, 0);
         assert_eq!(s.fingers, 1);
         assert!((s.ramp_ms - 100.0).abs() < 1.0, "ramp {}", s.ramp_ms);
-        assert!(s.worst_fps < 70.0 && s.worst_at < 1.0, "worst {} at {}", s.worst_fps, s.worst_at);
+        let worst = s.worst_fps.expect("a window of movement");
+        assert!(worst < 70.0 && s.worst_at < 1.0, "worst {} at {}", worst, s.worst_at);
         assert!(s.start_fps > 70.0 && s.start_fps < 100.0, "start {}", s.start_fps);
     }
 
@@ -585,5 +611,47 @@ mod tests {
     fn no_ticks_no_numbers() {
         let s = GestureRecorder::new(5.0, 1.0, 0, 0, 0.0).finish(1, 10.0, 1.0, 0, 0);
         assert_eq!((s.frames, s.fps, s.p95, s.ms), (0, 0.0, 0.0, 5.0));
+    }
+
+    #[test]
+    fn a_finger_resting_is_no_drop_and_late_samples_are() {
+        // 120 Hz, every tick drawn while the camera moves: 300 ms of movement, 300 ms of a finger
+        // resting (nothing to draw), 300 ms of movement.
+        let mut r = GestureRecorder::new(0.0, 1.0, 0, 0, 120.0);
+        let dt = 1000.0 / 120.0;
+        for k in 0..108 {
+            let moving = !(36..72).contains(&k);
+            r.link(dt);
+            r.tick(k as f64 * dt, false);
+            r.camera_moved(moving);
+            if moving {
+                r.drew();
+            }
+        }
+        let s = r.finish(1, 108.0 * dt, 1.0, 10, 0);
+        let worst = s.worst_fps.expect("windows of movement");
+        assert!(worst > 115.0, "a rest counted as a drop: {worst}");
+        assert_eq!(s.stalled, 0);
+        // The same, but the 300 ms were a moving finger whose samples came late: a drop.
+        let mut r = GestureRecorder::new(0.0, 1.0, 0, 0, 120.0);
+        for k in 0..108 {
+            let moving = !(36..72).contains(&k);
+            if k == 72 {
+                r.stalled_since(36);
+            }
+            r.link(dt);
+            r.tick(k as f64 * dt, false);
+            r.camera_moved(moving);
+            if moving {
+                r.drew();
+            }
+        }
+        for late in [8.0, 9.0, 300.0] {
+            r.arrived(late);
+        }
+        let s = r.finish(1, 108.0 * dt, 1.0, 10, 0);
+        assert_eq!(s.stalled, 36);
+        assert_eq!(s.worst_fps, Some(0.0));
+        assert_eq!((s.arrive_p50, s.arrive_max), (9.0, 300.0));
     }
 }

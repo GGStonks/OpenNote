@@ -90,7 +90,10 @@ replacement has shipped and matched it.
      page's points): the stored stroke (points, pen end, hold to snap through crates/shapes), put
      in the canvas's scene at the lift and handed to the page to save; the shell's live line is
      replaced by it in the same frame. Devices: ONInkView, InkOverlay.
-  3. Erasers (stroke, precision: crates/ink) and the highlighter the same way.
+  3. Erasers (stroke, precision: crates/ink) and the highlighter the same way. First in shadow
+     (in): with `opennote_doc_check` each eraser gesture is redone by Rust on its copy of the
+     page as it was before it and compared with the page's result (`documentEraseCheck`, pieces
+     matched by what they hold; `doccheck`: both modes, 11 pieces cut, 0 differing).
   4. Undo / redo and z-order in Rust; the page only saves what Rust changed. First in shadow
      (in): Rust keeps the history by the editor's rules from ordered edits and checks every undo
      and redo against the page's own result; then Rust's result becomes the one applied.
@@ -118,8 +121,12 @@ replacement has shipped and matched it.
   4. Drawn by the canvas in place of the pictures of S1 step 3; editing still in the page's
      contenteditable until the input proxy. (4a in) crates/text draws a box as WebKit does
      (`--only textlayout --draw`: ink 0.33 device px from WebKit's on average, as heavy within
-     1 %), underline and strike-through included; next: the canvas drawing it from Rust's copy of
-     the note (no picture from the page), at the zoom, during pinches too.
+     1 %), underline and strike-through included. (4b in, where the library has the text engine:
+     the bench's stand-in shell; the apps once step 3 gives them their fonts) The canvas draws
+     each text box near the view from Rust's copy of the note (crates/native `textPicture`,
+     crates/canvas picture.rs `Kind::Drawn`): no bitmap from the page, drawn again at the size
+     the zoom needs (pinches too); `--native --only nativeblocks`: fit 0.29 % from the page
+     (Chromium's whole-px advances make its lines 1.4 % wider), 244 % 0.05 %.
 - **Acceptance**: `richtext`, `boxes`, `latexshift` against the page; the owner's notes open and
   look the same as their PDF exports; old notes load unchanged (the stored format does not change).
 

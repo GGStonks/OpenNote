@@ -230,9 +230,11 @@ Smoothness lives in the camera, which the DOM and the canvas share; never in one
   checked against the page's (ids in order; whole with `opennote_doc_check`): a difference resets
   Rust's copy from the page (`doc-history`). The page's history still counts (shadow). The lasso
   is answered from the copy (`documentSelect`; the page's selectInLasso when it cannot).
-  `opennote_doc_check` = '1' also computes each lasso both ways (`doc-check`). `--native --only
-  doccheck`: 11 lassos before and after writing, then strokes, an erase and a move undone and
-  redone, every result Rust's own and the page's whole (`documentStatus`: checks, differ, whole).
+  `opennote_doc_check` = '1' also computes each lasso both ways (`doc-check`). and redoes each eraser gesture in Rust
+  (crates/ink, on the page as it was before it: the gesture's changes taken back) against the
+  page's result (`documentEraseCheck`, `doc-erase`; S2 step 3 in shadow). `--native --only
+  doccheck`: 11 lassos before and after writing, then strokes, two erases (whole strokes,
+  precision) and a move undone and redone, every result Rust's own and the page's whole (`documentStatus`: checks, differ, whole).
   Text in Rust (docs/native-editor.md S3, crates/text, cosmic-text 0.19.0 pinned): cosmic-text
   only shapes; lines are broken in crates/text by WebKit's own procedure (`nextBreakablePosition`),
   not Unicode's alone nor cosmic-text's wrapping: after every space (spaces hang at the line's
@@ -274,6 +276,15 @@ Smoothness lives in the camera, which the DOM and the canvas share; never in one
   between pages): ink centroid 0.325 device px off on average, 0.99 at most, ink mass 1.004x
   (passes at 0.4 / 1.0 / 8 %; DejaVu Sans's FreeType hinting in WebKitGTK is the last tenths;
   Chromium's drawing is printed for information only).
+  In the canvas (step 4b): with the text engine in the library (`info` lists `textPicture`: the
+  bench's stand-in shell; the apps' builds not yet, their fonts are step 3) each text box near
+  the view is drawn by Rust from its copy of the note (blockPictures `rustBlock` → rustCore
+  `rustTextPicture` → crates/native `textPicture`), a picture with no file (picture.rs
+  `Kind::Drawn`, `rust-text:<n>` among the page's picture keys) drawn again by the library's
+  worker at the size the zoom needs, as an SVG: sharp at any zoom, never drawn again by the page
+  for a zoom (`anyZoom`). Its typefaces are the page's CSS stacks (textStyle.ts `fontStack`)
+  resolved in the font database as a browser picks (crates/text `resolve_family`). Without it,
+  the page's bitmap as before. `--native --only nativeblocks` (pictures `drawn`: Rust's).
 - Three fingers or more (a palm, the three-finger redo tap, the system's gestures) leave the
   content still: no pan, no glide (crates/viewport `moved` and useViewport's onMove alike;
   `three_fingers_or_more_leave_the_page_still`). A gesture whose camera moved less than
@@ -283,17 +294,22 @@ Smoothness lives in the camera, which the DOM and the canvas share; never in one
 - Every gesture is recorded: `kind: 'scroll'` for one finger (a scroll, or a fling with its
   glide), `'pinch'` for two (`fingers`). Until 3.0.8 only two fingers started a record: no scroll or
   fling was ever logged. Each entry says where its frames dropped: `startFps` (drawn fps over the
-  first 200 ms), `worstFps` / `worstAt` (the worst 100 ms, ms into the gesture), `rampMs` (until
-  the display link reached the display's best rate), `heldStart` (ticks of the first 200 ms where
-  the canvas waited for the page), `moving` / `movingDrawnPct` (ticks where the newest camera
+  first 200 ms), `worstFps` / `worstAt` (the worst 100 ms of movement, ms into the gesture: only
+  windows where the camera moved or was stalled on 4 ticks in 5; null when there is none), `rampMs`
+  (until the display link reached the display's best rate), `heldStart` (ticks of the first 200 ms
+  where the canvas waited for the page), `moving` / `movingDrawnPct` (ticks where the newest camera
   moved, and the share of them drawn: a tick where it stood still has nothing to draw), `stalled`
-  / `sampleAgeMax` (a moving finger's samples over three intervals late, which the camera holds
-  still: they reach Rust through the main thread; `late_finger_samples_show_in_the_gesture_record`:
-  33 ms bursts cost 24 of 91 camera frames). `follow` says whether the page followed the camera (the canvas waited for
+  (ticks the camera held a finger still waiting for samples over three intervals late, counted
+  only when the samples that came showed it had gone on moving: iOS sends none for a finger at
+  rest; until 3.0.16 a rest mid-gesture counted, and scored `worstFps` 0, so every `fpsDrops`
+  entry said 0), `arriveP50` / `arriveMax` (how long the fingers' samples took to reach Rust, ms:
+  the main thread's delay; `late_finger_samples_show_in_the_gesture_record`: 33 ms bursts cost 24
+  of 91 camera frames; `a_finger_resting_mid_pan_is_neither_a_stall_nor_a_drop`). `follow` says whether the page followed the camera (the canvas waited for
   its DOM: text, formulas, a selection on the page) and `pageFps` the DOM cameras it placed per
   second meanwhile; `acquireP50` / `acquireSlow` (drawn ticks waiting over half a frame for a
   drawable) tell a gesture the system took at 60 Hz throughout from one stall (`acquireMax` alone). The report keeps each session's 10 lowest `worstFps` gestures
-  apart from the rolling crumbs (`fpsDrops`): read those first for "it ran at 60 fps". The iOS
+  apart from the rolling crumbs (`fpsDrops`): read those first for "it ran at 60 fps". Entries
+  logged once a session (`crashLog.keep`: `font-census`) are kept apart too (`kept`). The iOS
   canvas link asks the display's best rate all the time, at rest too (`ONCanvasTicker`): relaxed at
   rest (0.5 s until 3.0.7, 5 s in 3.0.8 work), the next movement after 20 s or more could stay at
   60 Hz for its whole length (link at 8.3 ms, each drawable 16.5 ms: `acquireMax`, 12.6 s of one

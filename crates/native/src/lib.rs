@@ -120,7 +120,7 @@ pub fn call_framed(method: &str, request: &[u8]) -> Vec<u8> {
 
 pub fn call(method: &str, meta: &str, data: &[u8]) -> Result<(String, Vec<u8>), String> {
     match method {
-        "info" => Ok((json!({ "version": VERSION, "methods": ["info", "geometry", "liveReplay", "renderThumbnail", "canvasRender", "canvasScene", "canvasSceneBin", "canvasFrame", "canvasImage", "canvasImageStatus", "canvasStats", "canvasForget", "canvasBudget", "viewportLayout", "viewportSet", "viewportCamera", "viewportTouch", "viewportShown", "viewportTrace", "documentPage", "documentChange", "documentSelect", "documentStatus", "fontCensus", "selectInRect", "selectInLasso", "selectionBounds", "transformPageItems", "shapeHandles", "moveShapeHandle", "snapStroke", "uiThemeTokens", "uiLayoutCompute", "uiFormatPill"] }).to_string(), Vec::new())),
+        "info" => Ok((info(), Vec::new())),
         "geometry" => geometry(meta, data),
         "liveReplay" => live_replay(meta),
         "renderThumbnail" => render_thumbnail(meta),
@@ -142,11 +142,14 @@ pub fn call(method: &str, meta: &str, data: &[u8]) -> Result<(String, Vec<u8>), 
         "documentPage" => document_service::document_page(meta, data),
         "documentChange" => document_service::document_change(meta, data),
         "documentStatus" => document_service::document_status(meta),
+        "documentEraseCheck" => document_service::document_erase_check(meta),
         "fontCensus" => font_census(meta),
         #[cfg(feature = "text")]
         "textLayout" => text_layout(meta),
         #[cfg(feature = "text")]
         "textRender" => text_render(meta),
+        #[cfg(feature = "text")]
+        "textPicture" => text_picture(meta),
         "documentSelect" => document_service::document_select(meta),
         "selectInRect" => select_in_rect(meta),
         "selectInLasso" => select_in_lasso(meta),
@@ -362,6 +365,131 @@ fn text_render(meta: &str) -> Result<(String, Vec<u8>), String> {
     text::load_fonts(&r.fonts)?;
     let img = text::render(&r.b, r.scale, (r.origin[0], r.origin[1]));
     Ok((json!({ "width": img.width, "height": img.height }).to_string(), img.rgba))
+}
+
+/// `info`: the library's version and the methods it answers (`textPicture` only with the
+/// `text` feature: the page asks before handing Rust its text boxes).
+fn info() -> String {
+    #[allow(unused_mut)]
+    let mut methods = vec!["info", "geometry", "liveReplay", "renderThumbnail", "canvasRender", "canvasScene", "canvasSceneBin", "canvasFrame", "canvasImage", "canvasImageStatus", "canvasStats", "canvasForget", "canvasBudget", "viewportLayout", "viewportSet", "viewportCamera", "viewportTouch", "viewportShown", "viewportTrace", "documentPage", "documentChange", "documentSelect", "documentStatus", "documentEraseCheck", "fontCensus", "selectInRect", "selectInLasso", "selectionBounds", "transformPageItems", "shapeHandles", "moveShapeHandle", "snapStroke", "uiThemeTokens", "uiLayoutCompute", "uiFormatPill"];
+    #[cfg(feature = "text")]
+    methods.push("textPicture");
+    json!({ "version": VERSION, "methods": methods }).to_string()
+}
+
+/// `textPicture` (feature `text`; docs/native-editor.md S3 step 4): a text box of Rust's copy of
+/// the note drawn by crates/text as the canvas's picture `key`, at whatever size the zoom needs
+/// (picture.rs `Kind::Drawn`: drawn again, sharp, as the zoom changes; no bitmap from the page).
+/// Meta `{ key, pageId, id, ink, box: [x, y, w, h], fonts: { id: css } }`: the picture's box in
+/// page px (whole px wide and high, the block's corner inside it), the colour its ink is shown
+/// in, the CSS stacks of the typefaces it uses (TEXT_FONTS). Replies `{ ok, height }` (the
+/// box's height as laid out, page px), `{ ok: false }` when the copy lacks it.
+#[cfg(feature = "text")]
+fn text_picture(meta: &str) -> Result<(String, Vec<u8>), String> {
+    use std::collections::HashMap;
+    use std::hash::{Hash, Hasher};
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Req {
+        key: u64,
+        page_id: String,
+        id: String,
+        ink: String,
+        #[serde(rename = "box")]
+        bx: [f64; 4],
+        #[serde(default)]
+        fonts: HashMap<String, String>,
+    }
+    let r: Req = serde_json::from_str(meta).map_err(|e| format!("textPicture request: {e}"))?;
+    let Some(t) = document_service::text_block(&r.page_id, &r.id) else {
+        return Ok((json!({ "ok": false }).to_string(), Vec::new()));
+    };
+    let b = box_text(&t, &r.ink, &r.fonts);
+    let [x, y, w, h] = r.bx;
+    if !(w >= 1.0 && h >= 1.0 && w.is_finite() && h.is_finite()) {
+        return Err(format!("textPicture: a box of {w} x {h}"));
+    }
+    let height = text::lay_out(&b).height + 2.0 * b.padding.map_or(0.0, |p| p[1]);
+    let hash = {
+        let mut hs = std::collections::hash_map::DefaultHasher::new();
+        ("textPicture", serde_json::to_string(&t).unwrap_or_default(), &r.ink, r.bx.map(f64::to_bits), serde_json::to_string(&b.family).unwrap_or_default()).hash(&mut hs);
+        hs.finish()
+    };
+    let at = ((t.x - x) as f32, (t.y - y) as f32);
+    let (wu, hu) = (w.ceil() as u32, h.ceil() as u32);
+    let draw = canvas::picture::Drawer(std::sync::Arc::new(move |size: canvas::picture::Size| {
+        let scale = size.w as f32 / wu as f32;
+        let img = text::render(&b, scale, (at.0 * scale, at.1 * scale));
+        // Into the picture's size, premultiplied (the box's corner already where it lies in it).
+        let mut rgba = vec![0u8; (size.w * size.h * 4) as usize];
+        for row in 0..img.height.min(size.h) {
+            for col in 0..img.width.min(size.w) {
+                let i = ((row * img.width + col) * 4) as usize;
+                let o = ((row * size.w + col) * 4) as usize;
+                let a = u16::from(img.rgba[i + 3]);
+                for c in 0..3 {
+                    rgba[o + c] = ((u16::from(img.rgba[i + c]) * a + 127) / 255) as u8;
+                }
+                rgba[o + 3] = a as u8;
+            }
+        }
+        Ok(canvas::picture::Level { w: size.w, h: size.h, rgba })
+    }));
+    canvas_service::library().insert_drawn(r.key, wu, hu, hash, draw);
+    Ok((json!({ "ok": true, "height": height }).to_string(), Vec::new()))
+}
+
+/// A text box as crates/text lays it out: the page's TextBlock with its CSS (textStyle.ts
+/// `textCss`): the stacks of its typefaces resolved in the font database, lines wrapping inside
+/// its padding, 1.35 its line height unless its own, its ink in `ink`.
+#[cfg(feature = "text")]
+fn box_text(t: &model::TextBlock, ink: &str, fonts: &std::collections::HashMap<String, String>) -> text::BoxText {
+    let family = |id: Option<&str>| text::resolve_family(fonts.get(id.unwrap_or("sans")).map_or("sans-serif", String::as_str));
+    let padding = t.padding.map(|p| [p[0] as f32, p[1] as f32]);
+    text::BoxText {
+        text: t.text.clone(),
+        width: (t.width - 2.0 * t.padding.map_or(0.0, |p| p[0])).max(0.0) as f32,
+        font_size: t.font_size as f32,
+        line_height: t.line_height.unwrap_or(1.35) as f32,
+        family: family(t.font_family.as_deref()),
+        weight: if t.bold == Some(true) { 700 } else { 400 },
+        italic: t.italic == Some(true),
+        align: t.align.clone(),
+        paras: t
+            .paras
+            .iter()
+            .flatten()
+            .map(|p| text::ParaStyle {
+                list: p.list.clone(),
+                level: p.level.map(|l| l.min(u8::MAX as usize) as u8),
+                checked: p.checked,
+                num: p.num.map(|n| n as u32),
+                align: p.align.clone(),
+            })
+            .collect(),
+        spans: t
+            .spans
+            .iter()
+            .flatten()
+            .map(|s| text::SpanStyle {
+                start: s.start,
+                end: s.end,
+                bold: s.bold,
+                italic: s.italic,
+                size: s.size.map(|v| v as f32),
+                family: s.font.as_deref().map(|f| family(Some(f))),
+                color: s.color.clone(),
+                underline: s.underline,
+                strike: s.strike,
+            })
+            .collect(),
+        color: Some(ink.to_string()),
+        background: t.background.clone(),
+        radius: t.radius.map(|v| v as f32),
+        padding,
+        underline: t.underline == Some(true),
+        strike: t.strike == Some(true),
+    }
 }
 
 /// `textLayout` (feature `text`, the bench's stand-in shell): where each box's lines start, laid

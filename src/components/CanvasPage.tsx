@@ -27,7 +27,7 @@ import { prewarmTools } from '../editor/prewarm';
 import { ShapeHandle, SnapAdjust, adjustSnappedShape, dragHandle, shapeHandles } from '../editor/shapeEdit';
 import { XY } from '../ink/spline';
 import { haptic } from '../platform';
-import { cameraFeed, canvasFellBack, canvasHealth, deskRgba, documentSelect, documentStart, documentStop, fallBackFromNativeCanvas, forgetImage, imageKey, mirrorLaser, rustCanvasImageStatus, rustGetCanvasStats, rustSetCanvasFrame, rustSetCanvasScene } from '../services/rustCore';
+import { cameraFeed, canvasFellBack, canvasHealth, deskRgba, documentEraseCheck, documentSelect, documentStart, documentStop, fallBackFromNativeCanvas, forgetImage, imageKey, mirrorLaser, rustCanvasImageStatus, rustGetCanvasStats, rustSetCanvasFrame, rustSetCanvasScene } from '../services/rustCore';
 import { useCanvasPageStream, useSheetWindow } from '../services/canvasPages';
 import { GestureBus } from '../editor/gestures';
 import {
@@ -40,7 +40,7 @@ import { ZLayer, zLayers } from '../editor/zorder';
 import { useDragInk, usePinchInk } from '../editor/usePinchInk';
 import { frameRate } from '../services/frameRate';
 import { PdfBackground, PdfPicture } from './PdfBackground';
-import { BlockLayer, BlockPicture, blockBox, blockScale, drawBlock } from '../services/blockPictures';
+import { BlockLayer, BlockPicture, blockBox, blockScale, drawBlock, rustBlock } from '../services/blockPictures';
 
 const NO_IDS: ReadonlySet<string> = new Set();
 /** Lasso selections computed by both Rust and the page, any difference logged (`doc-check`). */
@@ -1569,7 +1569,7 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
     const todo = near.filter((l) => {
       if (!blockDrawable(l)) return false;
       const p = blockPicsRef.current.get(l.block.id);
-      return !(p && p.src === l.block && p.ink === blockInk(l) && Math.abs(Math.log(p.scale / blockScale(l, want, shownHeight(l)))) < 0.1);
+      return !(p && p.src === l.block && p.ink === blockInk(l) && (p.anyZoom || Math.abs(Math.log(p.scale / blockScale(l, want, shownHeight(l)))) < 0.1));
     });
     const keep = new Set(near.map((l) => l.block.id));
     const gone = [...blockPicsRef.current.keys()].some((id) => !keep.has(id));
@@ -1590,7 +1590,8 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
       for (const l of todo) {
         if (!live) break;
         const t1 = performance.now();
-        const pic = await drawBlock(l, blockInk(l), want, shownHeight(l));
+        // A text box Rust draws itself where it can (sharp at every zoom), else the web view's bitmap.
+        const pic = (l.kind === 'text' ? await rustBlock(l, blockInk(l), page, shownHeight(l)) : null) ?? (await drawBlock(l, blockInk(l), want, shownHeight(l)));
         slowest = Math.max(slowest, performance.now() - t1);
         drawn++;
         if (pic) {
@@ -2238,10 +2239,14 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
 
   /** Strokes the precision eraser made in the current gesture (the fill it leaves of a shape stays). */
   const eraseMade = useRef(new Set<string>());
+  /** The gesture's erase calls (their places, in order), its mode and size: Rust redoes it (documentEraseCheck). */
+  const eraseLog = useRef<{ mode: string; r: number; at: { x: number; y: number }[][] } | null>(null);
   const eraseAt = (x: number, y: number) => eraseAlong([{ x, y }]);
   /** Erases at each of these points (one change of the page). */
   const eraseAlong = (at: { x: number; y: number }[]) => {
     const r = toolsRef.current.eraserSize;
+    const log = (eraseLog.current ??= { mode: toolsRef.current.eraserMode, r, at: [] });
+    log.at.push(at.map((q) => ({ x: q.x, y: q.y })));
     if (toolsRef.current.eraserMode === 'partial') {
       const made = eraseMade.current;
       const makeId = () => {
@@ -2279,6 +2284,7 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
       editor.cancelGesture();
       editor.beginGesture();
       eraseMade.current = new Set();
+      eraseLog.current = null;
       const pts = d.snapped.closed ? [...d.snapped.points, d.snapped.points[0]] : d.snapped.points;
       const step = Math.max(1, toolsRef.current.eraserSize * 0.5);
       const at = [pts[0]];
@@ -2542,6 +2548,7 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
     if (tool === 'eraser') {
       editor.beginGesture();
       eraseMade.current = new Set();
+      eraseLog.current = null;
       eraserPos.current = pt;
       eraseAt(pt.x, pt.y);
     }
@@ -2939,6 +2946,9 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
       editor.commitPage(page.id, (p) => ({ ...p, strokes: [...p.strokes, stroke] }));
     } else if (d.tool === 'eraser') {
       editor.endGesture();
+      const log = eraseLog.current;
+      eraseLog.current = null;
+      if (log) documentEraseCheck(page.id, log.mode, log.r, log.at);
       if (pointerType === 'touch') eraserPos.current = null;
     } else if (!cancelled && d.tool === 'lasso') {
       // The rectangle and the freehand lasso select alike: the rectangle is a lasso of its four

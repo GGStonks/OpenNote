@@ -42,6 +42,8 @@ pub const RESAMPLE_MS: f64 = 8.0;
 pub const PREDICT_MAX_MS: f64 = 17.0;
 /// The least time between a finger's two samples to extrapolate from them.
 const MIN_SAMPLE_MS: f64 = 2.0;
+/// A finger faster than this (px/ms) between two samples is moving (`stalled`).
+const MOVING_PX_MS: f64 = 0.06;
 /// A slow finger is placed at the frame's time on the least-squares line through its last
 /// `FIT_SAMPLES` samples (33 ms at 120 Hz: longer windows lag a decelerating finger, and a pinch
 /// overshot its zoom): no lag at a steady speed, the samples' quantization averaged out, and a
@@ -98,6 +100,9 @@ struct Finger {
     /// Where the fitted line last placed it (the camera follows that path, never the raw samples
     /// between: their quantization would show).
     out: Option<(f64, f64)>,
+    /// The gesture record's tick from which it has waited for samples while moving (`stalled`,
+    /// once its next sample shows it went on moving).
+    wait_since: Option<usize>,
 }
 
 impl Finger {
@@ -308,6 +313,10 @@ pub fn touch(id: i64, phase: i32, x: f64, y: f64, t_ms: Option<f64>) -> bool {
             }
         }
         let [vx, vy, _, _] = l.view;
+        // How late the sample reached Rust (the main thread's delay).
+        if let (Some(r), Some(t)) = (v.rec.as_mut(), t_ms.filter(|t| t.is_finite() && *t <= now + 50.0)) {
+            r.arrived(now - t);
+        }
         let s = Sample {
             id,
             phase,
@@ -362,12 +371,26 @@ fn feed(v: &mut View, s: Sample) {
                     ring: [(0.0, 0.0, 0.0); STILL_SAMPLES],
                     ring_n: 0,
                     out: None,
+                    wait_since: None,
                 };
                 f.remember(real);
                 v.fingers.push(f);
             }
         }
         (Phase::Began | Phase::Moved, Some(i)) => {
+            let f = &mut v.fingers[i];
+            if real.2 > f.last.2 {
+                // The wait for this sample was a stall if the finger went on moving meanwhile (a
+                // finger at rest sends none: its next sample lies where it rested).
+                if let Some(from) = f.wait_since.take() {
+                    let gap = (real.2 - f.last.2).max(MIN_SAMPLE_MS);
+                    if (real.0 - f.last.0).hypot(real.1 - f.last.1) / gap > MOVING_PX_MS {
+                        if let Some(r) = v.rec.as_mut() {
+                            r.stalled_since(from);
+                        }
+                    }
+                }
+            }
             let f = &mut v.fingers[i];
             if real.2 > f.last.2 {
                 f.prev = f.last;
@@ -697,25 +720,9 @@ pub(crate) fn draw_tick(t_ms: f64) -> Option<(f64, f64, f64)> {
         v.drawn_cam = Some((draw_cam_x, draw_cam_y, draw_cam_ez));
         v.tick_t = t_ms;
         v.drawn_t = draw_cam_t;
-        // The fingers' samples now: the oldest newest one, and a moving finger whose samples are
-        // late (over three intervals: `process` holds it still meanwhile).
-        let upto = t_ms - resample_lead;
-        let (mut age_max, mut stalled) = (f64::NAN, false);
-        for f in &v.fingers {
-            let age = upto - f.last.2;
-            age_max = if age_max.is_nan() { age } else { age_max.max(age) };
-            let dt = f.last.2 - f.prev.2;
-            let speed = if dt >= MIN_SAMPLE_MS {
-                (f.last.0 - f.prev.0).hypot(f.last.1 - f.prev.1) / dt
-            } else {
-                0.0
-            };
-            stalled |= speed > 0.06 && age > 3.0 * dt;
-        }
         if let Some(r) = v.rec.as_mut() {
             r.tick(t_ms, false);
             r.camera_moved(moved_now);
-            r.samples(age_max, stalled);
             r.page(follow, fresh);
             r.camera(c.x, c.y, c.ez);
             r.held(held);
@@ -743,6 +750,20 @@ pub(crate) fn draw_tick(t_ms: f64) -> Option<(f64, f64, f64)> {
         let placed =
             v.vp.layout()
                 .surface_at(draw_cam_x, draw_cam_y, draw_cam_ez);
+        // A moving finger whose newest sample is over three intervals old (`process` holds it
+        // still meanwhile) waits from this tick; its next sample tells a stall from a rest.
+        let upto = t_ms - resample_lead;
+        let tick_i = v.rec.as_ref().map(|r| r.ticks_len().saturating_sub(1));
+        for f in v.fingers.iter_mut() {
+            let dt = f.last.2 - f.prev.2;
+            let speed = if dt >= MIN_SAMPLE_MS {
+                (f.last.0 - f.prev.0).hypot(f.last.1 - f.prev.1) / dt
+            } else {
+                0.0
+            };
+            let waiting = speed > MOVING_PX_MS && upto - f.last.2 > 3.0 * dt;
+            f.wait_since = if waiting { f.wait_since.or(tick_i) } else { None };
+        }
         if let Some(tr) = v.trace.as_mut() {
             if tr.len() < TRACE {
                 tr.push(TraceRec {
@@ -1394,12 +1415,39 @@ mod tests {
         let _lock = TEST_LOCK.lock().unwrap();
         let on_time = pan_in_bursts(1);
         assert_eq!(on_time.stalled, 0, "{on_time:?}");
-        assert!(on_time.sample_age_max < 20.0, "{on_time:?}");
         assert!(on_time.moving > 60, "{on_time:?}");
         // Four intervals at a time (33 ms): the camera waits for them, and the record says so.
         let late = pan_in_bursts(4);
         assert!(late.stalled > 5, "{late:?}");
-        assert!(late.sample_age_max > 25.0, "{late:?}");
+        reset();
+    }
+
+    #[test]
+    fn a_finger_resting_mid_pan_is_neither_a_stall_nor_a_drop() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        reset();
+        viewport_layout(&layout()).unwrap();
+        let t0 = clock_ms() - 800.0;
+        let period = 1000.0 / 120.0;
+        // 300 ms of pan, 300 ms resting (iOS sends no samples for a finger standing still), 300
+        // ms of pan, the lift, then rest until the record ends.
+        let mut y = 700.0;
+        for k in 0..600 {
+            let t = t0 + k as f64 * period;
+            let rest = (36..72).contains(&k);
+            if k <= 108 && !rest {
+                if k > 0 {
+                    y -= 5.0;
+                }
+                let phase = if k == 0 { 0 } else if k == 108 { 2 } else { 1 };
+                touch(1, phase, 300.0, y + 50.0, Some(t));
+                touch(2, phase, 400.0, y + 50.0, Some(t));
+            }
+            draw_tick(t + period);
+        }
+        let s = with_view(|v| v.last.clone()).expect("a gesture recorded");
+        assert_eq!(s.stalled, 0, "{s:?}");
+        assert!(s.moving > 60, "{s:?}");
         reset();
     }
 
