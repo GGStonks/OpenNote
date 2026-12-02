@@ -236,10 +236,12 @@ Smoothness lives in the camera, which the DOM and the canvas share; never in one
   selection move, resize or turn (crates/shapes `transform_selection`: `documentTransformCheck`,
   `doc-transform`; S2 step 5), and each pen stroke snapped by holding the pen (crates/shapes
   `detect_shape` / `snap_width` / `adjust_snapped_shape` from the points the hold snapped:
-  `documentSnapCheck`, `doc-snap`). The first two take back the newest undo step when it is the
+  `documentSnapCheck`, `doc-snap`), and each Draw tool stroke (crates/shapes `draw_tool`, from
+  the samples the page's tool was fed: `documentDrawCheck`, `doc-draw`). Erasers, transforms and
+  Draw strokes take back the newest undo step when it is the
   last change (`before_last`). `--native --only
   doccheck`: 11 lassos before and after writing, then strokes, two held to snap (a line sized
-  after the snap, a triangle), two erases (whole strokes, precision), a move, a resize, a stretch
+  after the snap, a triangle), four with the Draw tool (a retraced curve, a loop, a line, a circle), two erases (whole strokes, precision), a move, a resize, a stretch
   and a turn undone and redone, every result Rust's own and the page's whole (`documentStatus`: checks, differ, whole).
   Text in Rust (docs/native-editor.md S3, crates/text, cosmic-text 0.19.0 pinned): cosmic-text
   only shapes; lines are broken in crates/text by WebKit's own procedure (`nextBreakablePosition`),

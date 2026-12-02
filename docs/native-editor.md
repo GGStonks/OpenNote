@@ -107,6 +107,15 @@ replacement has shipped and matched it.
      `doccheck`: a line sized after its snap and a triangle, 0 differing). TikZ stays the page's
      picture for now: its SVG writes its labels as `<text>` in TeX's woff2 fonts (public/tikzjax),
      which the canvas's resvg cannot draw without them.
+     The Draw tool in Rust (crates/shapes `draw_tool`, point for point the page's smartPen.ts on
+     729 recorded and synthetic drawings) and in shadow (in): each Draw stroke is made again by
+     Rust from the samples the page's tool was fed, snapping to the page as it was before it
+     (`documentDrawCheck`; `doccheck`: a retraced curve, a closed loop, a line, a circle, 0
+     differing). Porting it brought two of Rust's helpers back to the page's: an open curve's
+     Catmull-Rom ends (mirrored phantom points; 2.9.4-rs had clamped them, so the canvas drew a
+     Draw curve's ends unlike the page) and the snap cache (curves' outlines and key points,
+     crossings swept as the page sweeps them). The shape eraser makes every piece a polyline,
+     as the page does (Rust had kept a cut line a line and an arrow an arrow).
 
 ### S3. Text in Rust
 

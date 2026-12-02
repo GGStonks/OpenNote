@@ -226,11 +226,9 @@ fn erase_shape(
     make_id: &mut impl FnMut() -> String,
 ) -> Option<Vec<Stroke>> {
     let closed = s.closed.unwrap_or(false) && s.points.len() > 2;
-    let is_arrow = s.shape_kind == Some(ShapeKind::Arrow) && s.points.len() >= 5;
-
-    let src: Vec<Point> = if is_arrow {
-        vec![s.points[0], s.points[1]]
-    } else if s.shape_kind == Some(ShapeKind::Curve) {
+    // As the page's eraseShape (strokeRenderer.ts): a smart curve is its own spline, flattened
+    // finely; any other outline its points (an arrow's too), closed through its start.
+    let src: Vec<Point> = if s.shape_kind == Some(ShapeKind::Curve) {
         let xy: Vec<XY> = s.points.iter().map(|p| XY { x: p.x, y: p.y }).collect();
         flatten_beziers(&catmull_rom_beziers(&xy, closed), 0.2)
             .into_iter()
@@ -372,25 +370,9 @@ fn erase_shape(
         piece.fill = None;
         piece.fill_only = None;
 
-        if is_arrow && run.last {
-            piece.shape_kind = Some(ShapeKind::Arrow);
-            piece.arrow = s.arrow;
-            let tail = piece.points[0];
-            let tip = s.points[1];
-            let w1 = s.points[2];
-            let w2 = s.points[4];
-            piece.points = vec![tail, tip, w1, tip, w2];
-        } else if piece.points.len() == 2 && (s.shape_kind == Some(ShapeKind::Line) || is_arrow) {
-            piece.shape_kind = Some(ShapeKind::Line);
-            piece.arrow = None;
-        } else {
-            piece.shape_kind = if piece.points.len() == 2 {
-                Some(ShapeKind::Line)
-            } else {
-                Some(ShapeKind::Polyline)
-            };
-            piece.arrow = if run.last && !closed { s.arrow } else { None };
-        }
+        // Every piece is a polyline; the one keeping an open shape's end keeps its arrowhead.
+        piece.shape_kind = Some(ShapeKind::Polyline);
+        piece.arrow = if run.last && !closed { s.arrow } else { None };
 
         if dashed {
             piece.dash_offset = Some(s.dash_offset.unwrap_or(0.0) + run.offset);

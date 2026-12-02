@@ -6,11 +6,12 @@ import { run as runSmartpen } from './rustref/smartpen';
 import { run as runSvg } from './rustref/svg';
 import { run as runImport } from './rustref/import';
 import { run as runViewport } from './rustref/viewport';
+import { run as runDrawtool } from './rustref/drawtool';
 
 const args = process.argv.slice(2);
 const out = args[0];
 if (!out || out.startsWith('--')) {
-  console.error('usage: npm run bench:rustref -- <out.json> [--per N] [--module ink|shapes|selection|smartpen|svg|import|viewport] [files…]');
+  console.error('usage: npm run bench:rustref -- <out.json> [--per N] [--module ink|shapes|selection|smartpen|svg|import|viewport|drawtool] [files…]');
   process.exit(1);
 }
 
@@ -39,6 +40,7 @@ const runners: Record<string, (opts: { per: number; files: string[]; out: string
   svg: runSvg,
   import: runImport,
   viewport: runViewport,
+  drawtool: runDrawtool,
 };
 
 const runner = runners[moduleName];

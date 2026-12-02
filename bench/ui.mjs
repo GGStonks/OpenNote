@@ -2468,6 +2468,33 @@ if (ONLY.has('doccheck')) {
   const tri = [[cx + 120, cy + 160], [cx + 220, cy + 330], [cx + 20, cy + 330], [cx + 120, cy + 160]];
   await grab();
   await held(tri.slice(1).flatMap((q, k) => Array.from({ length: 14 }, (_, i) => [tri[k][0] + ((q[0] - tri[k][0]) * (i + 1)) / 14, tri[k][1] + ((q[1] - tri[k][1]) * (i + 1)) / 14])));
+  // The Draw tool (S2 step 5): a curve from the triangle's corner along its base (retraced) and
+  // away, a closed loop, a line and an ellipse; each made again by Rust from the samples its tool
+  // was fed, snapping to the page as it was.
+  const drawMode = async (label) => {
+    await page.click('[title^="Smart pen"]');
+    await sleep(250);
+    if (!(await page.locator(`button[title="${label}"]`).first().isVisible().catch(() => false))) { await page.click('[title^="Smart pen"]'); await sleep(250); }
+    await page.locator(`button[title="${label}"]`).first().click();
+    await sleep(150);
+    // Closed by its own button (Escape leaves it open once a mode was chosen).
+    for (let i = 0; i < 3 && (await page.locator(`button[title="${label}"]`).first().isVisible().catch(() => false)); i++) { await page.click('[title^="Smart pen"]'); await sleep(200); }
+  };
+  const stroke = async (pts) => {
+    await page.mouse.move(...pts[0]);
+    await page.mouse.down();
+    for (const q of pts.slice(1)) { await page.mouse.move(...q); await sleep(8); }
+    await page.mouse.up();
+    await sleep(300);
+  };
+  await drawMode('Curve');
+  await stroke([...Array.from({ length: 30 }, (_, i) => [cx + 22 + i * 6.5, cy + 332 + Math.sin(i / 3)]), ...Array.from({ length: 12 }, (_, i) => [cx + 215 + i * 4, cy + 325 - i * 7])]);
+  await stroke(Array.from({ length: 49 }, (_, i) => [cx - 100 + 50 * Math.cos((i / 48) * 2 * Math.PI) + (i % 3) * 0.4, cy + 280 + 45 * Math.sin((i / 48) * 2 * Math.PI)]));
+  await drawMode('Line');
+  await stroke(Array.from({ length: 20 }, (_, i) => [cx + 20 + i * 6, cy + 330 - i * 9.3]));
+  await drawMode('Ellipse');
+  await stroke(Array.from({ length: 16 }, (_, i) => [cx + 300 + i * 4, cy + 240 + i * 3]));
+  await page.click('[title^="Pen"]');
   await page.click('[title^="Lasso"]');
   for (const l of lassos) await lasso(...l);
   await grab();
@@ -2513,7 +2540,7 @@ if (ONLY.has('doccheck')) {
     }
     await page.keyboard.press('Escape');
   }
-  const steps = 11;
+  const steps = 15;
   for (let i = 0; i < steps; i++) { await page.keyboard.press('Control+z'); await sleep(250); }
   for (let i = 0; i < steps; i++) { await page.keyboard.press('Control+Shift+z'); await sleep(250); }
   await sleep(600);
@@ -2522,9 +2549,9 @@ if (ONLY.has('doccheck')) {
   // of thousands of erased pieces brought back).
   const stb = await rust('documentStatus', framed({}));
   const st = JSON.parse(stb.subarray(4, 4 + stb.readUInt32LE(0)).toString());
-  // 3 strokes, 2 snapped, the two erases, the move, the resize, the stretch, the turn: 11 steps,
-  // each undone and redone.
-  const histOk = !!box && !transformsMissing && st.checks === 22 && st.undo === 11 && st.differ === 0 && st.whole === st.checks && st.redo === 0 && !st.gesture;
+  // 3 strokes, 2 snapped, 4 drawn, the two erases, the move, the resize, the stretch, the turn:
+  // 15 steps, each undone and redone.
+  const histOk = !!box && !transformsMissing && st.checks === 30 && st.undo === 15 && st.differ === 0 && st.whole === st.checks && st.redo === 0 && !st.gesture;
   console.log(`doccheck history: ${st.checks} undo / redo done by Rust and checked whole against the page (${st.whole} whole), ${st.differ} differing; ${st.undo} steps held, redo ${st.redo}${histOk ? '  ok' : '  FAIL'}`);
   if (!histOk) process.exitCode = 1;
   // The two eraser gestures, redone by Rust (crates/ink) from the page before each.
@@ -2545,6 +2572,12 @@ if (ONLY.has('doccheck')) {
   console.log(`doccheck snaps: ${st.snapChecks} held strokes made again by Rust (${snaps.map((c) => `${c.shape} from ${c.points} points${c.sized ? ', sized' : ''}`).join('; ')}), ${st.snapDiffer} differing${snapOk ? '  ok' : '  FAIL'}`);
   for (const c of snaps.filter((x) => !x.same)) console.log('doccheck snap differs', c.diff);
   if (!snapOk) process.exitCode = 1;
+  // The four Draw tool strokes, made again by Rust (crates/shapes draw_tool).
+  const draws = crumbs.filter((c) => c.kind === 'doc-draw');
+  const drawOk = st.drawChecks === 4 && st.drawDiffer === 0;
+  console.log(`doccheck draw tool: ${st.drawChecks} strokes made again by Rust (${draws.map((c) => `${c.shape} from ${c.samples} samples`).join('; ')}), ${st.drawDiffer} differing${drawOk ? '  ok' : '  FAIL'}`);
+  for (const c of draws.filter((x) => !x.same)) console.log('doccheck draw differs', c.diff);
+  if (!drawOk) process.exitCode = 1;
   const checks = crumbs.filter((c) => c.kind === 'doc-check');
   const differ = checks.filter((c) => !c.same);
   const unanswered = checks.filter((c) => c.rust === null).length;

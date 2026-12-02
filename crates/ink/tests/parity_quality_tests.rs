@@ -258,10 +258,12 @@ fn test_arrow_partial_erase_preserves_wings() {
     let (pieces, changed) = erase_strokes_partial(&[stroke], 40.0, 50.0, 5.0, make_id, None);
     assert!(changed);
     assert_eq!(pieces.len(), 2);
-    // First piece is shaft before cut: became a Line
-    assert_eq!(pieces[0].shape_kind, Some(model::ShapeKind::Line));
-    // Second piece is shaft from cut to tip: remains Arrow with wings
-    assert_eq!(pieces[1].shape_kind, Some(model::ShapeKind::Arrow));
+    // As the page's eraseShape: every piece is a polyline of the outline's own points. The shaft
+    // before the cut has no head; the piece from the cut to the tip keeps the wings and the head.
+    assert_eq!(pieces[0].shape_kind, Some(model::ShapeKind::Polyline));
+    assert_eq!(pieces[0].arrow, None);
+    assert_eq!(pieces[1].shape_kind, Some(model::ShapeKind::Polyline));
+    assert_eq!(pieces[1].arrow, Some(true));
     assert_eq!(pieces[1].points.len(), 5);
     assert_eq!(pieces[1].points[1].x, 100.0);
 }

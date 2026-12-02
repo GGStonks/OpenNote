@@ -583,6 +583,20 @@ export function documentSnapCheck(pageId: string, id: string, points: Point[], w
   });
 }
 
+/**
+ * With `opennote_doc_check`: a Draw tool stroke made again by Rust (crates/shapes `draw_tool`)
+ * from every sample the page's tool was fed, snapping to the page as it was before the stroke,
+ * against the stroke `id` as Rust's copy holds it after the page's commit (S2 step 5, shadow).
+ */
+export function documentDrawCheck(pageId: string, id: string, opts: object, zoom: number, samples: Point[]): void {
+  if (!docOn || !docCheckWhole || !docHeld.has(pageId)) return;
+  const req = { pageId, id, opts, zoom, samples };
+  void docQueue(async () => {
+    const { meta } = await rustCall('documentDrawCheck', req);
+    crashLog.event('doc-draw', { same: !!meta.same, shape: meta.kind ?? null, samples: samples.length, ...(meta.same ? {} : { diff: JSON.stringify(meta.diff ?? null).slice(0, 1500) }) });
+  });
+}
+
 /** The note closed: Rust's copy is no longer followed. */
 export function documentStop(): void {
   docOn = false;

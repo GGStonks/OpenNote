@@ -32,7 +32,8 @@ pub enum SmartPenTool {
     Shape(ShapeMode),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum ShapeMode {
     Curve,
     Line,
@@ -85,7 +86,7 @@ fn centroid(pts: &[Point]) -> XY {
     }
 }
 
-fn dist(a: XY, b: XY) -> f64 {
+pub(crate) fn dist(a: XY, b: XY) -> f64 {
     (a.x - b.x).js_hypot(a.y - b.y)
 }
 
@@ -96,7 +97,7 @@ fn mid(a: XY, b: XY) -> XY {
     }
 }
 
-fn project(p: XY, a: XY, b: XY) -> XY {
+pub(crate) fn project(p: XY, a: XY, b: XY) -> XY {
     let dx = b.x - a.x;
     let dy = b.y - a.y;
     let l2 = dx * dx + dy * dy;
@@ -422,7 +423,8 @@ pub struct SnapCache {
 
 pub fn build_snap_cache(strokes: &[Stroke], grid: Option<f64>) -> SnapCache {
     let mut points = Vec::new();
-    let mut edges = Vec::new();
+    let mut edges: Vec<Edge> = Vec::new();
+    let xy = |p: &Point| XY { x: p.x, y: p.y };
 
     for (owner, s) in strokes.iter().enumerate() {
         if s.is_shape != Some(true) || s.tool != "pen" || s.points.is_empty() {
@@ -430,108 +432,89 @@ pub fn build_snap_cache(strokes: &[Stroke], grid: Option<f64>) -> SnapCache {
         }
         let pts = &s.points;
         let closed = s.closed.unwrap_or(false) && pts.len() > 2;
-        let kind = s.shape_kind.unwrap_or(ShapeKind::Polyline);
+        let kind = s.shape_kind;
 
-        if kind == ShapeKind::Point {
-            points.push(XY {
-                x: pts[0].x,
-                y: pts[0].y,
-            });
+        if kind == Some(ShapeKind::Point) {
+            points.push(xy(&pts[0]));
             continue;
         }
-        if kind == ShapeKind::Ellipse || kind == ShapeKind::Circle {
+        if kind == Some(ShapeKind::Ellipse) || kind == Some(ShapeKind::Circle) {
             let n = pts.len();
             points.push(centroid(pts));
             for k in 0..8 {
-                let idx = ((k * n) as f64 / 8.0).round() as usize % n;
-                points.push(XY {
-                    x: pts[idx].x,
-                    y: pts[idx].y,
-                });
+                // `Math.round` of a non-negative value.
+                let idx = (((k * n) as f64 / 8.0) + 0.5).floor() as usize % n;
+                points.push(xy(&pts[idx]));
             }
             for i in 0..n {
-                let next = (i + 1) % n;
-                edges.push(Edge {
-                    a: XY {
-                        x: pts[i].x,
-                        y: pts[i].y,
-                    },
-                    b: XY {
-                        x: pts[next].x,
-                        y: pts[next].y,
-                    },
-                    owner,
-                });
+                edges.push(Edge { a: xy(&pts[i]), b: xy(&pts[(i + 1) % n]), owner });
+            }
+            continue;
+        }
+        if kind == Some(ShapeKind::Curve) {
+            // The curve as drawn (its Catmull-Rom spline), flattened every 3 px; its ends and
+            // about eight of its control points as key points.
+            let ctrl: Vec<XY> = pts.iter().map(xy).collect();
+            let flat = ink::spline::flatten_beziers(&ink::spline::catmull_rom_beziers(&ctrl, closed), 3.0);
+            for w in flat.windows(2) {
+                edges.push(Edge { a: w[0], b: w[1], owner });
+            }
+            if pts.len() <= 2 {
+                points.extend(ctrl);
+            } else {
+                let step = (pts.len() / 8).max(1);
+                points.push(ctrl[0]);
+                points.push(ctrl[pts.len() - 1]);
+                let mut i = step;
+                while i < pts.len() - 1 {
+                    points.push(ctrl[i]);
+                    i += step;
+                }
             }
             continue;
         }
 
-        let verts = if kind == ShapeKind::Arrow && pts.len() >= 2 {
-            &pts[0..2]
-        } else {
-            pts.as_slice()
-        };
-
-        let mut segs = Vec::new();
-        for i in 1..verts.len() {
-            segs.push((
-                XY {
-                    x: verts[i - 1].x,
-                    y: verts[i - 1].y,
-                },
-                XY {
-                    x: verts[i].x,
-                    y: verts[i].y,
-                },
-            ));
+        // Straight-sided shapes: line, arrow, polyline, triangle, rectangle, polygon.
+        let arrow = kind == Some(ShapeKind::Arrow);
+        let verts: Vec<XY> = (if arrow { &pts[..pts.len().min(2)] } else { &pts[..] }).iter().map(xy).collect();
+        let mut segs: Vec<(XY, XY)> = verts.windows(2).map(|w| (w[0], w[1])).collect();
+        if closed && !arrow {
+            segs.push((verts[verts.len() - 1], verts[0]));
         }
-        if closed && kind != ShapeKind::Arrow && !verts.is_empty() {
-            segs.push((
-                XY {
-                    x: verts[verts.len() - 1].x,
-                    y: verts[verts.len() - 1].y,
-                },
-                XY {
-                    x: verts[0].x,
-                    y: verts[0].y,
-                },
-            ));
-        }
-
         for (a, b) in &segs {
             points.push(mid(*a, *b));
-            edges.push(Edge {
-                a: *a,
-                b: *b,
-                owner,
-            });
         }
-        for v in verts {
-            points.push(XY { x: v.x, y: v.y });
-        }
+        points.extend(verts.iter().copied());
         if closed {
-            points.push(centroid(verts));
+            points.push(XY { x: verts.iter().map(|p| p.x).sum::<f64>() / verts.len() as f64, y: verts.iter().map(|p| p.y).sum::<f64>() / verts.len() as f64 });
+        }
+        for (a, b) in segs {
+            edges.push(Edge { a, b, owner });
         }
     }
 
-    let mut intersections = Vec::new();
-    'outer: for i in 0..edges.len() {
-        let e = edges[i];
-        for j in (i + 1)..edges.len() {
-            let f = edges[j];
-            if f.owner == e.owner {
+    // Crossings between shapes, swept over the edges' x-extents (sorted by their left end, a
+    // stable sort as the page's), each next to the last kept 0.5 px apart at least.
+    let bounds = |e: &Edge| (e.a.x.min(e.b.x), e.a.x.max(e.b.x), e.a.y.min(e.b.y), e.a.y.max(e.b.y));
+    let mut sorted: Vec<(Edge, (f64, f64, f64, f64))> = edges.iter().map(|e| (*e, bounds(e))).collect();
+    sorted.sort_by(|p, q| p.1 .0.partial_cmp(&q.1 .0).unwrap_or(std::cmp::Ordering::Equal));
+    let mut intersections: Vec<XY> = Vec::new();
+    'outer: for i in 0..sorted.len() {
+        let (e, (_, e_max_x, e_min_y, e_max_y)) = sorted[i];
+        for &(f, (f_min_x, _, f_min_y, f_max_y)) in &sorted[i + 1..] {
+            if f_min_x > e_max_x {
+                break;
+            }
+            if f.owner == e.owner || f_min_y > e_max_y || f_max_y < e_min_y {
                 continue;
             }
-            if let Some(p) = intersect(e.a, e.b, f.a, f.b) {
-                if let Some(last) = intersections.last() {
-                    if dist(*last, p) < 0.5 {
-                        continue;
-                    }
-                }
-                intersections.push(p);
-                if intersections.len() >= MAX_INTERSECTIONS {
-                    break 'outer;
-                }
+            let Some(p) = intersect(e.a, e.b, f.a, f.b) else { continue };
+            if intersections.last().is_some_and(|&last| dist(last, p) < 0.5) {
+                continue;
+            }
+            intersections.push(p);
+            if intersections.len() >= MAX_INTERSECTIONS {
+                break 'outer;
             }
         }
     }
@@ -613,16 +596,18 @@ pub fn find_snap_kind(
         });
     }
 
-    if let Some(g) = cache.grid {
+    // `Math.round` (halves up) as the page; a grid of 0 is none (the page's `if (cache.grid)`).
+    if let Some(g) = cache.grid.filter(|&g| g != 0.0) {
         let q = XY {
-            x: (p.x / g).round() * g,
-            y: (p.y / g).round() * g,
+            x: (p.x / g + 0.5).floor() * g,
+            y: (p.y / g + 0.5).floor() * g,
         };
         if dist(p, q) < (g * 0.3).min(GRID_SNAP * k) {
+            // Not a point: the Draw tool remembers only shape vertices (its `via` is 'grid').
             return Some(SnapTarget {
                 at: q,
                 is_grid: true,
-                via_point: true,
+                via_point: false,
             });
         }
     }

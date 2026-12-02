@@ -145,6 +145,7 @@ pub fn call(method: &str, meta: &str, data: &[u8]) -> Result<(String, Vec<u8>), 
         "documentEraseCheck" => document_service::document_erase_check(meta),
         "documentTransformCheck" => document_service::document_transform_check(meta),
         "documentSnapCheck" => document_service::document_snap_check(meta),
+        "documentDrawCheck" => document_service::document_draw_check(meta),
         "fontCensus" => font_census(meta),
         #[cfg(feature = "text")]
         "textLayout" => text_layout(meta),
@@ -373,7 +374,7 @@ fn text_render(meta: &str) -> Result<(String, Vec<u8>), String> {
 /// `text` feature: the page asks before handing Rust its text boxes).
 fn info() -> String {
     #[allow(unused_mut)]
-    let mut methods = vec!["info", "geometry", "liveReplay", "renderThumbnail", "canvasRender", "canvasScene", "canvasSceneBin", "canvasFrame", "canvasImage", "canvasImageStatus", "canvasStats", "canvasForget", "canvasBudget", "viewportLayout", "viewportSet", "viewportCamera", "viewportTouch", "viewportShown", "viewportTrace", "documentPage", "documentChange", "documentSelect", "documentStatus", "documentEraseCheck", "documentTransformCheck", "documentSnapCheck", "fontCensus", "selectInRect", "selectInLasso", "selectionBounds", "transformPageItems", "shapeHandles", "moveShapeHandle", "snapStroke", "uiThemeTokens", "uiLayoutCompute", "uiFormatPill"];
+    let mut methods = vec!["info", "geometry", "liveReplay", "renderThumbnail", "canvasRender", "canvasScene", "canvasSceneBin", "canvasFrame", "canvasImage", "canvasImageStatus", "canvasStats", "canvasForget", "canvasBudget", "viewportLayout", "viewportSet", "viewportCamera", "viewportTouch", "viewportShown", "viewportTrace", "documentPage", "documentChange", "documentSelect", "documentStatus", "documentEraseCheck", "documentTransformCheck", "documentSnapCheck", "documentDrawCheck", "fontCensus", "selectInRect", "selectInLasso", "selectionBounds", "transformPageItems", "shapeHandles", "moveShapeHandle", "snapStroke", "uiThemeTokens", "uiLayoutCompute", "uiFormatPill"];
     #[cfg(feature = "text")]
     methods.push("textPicture");
     json!({ "version": VERSION, "methods": methods }).to_string()

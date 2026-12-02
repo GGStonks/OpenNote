@@ -343,6 +343,8 @@ struct Doc {
     transform_differ: u64,
     snap_checks: u64,
     snap_differ: u64,
+    draw_checks: u64,
+    draw_differ: u64,
     /// Undo / redo results that matched the page's, and those that did not (since the last reset).
     checks: u64,
     differ: u64,
@@ -849,6 +851,70 @@ pub fn document_transform_check(meta: &str) -> Result<(String, Vec<u8>), String>
     })
 }
 
+/// The fields of two strokes (as JSON) that differ, points by their first differing index.
+fn field_diff(a: &serde_json::Value, b: &serde_json::Value) -> serde_json::Value {
+    let (ao, bo) = (a.as_object().cloned().unwrap_or_default(), b.as_object().cloned().unwrap_or_default());
+    let mut keys: Vec<&String> = ao.keys().chain(bo.keys()).collect();
+    keys.sort();
+    keys.dedup();
+    let mut out = serde_json::Map::new();
+    for k in keys {
+        let (u, v) = (ao.get(k).unwrap_or(&serde_json::Value::Null), bo.get(k).unwrap_or(&serde_json::Value::Null));
+        if close(u, v, 1e-6) {
+            continue;
+        }
+        out.insert(k.clone(), if k == "points" {
+            let (x, y) = (u.as_array().cloned().unwrap_or_default(), v.as_array().cloned().unwrap_or_default());
+            let i = (0..x.len().max(y.len())).find(|&i| !matches!((x.get(i), y.get(i)), (Some(p), Some(q)) if close(p, q, 1e-6))).unwrap_or(0);
+            json!({ "rust": x.len(), "page": y.len(), "at": i, "rustAt": x.get(i), "pageAt": y.get(i) })
+        } else {
+            json!({ "rust": u, "page": v })
+        });
+    }
+    serde_json::Value::Object(out)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DrawReq {
+    page_id: String,
+    /// The stroke the page committed.
+    id: String,
+    opts: shapes::draw_tool::DrawOptions,
+    zoom: f64,
+    /// Every sample the tool was fed, the first where the pen came down.
+    samples: Vec<Point>,
+}
+
+/// `documentDrawCheck` (S2 step 5, shadow): a Draw tool stroke made again by Rust
+/// (crates/shapes `draw_tool`) from the samples the page's tool was fed, snapping to the page as
+/// it was before the stroke, and compared with the stroke as Rust's copy holds it.
+pub fn document_draw_check(meta: &str) -> Result<(String, Vec<u8>), String> {
+    let r: DrawReq = serde_json::from_str(meta).map_err(|e| format!("documentDrawCheck: {e}"))?;
+    with_doc(|d| {
+        let all = [f64::NEG_INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::INFINITY];
+        let (p, before) = before_last(d, &r.page_id)?;
+        let page = p.page_for(all);
+        let stored = page.strokes.iter().find(|s| s.id == r.id).ok_or("documentDrawCheck: stroke not in the copy")?;
+        let first = r.samples.first().ok_or("documentDrawCheck: no samples")?;
+        let mut pen = shapes::draw_tool::DrawPen::begin(first, &r.opts, &before.page_for(all).strokes, r.zoom);
+        for q in &r.samples[1..] {
+            pen.move_to(q);
+        }
+        let diff = match pen.stroke(&r.opts, &r.id) {
+            None => Some(json!({ "stroke": null })),
+            Some(mut rust) => {
+                rust.created_at = stored.created_at;
+                let (a, b) = (json!(rust), json!(stored));
+                (!close(&a, &b, 1e-6)).then(|| field_diff(&a, &b))
+            }
+        };
+        d.draw_checks += 1;
+        d.draw_differ += u64::from(diff.is_some());
+        Ok((json!({ "same": diff.is_none(), "kind": stored.shape_kind, "diff": diff }).to_string(), Vec::new()))
+    })
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SnapReq {
@@ -896,28 +962,7 @@ pub fn document_snap_check(meta: &str) -> Result<(String, Vec<u8>), String> {
                     None => shape.points,
                 };
                 let (a, b) = (json!(rust), json!(stored));
-                (!close(&a, &b, 1e-6)).then(|| {
-                    // The fields that differ, points by their first differing index.
-                    let (ao, bo) = (a.as_object().cloned().unwrap_or_default(), b.as_object().cloned().unwrap_or_default());
-                    let mut keys: Vec<&String> = ao.keys().chain(bo.keys()).collect();
-                    keys.sort();
-                    keys.dedup();
-                    let mut out = serde_json::Map::new();
-                    for k in keys {
-                        let (u, v) = (ao.get(k).unwrap_or(&serde_json::Value::Null), bo.get(k).unwrap_or(&serde_json::Value::Null));
-                        if close(u, v, 1e-6) {
-                            continue;
-                        }
-                        out.insert(k.clone(), if k == "points" {
-                            let (x, y) = (u.as_array().cloned().unwrap_or_default(), v.as_array().cloned().unwrap_or_default());
-                            let i = (0..x.len().max(y.len())).find(|&i| !matches!((x.get(i), y.get(i)), (Some(p), Some(q)) if close(p, q, 1e-6))).unwrap_or(0);
-                            json!({ "rust": x.len(), "page": y.len(), "at": i, "rustAt": x.get(i), "pageAt": y.get(i) })
-                        } else {
-                            json!({ "rust": u, "page": v })
-                        });
-                    }
-                    serde_json::Value::Object(out)
-                })
+                (!close(&a, &b, 1e-6)).then(|| field_diff(&a, &b))
             }
         };
         d.snap_checks += 1;
@@ -930,7 +975,7 @@ pub fn document_snap_check(meta: &str) -> Result<(String, Vec<u8>), String> {
 pub fn document_status(_meta: &str) -> Result<(String, Vec<u8>), String> {
     let out = with_doc(|d| {
         let pages: HashMap<&str, String> = d.pages.iter().map(|(k, p)| (k.as_str(), digest(p))).collect();
-        json!({ "pages": pages, "undo": d.undo.len(), "redo": d.redo.len(), "gesture": d.gesture.is_some(), "checks": d.checks, "differ": d.differ, "whole": d.whole, "eraseChecks": d.erase_checks, "eraseDiffer": d.erase_differ, "transformChecks": d.transform_checks, "transformDiffer": d.transform_differ, "snapChecks": d.snap_checks, "snapDiffer": d.snap_differ })
+        json!({ "pages": pages, "undo": d.undo.len(), "redo": d.redo.len(), "gesture": d.gesture.is_some(), "checks": d.checks, "differ": d.differ, "whole": d.whole, "eraseChecks": d.erase_checks, "eraseDiffer": d.erase_differ, "transformChecks": d.transform_checks, "transformDiffer": d.transform_differ, "snapChecks": d.snap_checks, "snapDiffer": d.snap_differ, "drawChecks": d.draw_checks, "drawDiffer": d.draw_differ })
     });
     Ok((out.to_string(), Vec::new()))
 }

@@ -93,17 +93,18 @@ pub fn catmull_rom_beziers(input: &[XY], closed: bool) -> Vec<Bezier> {
     for i in 0..segs {
         let p1 = pts[i % n];
         let p2 = pts[(i + 1) % n];
+        // An open curve's ends: phantom points mirrored through them (spline.ts, point for point).
         let p0 = if closed {
             pts[(i + n - 1) % n]
         } else if i == 0 {
-            p1
+            XY { x: 2.0 * p1.x - p2.x, y: 2.0 * p1.y - p2.y }
         } else {
             pts[i - 1]
         };
         let p3 = if closed {
             pts[(i + 2) % n]
         } else if i >= n - 2 {
-            p2
+            XY { x: 2.0 * p2.x - p1.x, y: 2.0 * p2.y - p1.y }
         } else {
             pts[i + 2]
         };
@@ -132,20 +133,8 @@ pub fn catmull_rom_beziers(input: &[XY], closed: bool) -> Vec<Bezier> {
             (p3.y - p2.y) / t3 - (p3.y - p1.y) / t23,
         );
 
-        // For open curves, terminate endpoints via quadratic Bézier degree elevation
-        // (starts/ends with natural curvature directly at terminal points with zero tangent overshoot,
-        // without flattening into an artificial straight piece).
-        let (c1x, c1y) = if !closed && i == 0 {
-            (p1.x + (dx2 - t2 * m2x) / 3.0, p1.y + (dy2 - t2 * m2y) / 3.0)
-        } else {
-            (p1.x + (dx2 + t2 * m1x) / 3.0, p1.y + (dy2 + t2 * m1y) / 3.0)
-        };
-
-        let (c2x, c2y) = if !closed && i >= n - 2 {
-            (p2.x - (dx2 - t2 * m1x) / 3.0, p2.y - (dy2 - t2 * m1y) / 3.0)
-        } else {
-            (p2.x - (dx2 + t2 * m2x) / 3.0, p2.y - (dy2 + t2 * m2y) / 3.0)
-        };
+        let (c1x, c1y) = (p1.x + (dx2 + t2 * m1x) / 3.0, p1.y + (dy2 + t2 * m1y) / 3.0);
+        let (c2x, c2y) = (p2.x - (dx2 + t2 * m2x) / 3.0, p2.y - (dy2 + t2 * m2y) / 3.0);
 
         out.push([p1, XY { x: c1x, y: c1y }, XY { x: c2x, y: c2y }, p2]);
     }

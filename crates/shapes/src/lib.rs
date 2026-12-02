@@ -1,4 +1,5 @@
 #![allow(clippy::all)]
+pub mod draw_tool;
 pub mod edit;
 pub mod recognition;
 pub mod selection;

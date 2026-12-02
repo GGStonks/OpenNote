@@ -27,7 +27,7 @@ import { prewarmTools } from '../editor/prewarm';
 import { ShapeHandle, SnapAdjust, adjustSnappedShape, dragHandle, shapeHandles } from '../editor/shapeEdit';
 import { XY } from '../ink/spline';
 import { haptic } from '../platform';
-import { cameraFeed, canvasFellBack, canvasHealth, deskRgba, documentEraseCheck, documentSelect, documentSnapCheck, documentTransformCheck, documentStart, documentStop, fallBackFromNativeCanvas, forgetImage, imageKey, mirrorLaser, rustCanvasImageStatus, rustGetCanvasStats, rustSetCanvasFrame, rustSetCanvasScene } from '../services/rustCore';
+import { cameraFeed, canvasFellBack, canvasHealth, deskRgba, documentEraseCheck, documentDrawCheck, documentSelect, documentSnapCheck, documentTransformCheck, documentStart, documentStop, fallBackFromNativeCanvas, forgetImage, imageKey, mirrorLaser, rustCanvasImageStatus, rustGetCanvasStats, rustSetCanvasFrame, rustSetCanvasScene } from '../services/rustCore';
 import { useCanvasPageStream, useSheetWindow } from '../services/canvasPages';
 import { GestureBus } from '../editor/gestures';
 import {
@@ -1896,6 +1896,9 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
     /** For Rust's check of a snapped pen stroke: the points the hold snapped, the pen's last sizing. */
     snapN?: number;
     snapPen?: { x: number; y: number };
+    /** For Rust's check of a Draw tool stroke: every sample its tool was fed, and the zoom it began at. */
+    smartLog?: Point[];
+    smartZoom?: number;
     holdTimer: ReturnType<typeof setTimeout> | null;
     /** A snapped eraser's erasing along its shape is waiting for the next frame. */
     eraseQueued?: boolean;
@@ -2510,6 +2513,7 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
       lastMove: { x: pt.x, y: pt.y },
       lastStable: pt.pressure >= 0.05 ? { x: pt.x, y: pt.y } : null,
       smart: tool === 'shape' ? beginSmartPen(pt, smartOptions(), page.strokes, zoomRef.current) : null,
+      ...(tool === 'shape' ? { smartLog: [{ ...pt }], smartZoom: zoomRef.current } : {}),
       pressure: pt.pressure,
       force: [pt.pressure],
       // Handwriting (pen, highlighter) is drawn live as the line it will be (SmoothLiveStroke): the
@@ -2661,7 +2665,11 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
         // The Draw tool's free curve takes the filled-in points too (between fast samples its ink
         // engine drew straight pieces, as the pen's did); its engine needs to know the pen is in
         // the air (force-less) too.
-        if (d.smart && !d.snapped) snapTick = moveSmartPen(d.smart, lifting ? { ...q, pressure: 0 } : q) || snapTick;
+        if (d.smart && !d.snapped) {
+          const fed = lifting ? { ...q, pressure: 0 } : q;
+          snapTick = moveSmartPen(d.smart, fed) || snapTick;
+          d.smartLog?.push({ ...fed });
+        }
       }
       if (d.tool === 'eraser') {
         eraserPos.current = pt;
@@ -2812,6 +2820,8 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
       d.lastMove = { x: pt.x, y: pt.y };
       d.lastStable = pt.pressure >= 0.05 ? { x: pt.x, y: pt.y } : null;
       d.smart = beginSmartPen(pt, smartOptions(), page.strokes, zoomRef.current);
+      d.smartLog = [{ ...pt }];
+      d.smartZoom = zoomRef.current;
       d.dense = new SampleDensifier();
       d.dense.push(pt);
       samples = samples.slice(1);
@@ -2919,6 +2929,7 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
           d.ink.drawing(record(d.inkTf, (ctx) => drawLiveStroke(ctx, stroke.points, styleOf(stroke))), d.inkTf);
         }
         editor.commitPage(page.id, (p) => ({ ...p, strokes: [...p.strokes, stroke] }));
+        if (d.smartLog) documentDrawCheck(page.id, stroke.id, smartOptions(), d.smartZoom ?? zoomRef.current, d.smartLog);
         if (stroke.closed && d.smart.closing) haptic('success');
       }
     } else if (!cancelled && (d.tool === 'pen' || d.tool === 'highlighter')) {
@@ -3041,7 +3052,10 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
         if (d.rec) d.rec.push(recSample(pt, 0, d.start));
         d.force.push(0); // the pen has left the glass
         d.points.push(pt);
-        if (d.smart) moveSmartPen(d.smart, { ...pt, pressure: 0 });
+        if (d.smart) {
+          moveSmartPen(d.smart, { ...pt, pressure: 0 });
+          d.smartLog?.push({ ...pt, pressure: 0 });
+        }
         if (d.model && !d.snapped) d.model.add(pt.x, pt.y, pt.t ?? 0, pt.pressure);
       }
     }
