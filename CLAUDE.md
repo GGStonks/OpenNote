@@ -298,7 +298,9 @@ Smoothness lives in the camera, which the DOM and the canvas share; never in one
   windows where the camera moved or was stalled on 4 ticks in 5; null when there is none), `rampMs`
   (until the display link reached the display's best rate), `heldStart` (ticks of the first 200 ms
   where the canvas waited for the page), `moving` / `movingDrawnPct` (ticks where the newest camera
-  moved, and the share of them drawn: a tick where it stood still has nothing to draw), `stalled`
+  moved, its place or zoom: a new camera seq for a flag alone is no move, and until 3.0.17 made
+  each pinch's first tick read as held, `heldStart` 1; and the share of them drawn: a tick where
+  it stood still has nothing to draw), `stalled`
   (ticks the camera held a finger still waiting for samples over three intervals late, counted
   only when the samples that came showed it had gone on moving: iOS sends none for a finger at
   rest; until 3.0.16 a rest mid-gesture counted, and scored `worstFps` 0, so every `fpsDrops`

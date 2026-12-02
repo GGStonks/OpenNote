@@ -615,10 +615,13 @@ pub(crate) fn draw_tick(t_ms: f64) -> Option<(f64, f64, f64)> {
         process(v, t_ms - resample_lead, true);
         v.vp.tick((t_ms - resample_lead) / 1000.0);
         let c = v.vp.camera().clone();
-        let moved_now = hist_get(v, 0).is_none_or(|h| h.seq != c.seq);
-        if moved_now {
+        let last = hist_get(v, 0);
+        if last.is_none_or(|h| h.seq != c.seq) {
             v.moved_at = clock_ms();
         }
+        // Moved: its place or zoom changed (a new seq alone may be a flag: the gesture starting,
+        // the committed scroll; counted as a move, a gesture's first tick read as held).
+        let moved_now = last.is_none_or(|h| h.x != c.x || h.y != c.y || h.ez != c.ez);
         // Every gesture: one finger's scrolls and flings (their glide included) as well as pinches.
         // Until 3.0.8 only two fingers started a record, so no scroll or fling was ever logged.
         if v.vp.gesture() && v.rec.is_none() && v.vp.fingers() >= 1 {
@@ -1645,5 +1648,36 @@ mod tests {
             assert_eq!(hist_seq_time(v, 3), Some(30.0));
             assert_eq!(hist_at(v, 99.0).unwrap().seq, 4);
         });
+    }
+
+    #[test]
+    fn a_page_that_does_not_follow_holds_no_frame() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        reset();
+        let mut l: Value = serde_json::from_str(&layout()).unwrap();
+        l["layout"]["follow"] = json!(false);
+        viewport_layout(&l.to_string()).unwrap();
+        let t0 = clock_ms() - 800.0;
+        let period = 1000.0 / 120.0;
+        // Fingers down and still for 50 ms (the gesture starts: flags change, nothing moves),
+        // then a pan, the lift, and rest until the record ends.
+        for k in 0..400 {
+            let t = t0 + k as f64 * period;
+            if k <= 60 {
+                // A pinch: one finger, then the second, still a moment, then spreading.
+                let d = if k < 6 { 0.0 } else { 2.0 * (k - 6) as f64 };
+                let end = k == 60;
+                touch(1, if k == 0 { 0 } else if end { 2 } else { 1 }, 300.0 - d, 600.0, Some(t));
+                if k >= 3 {
+                    touch(2, if k == 3 { 0 } else if end { 2 } else { 1 }, 400.0 + d, 600.0, Some(t));
+                }
+            }
+            draw_tick(t + period);
+        }
+        let s = with_view(|v| v.last.clone()).expect("a gesture recorded");
+        assert!(!s.follow, "{s:?}");
+        assert_eq!((s.held, s.held_start), (0, 0), "{s:?}");
+        assert!(s.moving > 40, "{s:?}");
+        reset();
     }
 }
