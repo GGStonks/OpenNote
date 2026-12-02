@@ -12,7 +12,7 @@
  */
 import { useEffect, useState } from 'react';
 import { Capacitor, registerPlugin } from '@capacitor/core';
-import { ImageBlock, NoteDocument, NotePage, Stroke, TextBlock } from '../types';
+import { ImageBlock, NoteDocument, NotePage, Point, Stroke, TextBlock } from '../types';
 import type { ZLayer } from '../editor/zorder';
 import { bytesToBase64, fromBase64, hasNativeCanvas, hasNativeViewport, platformKind } from '../platform';
 import { hasStrokeGeometry, setStrokeGeometry, type InkGeometry } from '../ink/strokeRenderer';
@@ -566,6 +566,20 @@ export function documentTransformCheck(pageId: string, sel: { strokeIds: string[
   void docQueue(async () => {
     const { meta } = await rustCall('documentTransformCheck', req);
     crashLog.event('doc-transform', { same: !!meta.same, fx: t.fx, fy: t.fy, rot: t.rot, ...(meta.same ? {} : { diff: JSON.stringify(meta.diff ?? null).slice(0, 1500) }) });
+  });
+}
+
+/**
+ * With `opennote_doc_check`: a pen stroke snapped by holding the pen, made again by Rust from the
+ * points the hold snapped (`points`), the pen's plain width and its last sizing of the shape (`pen`),
+ * against the stroke `id` as Rust's copy holds it after the page's commit (S2 step 5, shadow).
+ */
+export function documentSnapCheck(pageId: string, id: string, points: Point[], width: number, pen?: { x: number; y: number }): void {
+  if (!docOn || !docCheckWhole || !docHeld.has(pageId)) return;
+  const req = { pageId, id, points, width, ...(pen ? { pen: [pen.x, pen.y] } : {}) };
+  void docQueue(async () => {
+    const { meta } = await rustCall('documentSnapCheck', req);
+    crashLog.event('doc-snap', { same: !!meta.same, shape: meta.kind ?? null, points: points.length, sized: !!pen, ...(meta.same ? {} : { diff: JSON.stringify(meta.diff ?? null).slice(0, 1500) }) });
   });
 }
 

@@ -234,10 +234,13 @@ Smoothness lives in the camera, which the DOM and the canvas share; never in one
   (crates/ink, on the page as it was before it: the gesture's changes taken back) against the
   page's result (`documentEraseCheck`, `doc-erase`; S2 step 3 in shadow), and each committed
   selection move, resize or turn (crates/shapes `transform_selection`: `documentTransformCheck`,
-  `doc-transform`; S2 step 5). Both take back the newest undo step when it is the last change
-  (`before_last`). `--native --only
-  doccheck`: 11 lassos before and after writing, then strokes, two erases (whole strokes,
-  precision), a move, a resize, a stretch and a turn undone and redone, every result Rust's own and the page's whole (`documentStatus`: checks, differ, whole).
+  `doc-transform`; S2 step 5), and each pen stroke snapped by holding the pen (crates/shapes
+  `detect_shape` / `snap_width` / `adjust_snapped_shape` from the points the hold snapped:
+  `documentSnapCheck`, `doc-snap`). The first two take back the newest undo step when it is the
+  last change (`before_last`). `--native --only
+  doccheck`: 11 lassos before and after writing, then strokes, two held to snap (a line sized
+  after the snap, a triangle), two erases (whole strokes, precision), a move, a resize, a stretch
+  and a turn undone and redone, every result Rust's own and the page's whole (`documentStatus`: checks, differ, whole).
   Text in Rust (docs/native-editor.md S3, crates/text, cosmic-text 0.19.0 pinned): cosmic-text
   only shapes; lines are broken in crates/text by WebKit's own procedure (`nextBreakablePosition`),
   not Unicode's alone nor cosmic-text's wrapping: after every space (spaces hang at the line's

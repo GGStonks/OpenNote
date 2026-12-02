@@ -27,7 +27,7 @@ import { prewarmTools } from '../editor/prewarm';
 import { ShapeHandle, SnapAdjust, adjustSnappedShape, dragHandle, shapeHandles } from '../editor/shapeEdit';
 import { XY } from '../ink/spline';
 import { haptic } from '../platform';
-import { cameraFeed, canvasFellBack, canvasHealth, deskRgba, documentEraseCheck, documentSelect, documentTransformCheck, documentStart, documentStop, fallBackFromNativeCanvas, forgetImage, imageKey, mirrorLaser, rustCanvasImageStatus, rustGetCanvasStats, rustSetCanvasFrame, rustSetCanvasScene } from '../services/rustCore';
+import { cameraFeed, canvasFellBack, canvasHealth, deskRgba, documentEraseCheck, documentSelect, documentSnapCheck, documentTransformCheck, documentStart, documentStop, fallBackFromNativeCanvas, forgetImage, imageKey, mirrorLaser, rustCanvasImageStatus, rustGetCanvasStats, rustSetCanvasFrame, rustSetCanvasScene } from '../services/rustCore';
 import { useCanvasPageStream, useSheetWindow } from '../services/canvasPages';
 import { GestureBus } from '../editor/gestures';
 import {
@@ -1893,6 +1893,9 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
     snapped: { points: Point[]; closed: boolean; kind: Stroke['shapeKind']; width?: number } | null;
     /** After a hold-snap the pen keeps sizing the shape until it lifts. */
     adjust: SnapAdjust | null;
+    /** For Rust's check of a snapped pen stroke: the points the hold snapped, the pen's last sizing. */
+    snapN?: number;
+    snapPen?: { x: number; y: number };
     holdTimer: ReturnType<typeof setTimeout> | null;
     /** A snapped eraser's erasing along its shape is waiting for the next frame. */
     eraseQueued?: boolean;
@@ -2326,6 +2329,7 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
         cur.snapped = { points: shape.points, closed: shape.closed, kind: shape.kind, ...(cur.smart || cur.tool !== 'pen' ? {} : { width: snapWidth(cur.points) }) };
         const pen = cur.points[cur.points.length - 1];
         cur.adjust = { kind: shape.kind, base: shape.points, closed: shape.closed, pen0: { x: pen.x, y: pen.y }, regular: shape.regular };
+        cur.snapN = cur.points.length;
         retireInk(cur);
         syncInk(cur);
         if (cur.tool === 'eraser') eraseAlongSnapped(cur);
@@ -2668,6 +2672,7 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
     if (d.snapped && d.adjust) {
       const pen = d.points[d.points.length - 1];
       d.snapped = { ...d.snapped, points: adjustSnappedShape(d.adjust, pen) };
+      d.snapPen = { x: pen.x, y: pen.y };
       if (d.tool === 'eraser') eraseAlongSnapped(d);
     }
     if (!d.smart && !d.snapped && (d.tool === 'eraser' || d.tool === 'lasso')) {
@@ -2944,6 +2949,7 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
       // The shell shows this very stroke from now: when the page's copy takes over, nothing moves.
       if (d.ink && !d.snapped) d.ink.finish(strokeGeometry(stroke), d.inkTf ?? inkTransform());
       editor.commitPage(page.id, (p) => ({ ...p, strokes: [...p.strokes, stroke] }));
+      if (d.snapped && d.snapN && d.tool === 'pen' && !d.smart) documentSnapCheck(page.id, stroke.id, d.points.slice(0, d.snapN), style.width, d.snapPen);
     } else if (d.tool === 'eraser') {
       editor.endGesture();
       const log = eraseLog.current;

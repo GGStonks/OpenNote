@@ -2433,9 +2433,17 @@ if (ONLY.has('doccheck')) {
     await page.keyboard.press('Escape');
     await sleep(150);
   };
+  // The crash log keeps its newest 150 crumbs: they are read as the run goes and joined.
+  const seen = new Map();
+  const grab = async () => {
+    const now = await page.evaluate(() => Object.values(JSON.parse(localStorage.getItem('opennote_crashlog_v1') || '{}')).flatMap((x) => x?.crumbs ?? []));
+    for (const c of now) seen.set(JSON.stringify(c), c);
+    return [...seen.values()];
+  };
   const lassos = [[cx, cy, vp.width * 0.4, vp.height * 0.32], [cx * 0.6, cy * 0.7, 120, 80], [cx * 1.3, cy * 1.2, 90, 160], [cx, cy * 0.5, 260, 40], [cx * 0.8, cy * 1.4, 40, 40]];
   await page.click('[title^="Lasso"]');
   for (const l of lassos) await lasso(...l);
+  await grab();
   // Strokes written, then the same lassos: Rust's copy has them.
   await page.click('[title^="Pen"]');
   for (let k = 0; k < 3; k++) {
@@ -2445,8 +2453,24 @@ if (ONLY.has('doccheck')) {
     await page.mouse.up();
     await sleep(300);
   }
+  // Two strokes snapped by holding the pen (S2 step 5): a line held, then sized by the pen moving
+  // on; a triangle held and lifted. Each made again by Rust from the points the hold snapped.
+  const held = async (pts, after = []) => {
+    await page.mouse.move(...pts[0]);
+    await page.mouse.down();
+    for (const q of pts.slice(1)) { await page.mouse.move(...q); await sleep(8); }
+    await sleep(1300);
+    for (const q of after) { await page.mouse.move(...q); await sleep(16); }
+    await page.mouse.up();
+    await sleep(400);
+  };
+  await held(Array.from({ length: 25 }, (_, i) => [cx - 200 + i * 10, cy + 190 + (i % 2) * 0.6]), Array.from({ length: 8 }, (_, i) => [cx + 40 + i * 6, cy + 190 + i * 3]));
+  const tri = [[cx + 120, cy + 160], [cx + 220, cy + 330], [cx + 20, cy + 330], [cx + 120, cy + 160]];
+  await grab();
+  await held(tri.slice(1).flatMap((q, k) => Array.from({ length: 14 }, (_, i) => [tri[k][0] + ((q[0] - tri[k][0]) * (i + 1)) / 14, tri[k][1] + ((q[1] - tri[k][1]) * (i + 1)) / 14])));
   await page.click('[title^="Lasso"]');
   for (const l of lassos) await lasso(...l);
+  await grab();
   // The history (S2 step 4): an erase (one gesture over many previews), a selection moved, then
   // every step undone and redone; each checked by Rust against the page's own result, whole.
   await page.keyboard.press('Escape');
@@ -2489,17 +2513,18 @@ if (ONLY.has('doccheck')) {
     }
     await page.keyboard.press('Escape');
   }
-  const steps = 9;
+  const steps = 11;
   for (let i = 0; i < steps; i++) { await page.keyboard.press('Control+z'); await sleep(250); }
   for (let i = 0; i < steps; i++) { await page.keyboard.press('Control+Shift+z'); await sleep(250); }
   await sleep(600);
-  const crumbs = await page.evaluate(() => Object.values(JSON.parse(localStorage.getItem('opennote_crashlog_v1') || '{}')).flatMap((x) => x?.crumbs ?? []));
+  const crumbs = await grab();
   // Rust's own count of its checks (the crash log's rolling crumbs lose them behind the geometry
   // of thousands of erased pieces brought back).
   const stb = await rust('documentStatus', framed({}));
   const st = JSON.parse(stb.subarray(4, 4 + stb.readUInt32LE(0)).toString());
-  // 3 strokes, the two erases, the move, the resize, the stretch, the turn: 9 steps, each undone and redone.
-  const histOk = !!box && !transformsMissing && st.checks === 18 && st.undo === 9 && st.differ === 0 && st.whole === st.checks && st.redo === 0 && !st.gesture;
+  // 3 strokes, 2 snapped, the two erases, the move, the resize, the stretch, the turn: 11 steps,
+  // each undone and redone.
+  const histOk = !!box && !transformsMissing && st.checks === 22 && st.undo === 11 && st.differ === 0 && st.whole === st.checks && st.redo === 0 && !st.gesture;
   console.log(`doccheck history: ${st.checks} undo / redo done by Rust and checked whole against the page (${st.whole} whole), ${st.differ} differing; ${st.undo} steps held, redo ${st.redo}${histOk ? '  ok' : '  FAIL'}`);
   if (!histOk) process.exitCode = 1;
   // The two eraser gestures, redone by Rust (crates/ink) from the page before each.
@@ -2514,6 +2539,12 @@ if (ONLY.has('doccheck')) {
   console.log(`doccheck transforms: ${st.transformChecks} redone by Rust (${tfs.map((c) => `${c.fx.toFixed(2)}x${c.fy.toFixed(2)} ${c.rot.toFixed(1)}°`).join(', ')}), ${st.transformDiffer} differing, handles missing ${transformsMissing}${tfOk ? '  ok' : '  FAIL'}`);
   for (const c of tfs.filter((x) => !x.same)) console.log('doccheck transform differs', c.diff);
   if (!tfOk) process.exitCode = 1;
+  // The two held strokes, snapped by the page and made again by Rust (crates/shapes).
+  const snaps = crumbs.filter((c) => c.kind === 'doc-snap');
+  const snapOk = st.snapChecks === 2 && st.snapDiffer === 0;
+  console.log(`doccheck snaps: ${st.snapChecks} held strokes made again by Rust (${snaps.map((c) => `${c.shape} from ${c.points} points${c.sized ? ', sized' : ''}`).join('; ')}), ${st.snapDiffer} differing${snapOk ? '  ok' : '  FAIL'}`);
+  for (const c of snaps.filter((x) => !x.same)) console.log('doccheck snap differs', c.diff);
+  if (!snapOk) process.exitCode = 1;
   const checks = crumbs.filter((c) => c.kind === 'doc-check');
   const differ = checks.filter((c) => !c.same);
   const unanswered = checks.filter((c) => c.rust === null).length;

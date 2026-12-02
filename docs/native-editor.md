@@ -101,6 +101,12 @@ replacement has shipped and matched it.
      moves in shadow (in): with `opennote_doc_check` each committed move, resize, stretch or turn
      is redone by Rust (`transform_selection`) on the page as it was before it and compared with
      the page's result (`documentTransformCheck`; `doccheck`: 4 of 4, a 37° turn among them).
+     Hold to snap in shadow (in): each pen stroke snapped by a held pen is made again by Rust
+     (`detect_shape`, `snap_width`, `adjust_snapped_shape`) from the points the hold snapped and
+     the pen's last sizing, against the stroke as Rust's copy holds it (`documentSnapCheck`;
+     `doccheck`: a line sized after its snap and a triangle, 0 differing). TikZ stays the page's
+     picture for now: its SVG writes its labels as `<text>` in TeX's woff2 fonts (public/tikzjax),
+     which the canvas's resvg cannot draw without them.
 
 ### S3. Text in Rust
 

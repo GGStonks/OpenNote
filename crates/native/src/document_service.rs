@@ -341,6 +341,8 @@ struct Doc {
     /// Selection transforms redone the same way (`documentTransformCheck`).
     transform_checks: u64,
     transform_differ: u64,
+    snap_checks: u64,
+    snap_differ: u64,
     /// Undo / redo results that matched the page's, and those that did not (since the last reset).
     checks: u64,
     differ: u64,
@@ -847,11 +849,88 @@ pub fn document_transform_check(meta: &str) -> Result<(String, Vec<u8>), String>
     })
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SnapReq {
+    page_id: String,
+    /// The stroke the page committed.
+    id: String,
+    /// The pen's points when the hold snapped them (the shape is found in these).
+    points: Vec<Point>,
+    /// The pen's plain width (the snapped shape keeps the handwriting's drawn width).
+    width: f64,
+    /// Where the pen last sized the shape after it snapped (none: it did not move).
+    pen: Option<[f64; 2]>,
+}
+
+/// `documentSnapCheck` (S2 step 5, shadow): a pen stroke snapped by holding the pen, made again
+/// by Rust (crates/shapes `detect_shape`, `snap_width`, `adjust_snapped_shape`) from the points the
+/// hold snapped and compared with the stroke the page committed, as Rust's copy holds it.
+pub fn document_snap_check(meta: &str) -> Result<(String, Vec<u8>), String> {
+    use shapes::smart_pen::{adjust_snapped_shape, snap_width, SnapAdjust};
+    let r: SnapReq = serde_json::from_str(meta).map_err(|e| format!("documentSnapCheck: {e}"))?;
+    with_doc(|d| {
+        let all = [f64::NEG_INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::INFINITY];
+        let page = d.pages.get(&r.page_id).ok_or("documentSnapCheck: page not held")?.page_for(all);
+        let stored = page.strokes.iter().find(|s| s.id == r.id).ok_or("documentSnapCheck: stroke not in the copy")?;
+        let diff = match shapes::recognition::detect_shape(&r.points) {
+            None => Some(json!({ "shape": null })),
+            Some(shape) => {
+                let mut style = stored.clone();
+                style.points = r.points.clone();
+                style.width = r.width;
+                style.is_shape = None;
+                style.closed = None;
+                style.shape_kind = None;
+                let mut rust = stored.clone();
+                rust.width = snap_width(&style);
+                rust.is_shape = Some(true);
+                rust.closed = Some(shape.closed);
+                rust.shape_kind = Some(shape.kind);
+                rust.points = match r.pen {
+                    Some([x, y]) => {
+                        let last = r.points.last().ok_or("documentSnapCheck: no points")?;
+                        let a = SnapAdjust { kind: shape.kind, base: shape.points, closed: shape.closed, pen0: nib::geometry::XY { x: last.x, y: last.y }, regular: shape.regular.unwrap_or(false) };
+                        adjust_snapped_shape(&a, nib::geometry::XY { x, y })
+                    }
+                    None => shape.points,
+                };
+                let (a, b) = (json!(rust), json!(stored));
+                (!close(&a, &b, 1e-6)).then(|| {
+                    // The fields that differ, points by their first differing index.
+                    let (ao, bo) = (a.as_object().cloned().unwrap_or_default(), b.as_object().cloned().unwrap_or_default());
+                    let mut keys: Vec<&String> = ao.keys().chain(bo.keys()).collect();
+                    keys.sort();
+                    keys.dedup();
+                    let mut out = serde_json::Map::new();
+                    for k in keys {
+                        let (u, v) = (ao.get(k).unwrap_or(&serde_json::Value::Null), bo.get(k).unwrap_or(&serde_json::Value::Null));
+                        if close(u, v, 1e-6) {
+                            continue;
+                        }
+                        out.insert(k.clone(), if k == "points" {
+                            let (x, y) = (u.as_array().cloned().unwrap_or_default(), v.as_array().cloned().unwrap_or_default());
+                            let i = (0..x.len().max(y.len())).find(|&i| !matches!((x.get(i), y.get(i)), (Some(p), Some(q)) if close(p, q, 1e-6))).unwrap_or(0);
+                            json!({ "rust": x.len(), "page": y.len(), "at": i, "rustAt": x.get(i), "pageAt": y.get(i) })
+                        } else {
+                            json!({ "rust": u, "page": v })
+                        });
+                    }
+                    serde_json::Value::Object(out)
+                })
+            }
+        };
+        d.snap_checks += 1;
+        d.snap_differ += u64::from(diff.is_some());
+        Ok((json!({ "same": diff.is_none(), "kind": stored.shape_kind, "diff": diff }).to_string(), Vec::new()))
+    })
+}
+
 /// `documentStatus`: the pages held (digests), the history's depth and its checks so far.
 pub fn document_status(_meta: &str) -> Result<(String, Vec<u8>), String> {
     let out = with_doc(|d| {
         let pages: HashMap<&str, String> = d.pages.iter().map(|(k, p)| (k.as_str(), digest(p))).collect();
-        json!({ "pages": pages, "undo": d.undo.len(), "redo": d.redo.len(), "gesture": d.gesture.is_some(), "checks": d.checks, "differ": d.differ, "whole": d.whole, "eraseChecks": d.erase_checks, "eraseDiffer": d.erase_differ, "transformChecks": d.transform_checks, "transformDiffer": d.transform_differ })
+        json!({ "pages": pages, "undo": d.undo.len(), "redo": d.redo.len(), "gesture": d.gesture.is_some(), "checks": d.checks, "differ": d.differ, "whole": d.whole, "eraseChecks": d.erase_checks, "eraseDiffer": d.erase_differ, "transformChecks": d.transform_checks, "transformDiffer": d.transform_differ, "snapChecks": d.snap_checks, "snapDiffer": d.snap_differ })
     });
     Ok((out.to_string(), Vec::new()))
 }
@@ -1111,5 +1190,34 @@ mod tests {
         let check = |dx: f64| call(|m, _| document_transform_check(m), json!({ "pageId": "p", "strokeIds": ["a"], "bounds": { "x": 10, "y": 10, "width": 45, "height": 0 }, "dx": dx, "dy": 5, "fx": 1, "fy": 1, "rot": 0 }), &[]);
         assert_eq!(check(10.0)["same"], json!(true), "{}", check(10.0));
         assert_eq!(check(12.0)["same"], json!(false));
+    }
+
+    #[test]
+    fn a_snapped_pen_stroke_made_again_by_rust_is_checked_against_the_copy() {
+        use shapes::smart_pen::{adjust_snapped_shape, snap_width, SnapAdjust};
+        let _l = lock();
+        abc();
+        // A wobbly line written left to right, held at its end, then the pen moved on to size it.
+        let raw: Vec<Point> = (0..40).map(|i| Point { x: 100.0 + i as f64 * 5.0, y: 300.0 + (i as f64 * 0.7).sin(), pressure: 0.3 + 0.01 * i as f64, t: Some(i as f64 * 8.0), alt: None, az: None }).collect();
+        let shape = shapes::recognition::detect_shape(&raw).expect("a line");
+        let mut style: Stroke = serde_json::from_value(json!({ "id": "s", "tool": "pen", "color": "#000", "width": 2, "opacity": 1, "createdAt": 1, "points": raw })).unwrap();
+        let width = snap_width(&style);
+        let last = raw.last().unwrap();
+        let a = SnapAdjust { kind: shape.kind, base: shape.points.clone(), closed: shape.closed, pen0: nib::geometry::XY { x: last.x, y: last.y }, regular: shape.regular.unwrap_or(false) };
+        style.points = adjust_snapped_shape(&a, nib::geometry::XY { x: 330.0, y: 310.0 });
+        let commit = |w: f64| {
+            let mut m = json!({ "id": "s", "tool": "pen", "color": "#000", "width": w, "opacity": 1, "createdAt": 1, "isShape": true, "closed": shape.closed, "shapeKind": shape.kind, "n": style.points.len() });
+            m.as_object_mut().unwrap().retain(|_, v| !v.is_null());
+            let pts: Vec<f64> = style.points.iter().flat_map(|q| [q.x, q.y, q.pressure, q.t.unwrap_or(f64::NAN), q.alt.unwrap_or(f64::NAN), q.az.unwrap_or(f64::NAN)]).collect();
+            (m, pts)
+        };
+        let check = || call(|m, _| document_snap_check(m), json!({ "pageId": "p", "id": "s", "points": raw, "width": 2, "pen": [330.0, 310.0] }), &[]);
+        change("commit", json!([]), vec![(3, commit(width))]);
+        assert_eq!(check()["same"], json!(true), "{}", check());
+        // The page kept another width: the check names it.
+        change("commit", json!([[3, "s"]]), vec![(3, commit(width * 1.1))]);
+        let c = check();
+        assert_eq!(c["same"], json!(false));
+        assert!(c["diff"]["width"].is_object(), "{c}");
     }
 }
