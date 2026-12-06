@@ -96,7 +96,15 @@ replacement has shipped and matched it.
      matched by what they hold; `doccheck`: both modes, 11 pieces cut, 0 differing).
   4. Undo / redo and z-order in Rust; the page only saves what Rust changed. First in shadow
      (in): Rust keeps the history by the editor's rules from ordered edits and checks every undo
-     and redo against the page's own result; then Rust's result becomes the one applied.
+     and redo against the page's own result; then Rust's result becomes the one applied (in):
+     Rust's copy holds the whole note (its fields and pages too), each object the page hands over
+     carries the page's key for it, and undo / redo answer with what to apply, naming the page's
+     own objects; the editor applies Rust's answer when it is its own result object for object
+     (changes made while it waits follow it), else its own and Rust's copy is sent again
+     (`doccheck`: 34 of 34 applied, the longest wait 19 ms). Next: the page's own stacks go
+     (Rust's answer alone, the page keeping the objects Rust's history names), then tools whose
+     work Rust does (erasers, transforms) answer the same way, so the page applies Rust's changes
+     instead of making them.
   5. Shapes, the Draw tool, text placement, the laser; selection moves (crates/shapes). Selection
      moves in shadow (in): with `opennote_doc_check` each committed move, resize, stretch or turn
      is redone by Rust (`transform_selection`) on the page as it was before it and compared with
@@ -116,6 +124,10 @@ replacement has shipped and matched it.
      Draw curve's ends unlike the page) and the snap cache (curves' outlines and key points,
      crossings swept as the page sweeps them). The shape eraser makes every piece a polyline,
      as the page does (Rust had kept a cut line a line and an arrow an arrow).
+     The laser drawn by the shells (in): their native ink layer shows the trail and the dot (`d`
+     drawings, as the lasso), the page no longer paints an SVG with a glow filter each frame
+     (`--native --only pen`). Still from the page's events; the shells drawing it from their own
+     samples, with Rust mirroring it to the cast, is the step after.
 
 ### S3. Text in Rust
 

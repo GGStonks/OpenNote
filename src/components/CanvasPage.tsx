@@ -2376,28 +2376,62 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
 
   /**
    * The laser pointer (the dock's laser tool): a red dot where the pen is and a trail fading over
-   * `LASER_TRAIL_MS`, nothing saved; sent to the cast's viewers too (mirrorLaser). Drawn on an SVG
+   * `LASER_TRAIL_MS`, nothing saved; sent to the cast's viewers too (mirrorLaser). In the apps it
+   * is drawn by the shell's native ink layer (a `d` drawing a frame, as the lasso): WebKit no
+   * longer paints an SVG and its glow filter every frame while the pen points. Elsewhere on an SVG
    * of its own, changed in place each frame (no React render per move).
    */
   const LASER_TRAIL_MS = 300;
   const laserSvgRef = useRef<SVGSVGElement>(null);
-  const laser = useRef<{ pointerId: number; down: boolean; trail: { x: number; y: number; t: number }[]; raf: number } | null>(null);
+  const laser = useRef<{ pointerId: number; down: boolean; trail: { x: number; y: number; t: number }[]; raf: number; ink: NativeInk | null; tf: InkTransform | null } | null>(null);
+  /** The laser as the shell draws it: the trail, and the dot with its glow while the pen is down. */
+  const drawLaser = (ctx: CanvasRenderingContext2D, trail: readonly { x: number; y: number }[], down: boolean, k: number) => {
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    if (trail.length > 1) {
+      ctx.strokeStyle = 'rgba(239,68,68,0.45)';
+      ctx.lineWidth = 5 * k;
+      ctx.beginPath();
+      ctx.moveTo(trail[0].x, trail[0].y);
+      for (let i = 1; i < trail.length; i++) ctx.lineTo(trail[i].x, trail[i].y);
+      ctx.stroke();
+    }
+    const head = trail[trail.length - 1];
+    if (!down || !head) return;
+    // The page's drop shadow (4 px of rgba(239,68,68,0.9)), as a halo under the dot.
+    ctx.fillStyle = 'rgba(239,68,68,0.3)';
+    ctx.beginPath();
+    ctx.arc(head.x, head.y, 10 * k, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#ef4444';
+    ctx.beginPath();
+    ctx.arc(head.x, head.y, 7 * k, 0, Math.PI * 2);
+    ctx.fill();
+  };
   const paintLaser = () => {
     const L = laser.current, svg = laserSvgRef.current;
-    if (!L || !svg) return;
+    if (!L) return;
     const now = performance.now();
     L.trail = L.trail.filter((p) => now - p.t < LASER_TRAIL_MS || (L.down && p === L.trail[L.trail.length - 1]));
     const k = 1 / Math.max(0.3, zoomRef.current);
-    const [path, dot] = [svg.children[0] as SVGPathElement, svg.children[1] as SVGCircleElement];
-    path.setAttribute('d', L.trail.length > 1 ? 'M' + L.trail.map((p) => `${p.x},${p.y}`).join('L') : '');
-    path.setAttribute('stroke-width', String(5 * k));
     const head = L.trail[L.trail.length - 1];
-    dot.setAttribute('r', String(7 * k));
-    dot.setAttribute('cx', String(head?.x ?? 0));
-    dot.setAttribute('cy', String(head?.y ?? 0));
-    dot.style.opacity = L.down && head ? '1' : '0';
+    if (L.ink) {
+      L.tf ??= inkTransform();
+      if (L.trail.length) L.ink.drawing(record(L.tf, (ctx) => drawLaser(ctx, L.trail, L.down, k)), L.tf);
+    } else if (svg) {
+      const [path, dot] = [svg.children[0] as SVGPathElement, svg.children[1] as SVGCircleElement];
+      path.setAttribute('d', L.trail.length > 1 ? 'M' + L.trail.map((p) => `${p.x},${p.y}`).join('L') : '');
+      path.setAttribute('stroke-width', String(5 * k));
+      dot.setAttribute('r', String(7 * k));
+      dot.setAttribute('cx', String(head?.x ?? 0));
+      dot.setAttribute('cy', String(head?.y ?? 0));
+      dot.style.opacity = L.down && head ? '1' : '0';
+    }
     if (L.down || L.trail.length) L.raf = requestAnimationFrame(paintLaser);
-    else laser.current = null;
+    else {
+      L.ink?.cancel();
+      laser.current = null;
+    }
   };
   const laserAt = (e: React.PointerEvent<HTMLDivElement>, down: boolean) => {
     const L = laser.current;
@@ -2422,9 +2456,12 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
       } catch {
         /* ignore */
       }
-      if (laser.current) cancelAnimationFrame(laser.current.raf);
+      if (laser.current) {
+        cancelAnimationFrame(laser.current.raf);
+        laser.current.ink?.cancel();
+      }
       rectCache.current = null;
-      laser.current = { pointerId: e.pointerId, down: true, trail: [], raf: 0 };
+      laser.current = { pointerId: e.pointerId, down: true, trail: [], raf: 0, ink: NativeInk.available ? new NativeInk() : null, tf: null };
       laserAt(e, true);
       paintLaser();
       return;

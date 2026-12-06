@@ -2540,7 +2540,21 @@ if (ONLY.has('doccheck')) {
     }
     await page.keyboard.press('Escape');
   }
-  const steps = 15;
+  // The whole note in Rust's history (S2 step 4): a page bookmarked (the note's pages), the note
+  // renamed (its fields).
+  await page.click('[title="More actions"]');
+  await sleep(200);
+  await page.getByText('Bookmark Page').first().click();
+  await sleep(300);
+  // One input event (one commit), then the focus taken off the field (its own undo is the text's).
+  await page.evaluate(() => {
+    const el = document.querySelector('[aria-label="Note title"]');
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(el, 'Bench note renamed');
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+    el.blur();
+  });
+  await sleep(300);
+  const steps = 17;
   for (let i = 0; i < steps; i++) { await page.keyboard.press('Control+z'); await sleep(250); }
   for (let i = 0; i < steps; i++) { await page.keyboard.press('Control+Shift+z'); await sleep(250); }
   await sleep(600);
@@ -2549,11 +2563,18 @@ if (ONLY.has('doccheck')) {
   // of thousands of erased pieces brought back).
   const stb = await rust('documentStatus', framed({}));
   const st = JSON.parse(stb.subarray(4, 4 + stb.readUInt32LE(0)).toString());
-  // 3 strokes, 2 snapped, 4 drawn, the two erases, the move, the resize, the stretch, the turn:
-  // 15 steps, each undone and redone.
-  const histOk = !!box && !transformsMissing && st.checks === 30 && st.undo === 15 && st.differ === 0 && st.whole === st.checks && st.redo === 0 && !st.gesture;
-  console.log(`doccheck history: ${st.checks} undo / redo done by Rust and checked whole against the page (${st.whole} whole), ${st.differ} differing; ${st.undo} steps held, redo ${st.redo}${histOk ? '  ok' : '  FAIL'}`);
+  // 3 strokes, 2 snapped, 4 drawn, the two erases, the move, the resize, the stretch, the turn,
+  // the bookmark, the title: 17 steps, each undone and redone.
+  const histOk = !!box && !transformsMissing && st.checks === 2 * steps && st.undo === steps && st.differ === 0 && st.redo === 0 && !st.gesture;
+  console.log(`doccheck history: ${st.checks} undo / redo done by Rust and checked against the page (ids in order), ${st.differ} differing; ${st.undo} steps held, redo ${st.redo}${histOk ? '  ok' : '  FAIL'}`);
   if (!histOk) process.exitCode = 1;
+  // Each undo / redo's answer applied by the page to the note before it: the page's own result,
+  // object for object (the note's fields and pages too).
+  const exact = await page.evaluate(() => window.__opennoteDocExact ?? null);
+  const title = await page.locator('[aria-label="Note title"]').first().inputValue();
+  const exactOk = exact && exact.same === 2 * steps && exact.differ === 0 && exact.late === 0 && title === 'Bench note renamed';
+  console.log(`doccheck history exact: ${exact?.same} of Rust's answers applied (each the page's own result, object for object), ${exact?.differ} differing${exact?.last ? ` (${exact.last})` : ''}, ${exact?.late} late; longest wait ${exact?.ms} ms; title after redo "${title}"${exactOk ? '  ok' : '  FAIL'}`);
+  if (!exactOk) process.exitCode = 1;
   // The two eraser gestures, redone by Rust (crates/ink) from the page before each.
   const erases = crumbs.filter((c) => c.kind === 'doc-erase');
   const eraseOk = st.eraseChecks === 2 && st.eraseDiffer === 0;
@@ -5418,21 +5439,28 @@ if (process.argv.includes('--native') && ONLY.has('pen')) {
   await sleep(300);
   const after = await page.evaluate(() => document.querySelectorAll('[data-resize]').length);
   console.log(`nativeink a touch outside the selection: handles ${after}${after === 0 ? '' : '  FAIL'}`);
-  // The laser pointer: a red dot where the pen is, nothing saved.
+  // The laser pointer: a red dot where the pen is, nothing saved. In the apps the shell draws it
+  // (`d` drawings: the trail and the red dot), the page's SVG stays empty, and the shell's layer
+  // is cleared ('c') once the trail has faded after the lift.
   await page.click('[title^="Laser"]');
   const strokesBefore = await page.evaluate(() => document.querySelectorAll('[data-ink-key]').length);
+  const l0 = await page.evaluate(() => ({ d: (window.__inkDs ?? []).length, c: window.__inkMsgs.filter((m) => m === 'c').length }));
   await page.mouse.move(cx, cy);
   await page.mouse.down();
   for (let i = 1; i <= 10; i++) await page.mouse.move(cx + i * 6, cy + i * 2);
   await sleep(50);
-  const dot = await page.evaluate(() => {
+  const dot = await page.evaluate((l0) => {
     const c = document.querySelector('svg circle[fill="#ef4444"]');
-    return c ? { op: c.style.opacity, r: c.getAttribute('r') } : null;
-  });
+    const ds = (window.__inkDs ?? []).slice(l0.d);
+    const last = ds[ds.length - 1] ?? '';
+    return { svgOpacity: c ? c.style.opacity : null, drawings: ds.length, redDot: last.includes('F,239,68,68,1'), trail: last.includes('K,239,68,68') };
+  }, l0);
   await page.mouse.up();
   await sleep(500);
   const strokesAfter = await page.evaluate(() => document.querySelectorAll('[data-ink-key]').length);
-  const laserOk = dot && dot.op === '1' && strokesAfter === strokesBefore;
+  const cleared = await page.evaluate((l0) => window.__inkMsgs.filter((m) => m === 'c').length - l0.c, l0);
+  dot.cleared = cleared;
+  const laserOk = dot.drawings > 5 && dot.redDot && dot.trail && dot.svgOpacity !== '1' && cleared >= 1 && strokesAfter === strokesBefore;
   console.log(`nativeink laser: dot ${JSON.stringify(dot)}, strokes ${strokesBefore} -> ${strokesAfter}${laserOk ? '' : '  FAIL'}`);
 }
 await browser.close();

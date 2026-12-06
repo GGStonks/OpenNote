@@ -105,6 +105,12 @@ pub struct GestureSummary {
     /// `acquireSlow` near `drawn`; a single stall shows only in `acquireMax`.
     pub acquire_p50: f64,
     pub acquire_slow: u64,
+    /// The pen and the gesture (set by the service): ms from the pen's last lift to the gesture's
+    /// start (`penMs`, null when no pen has touched this run), and whether the pen's touch stopped
+    /// it (`penStopped`, `Viewport::pen`). A one-finger scroll starting soon after a lift and
+    /// stopped by the pen is a palm taken for a scroll.
+    pub pen_ms: Option<f64>,
+    pub pen_stopped: bool,
 }
 
 /// One gesture being recorded.
@@ -465,6 +471,8 @@ impl GestureRecorder {
             acquire_p50: (acquire.get(acquire.len() / 2).copied().unwrap_or(0.0) * 100.0).round()
                 / 100.0,
             acquire_slow: self.acquire_slow,
+            pen_ms: None,
+            pen_stopped: false,
             ms: r(t_ms - self.start),
             frames: gaps.len(),
             drawn: self.drawn,

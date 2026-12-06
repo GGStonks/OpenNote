@@ -216,6 +216,10 @@ struct View {
     /// The display link (shell): its interval and lead (ms); when the camera last changed.
     link: (f64, f64),
     moved_at: f64,
+    /// When the pen last lifted (clock_ms; None before any pen this run), and for the gesture
+    /// being recorded: ms from that lift to its start, and whether the pen stopped it.
+    pen_up_at: Option<f64>,
+    rec_pen: (Option<f64>, bool),
     /// The DOM's trail behind the newest camera (ms, smoothed) and the seq last seen shown.
     trail: f64,
     last_shown: Option<u64>,
@@ -264,6 +268,8 @@ fn with_view<R>(f: impl FnOnce(&mut View) -> R) -> R {
         trace: None,
         link: (0.0, 0.0),
         moved_at: f64::NEG_INFINITY,
+        pen_up_at: None,
+        rec_pen: (None, false),
         trail: f64::NAN,
         last_shown: None,
         drawn_cam: None,
@@ -345,8 +351,14 @@ pub fn touch(id: i64, phase: i32, x: f64, y: f64, t_ms: Option<f64>) -> bool {
 pub fn pen(down: bool) -> Option<String> {
     with_view(|v| {
         if !down {
+            if v.vp.pinned() {
+                v.pen_up_at = Some(clock_ms());
+            }
             v.vp.pen(false);
             return None;
+        }
+        if v.rec.is_some() {
+            v.rec_pen.1 = true;
         }
         v.queue.clear();
         v.held.clear();
@@ -660,6 +672,7 @@ pub(crate) fn draw_tick(t_ms: f64) -> Option<(f64, f64, f64)> {
                 v.vp.rebases,
                 v.hz,
             ));
+            v.rec_pen = (v.pen_up_at.map(|t| (clock_ms() - t).max(0.0).round()), false);
         }
         hist_push(
             v,
@@ -884,6 +897,7 @@ fn finish(v: &mut View, now_ms: f64) {
         );
         s.link_ms = (v.link.0 * 100.0).round() / 100.0;
         s.lead_ms = (v.link.1 * 100.0).round() / 100.0;
+        (s.pen_ms, s.pen_stopped) = v.rec_pen;
         v.last = Some(s.clone());
         v.unread.push_back(s);
         while v.unread.len() > 16 {
@@ -1524,11 +1538,13 @@ mod tests {
         reset();
         let mut l: Value = serde_json::from_str(&layout()).unwrap();
         l["layout"]["follow"] = json!(false);
+        // Stylus only: one finger scrolls (where a palm is taken for a scroll).
+        l["layout"]["single"] = json!(true);
         viewport_layout(&l.to_string()).unwrap();
         let t0 = clock_ms() - 800.0;
         let period = 1000.0 / 120.0;
         let mut k = 0;
-        let mut step = |k: usize, fingers: bool| {
+        let step = |k: usize, fingers: bool| {
             let t = t0 + k as f64 * period;
             if fingers {
                 let y = 700.0 - 0.6 * (k as f64 * period);
@@ -1563,10 +1579,34 @@ mod tests {
             (c.x, c.y, c.ez)
         });
         assert_eq!(after, shown);
+        // The pinch's record says the pen stopped it; no pen had lifted before it.
+        let rec = with_view(|v| v.last.clone()).expect("the pinch recorded");
+        assert!(rec.pen_stopped, "penStopped");
+        assert_eq!(rec.pen_ms, None);
         assert!(pen(false).is_none());
-        assert!(touch(3, 0, 300.0, 500.0, None), "a finger after the lift");
+        // A finger scrolling after the lift: its record says how soon after the lift it began.
+        let mut t = clock_ms();
+        assert!(touch(3, 0, 300.0, 500.0, Some(t)), "a finger after the lift");
+        for i in 1..=20 {
+            t += period;
+            touch(3, 1, 300.0, 500.0 - 4.0 * i as f64, Some(t));
+            draw_tick(t + period);
+        }
+        touch(3, 2, 300.0, 420.0, Some(t));
+        for _ in 0..2000 {
+            t += period;
+            draw_tick(t);
+            if !with_view(|v| v.vp.gesture() || v.vp.moving()) {
+                break;
+            }
+        }
+        draw_tick(t + period);
+        let rec = with_view(|v| v.last.clone()).expect("the scroll recorded");
+        assert_eq!(rec.fingers, 1);
+        assert!(!rec.pen_stopped);
+        let ms = rec.pen_ms.expect("penMs after a lift");
+        assert!((0.0..1000.0).contains(&ms), "penMs {ms}");
         // A pen at rest changes nothing and sends nothing.
-        touch(3, 2, 300.0, 500.0, None);
         assert!(pen(true).is_none());
         pen(false);
         reset();

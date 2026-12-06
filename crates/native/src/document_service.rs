@@ -25,7 +25,7 @@
 use model::{ImageBlock, LatexBlock, NotePage, Point, Stroke, TextBlock};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
@@ -80,15 +80,62 @@ impl DocStroke {
     }
 }
 
+/// An item as kept here, and the page's object it stands for: `v`, the page's key for that object
+/// (rustCore.ts `itemKey`; 0 when the page gave none), and the fields silent changes have set on
+/// this copy since (the editor patches its undo snapshots' copies: `{ ...object, ...fields }`).
+/// Undo and redo hand the page these (`result`), so it puts back its own objects, with every field
+/// they have, not objects made again from what Rust's types hold.
+#[derive(Clone, Debug)]
+struct K<T> {
+    v: u64,
+    item: T,
+    fields: Option<serde_json::Map<String, Value>>,
+}
+
+impl<T: PartialEq> PartialEq for K<T> {
+    fn eq(&self, o: &Self) -> bool {
+        self.item == o.item
+    }
+}
+
+impl<T> std::ops::Deref for K<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.item
+    }
+}
+
+impl<T> K<T> {
+    fn new(v: u64, x: T) -> Self {
+        K { v, item: x, fields: None }
+    }
+}
+
+/// An item as the page sends it: its fields and its object's key `v`.
+#[derive(Deserialize)]
+#[serde(bound = "T: DeserializeOwned")]
+struct Ved<T> {
+    #[serde(default)]
+    v: u64,
+    #[serde(flatten)]
+    item: T,
+}
+
+impl<T> From<Ved<T>> for K<T> {
+    fn from(w: Ved<T>) -> Self {
+        K::new(w.v, w.item)
+    }
+}
+
 /// A page as kept here.
 #[derive(Clone, Debug, PartialEq)]
 struct DocPage {
     id: String,
     page_number: usize,
-    strokes: Vec<DocStroke>,
-    latex: Vec<LatexBlock>,
-    text: Vec<TextBlock>,
-    image: Vec<ImageBlock>,
+    strokes: Vec<K<DocStroke>>,
+    latex: Vec<K<LatexBlock>>,
+    text: Vec<K<TextBlock>>,
+    image: Vec<K<ImageBlock>>,
 }
 
 impl DocPage {
@@ -97,10 +144,10 @@ impl DocPage {
         NotePage {
             id: self.id.clone(),
             page_number: self.page_number,
-            strokes: self.strokes.iter().filter(|s| s.may_meet(r)).map(DocStroke::stroke).collect(),
-            latex_blocks: self.latex.clone(),
-            text_blocks: Some(self.text.clone()),
-            image_blocks: Some(self.image.clone()),
+            strokes: self.strokes.iter().filter(|s| s.may_meet(r)).map(|s| s.stroke()).collect(),
+            latex_blocks: self.latex.iter().map(|x| x.item.clone()).collect(),
+            text_blocks: Some(self.text.iter().map(|x| x.item.clone()).collect()),
+            image_blocks: Some(self.image.iter().map(|x| x.item.clone()).collect()),
         }
     }
 }
@@ -111,6 +158,9 @@ struct StrokeMeta {
     #[serde(flatten)]
     s: Stroke,
     n: usize,
+    /// The page's key for the stroke object (`K::v`).
+    #[serde(default)]
+    v: u64,
 }
 
 /// A page as the page sends it (strokes without points).
@@ -123,11 +173,11 @@ struct PageMeta {
     #[serde(default)]
     strokes: Vec<StrokeMeta>,
     #[serde(default)]
-    latex_blocks: Vec<LatexBlock>,
+    latex_blocks: Vec<Ved<LatexBlock>>,
     #[serde(default)]
-    text_blocks: Option<Vec<TextBlock>>,
+    text_blocks: Option<Vec<Ved<TextBlock>>>,
     #[serde(default)]
-    image_blocks: Option<Vec<ImageBlock>>,
+    image_blocks: Option<Vec<Ved<ImageBlock>>>,
 }
 
 /// The call's data as f64s, taken in order by the strokes that come.
@@ -145,9 +195,9 @@ impl<'a> Points<'a> {
         Ok(chunk.chunks_exact(8).map(|b| f64::from_le_bytes(b.try_into().unwrap_or([0; 8]))).collect())
     }
 
-    fn stroke(&mut self, m: StrokeMeta) -> Result<DocStroke, String> {
+    fn stroke(&mut self, m: StrokeMeta) -> Result<K<DocStroke>, String> {
         let pts = self.take(m.n)?;
-        Ok(DocStroke::new(m.s, &pts))
+        Ok(K::new(m.v, DocStroke::new(m.s, &pts)))
     }
 
     fn page(&mut self, m: PageMeta) -> Result<DocPage, String> {
@@ -156,9 +206,9 @@ impl<'a> Points<'a> {
             id: m.id,
             page_number: m.page_number,
             strokes,
-            latex: m.latex_blocks,
-            text: m.text_blocks.unwrap_or_default(),
-            image: m.image_blocks.unwrap_or_default(),
+            latex: m.latex_blocks.into_iter().map(K::from).collect(),
+            text: m.text_blocks.unwrap_or_default().into_iter().map(K::from).collect(),
+            image: m.image_blocks.unwrap_or_default().into_iter().map(K::from).collect(),
         })
     }
 }
@@ -192,6 +242,17 @@ impl Item for TextBlock {
 impl Item for ImageBlock {
     fn id(&self) -> &str {
         &self.id
+    }
+}
+/// A page of the note (PageSheet), kept as the page has it.
+impl Item for Value {
+    fn id(&self) -> &str {
+        self.get("id").and_then(Value::as_str).unwrap_or("")
+    }
+}
+impl<T: Item> Item for K<T> {
+    fn id(&self) -> &str {
+        self.item.id()
     }
 }
 
@@ -253,14 +314,33 @@ trait Patchable: Sized {
     fn patched(&self, f: &serde_json::Map<String, serde_json::Value>) -> Option<Self>;
 }
 
-impl<T: Item + serde::Serialize + DeserializeOwned> Patchable for T {
-    fn patched(&self, f: &serde_json::Map<String, serde_json::Value>) -> Option<Self> {
-        let mut v = serde_json::to_value(self).ok()?;
-        let o = v.as_object_mut()?;
-        for (k, x) in f {
-            o.insert(k.clone(), x.clone());
+fn patched_json<T: serde::Serialize + DeserializeOwned>(x: &T, f: &serde_json::Map<String, Value>) -> Option<T> {
+    let mut v = serde_json::to_value(x).ok()?;
+    let o = v.as_object_mut()?;
+    for (k, x) in f {
+        o.insert(k.clone(), x.clone());
+    }
+    serde_json::from_value(v).ok()
+}
+
+macro_rules! patchable {
+    ($($t:ty),*) => {$(
+        impl Patchable for $t {
+            fn patched(&self, f: &serde_json::Map<String, Value>) -> Option<Self> {
+                patched_json(self, f)
+            }
         }
-        serde_json::from_value(v).ok()
+    )*};
+}
+patchable!(Stroke, LatexBlock, TextBlock, ImageBlock, Value);
+
+/// The copy patched, and the fields it was patched with kept for the page (`K::fields`).
+impl<T: Patchable> Patchable for K<T> {
+    fn patched(&self, f: &serde_json::Map<String, Value>) -> Option<Self> {
+        let item = self.item.patched(f)?;
+        let mut fields = self.fields.clone().unwrap_or_default();
+        fields.extend(f.iter().map(|(k, v)| (k.clone(), v.clone())));
+        Some(K { v: self.v, item, fields: Some(fields) })
     }
 }
 
@@ -271,8 +351,9 @@ impl Patchable for DocStroke {
     }
 }
 
-/// The fields a silent change set on each item it replaced in place (same id out and in).
-fn changed_fields<T: Item + serde::Serialize>(x: &Diff<T>) -> Option<Fields> {
+/// The fields a silent change set on each item it replaced in place (same id out and in); `json`
+/// gives an item's fields.
+fn changed_fields<T: Item>(x: &Diff<T>, json: impl Fn(&T) -> Option<Value>) -> Option<Fields> {
     let out: HashMap<&str, &T> = x.removed.iter().map(|(_, v)| (v.id(), v)).collect();
     let inn: HashSet<&str> = x.added.iter().map(|(_, v)| v.id()).collect();
     if out.len() != inn.len() || !inn.iter().all(|id| out.contains_key(id)) {
@@ -280,7 +361,7 @@ fn changed_fields<T: Item + serde::Serialize>(x: &Diff<T>) -> Option<Fields> {
     }
     let mut f = Fields::new();
     for (_, n) in &x.added {
-        let (Ok(serde_json::Value::Object(a)), Ok(serde_json::Value::Object(b))) = (serde_json::to_value(out[n.id()]), serde_json::to_value(n)) else {
+        let (Some(Value::Object(a)), Some(Value::Object(b))) = (json(out[n.id()]), json(n)) else {
             return None;
         };
         let mut m = serde_json::Map::new();
@@ -306,18 +387,61 @@ fn patch<T: Item + Patchable>(d: &mut Diff<T>, f: &Fields) {
     }
 }
 
-#[derive(Clone, Debug)]
+/// A note field's change: its name, its value before and after (None: absent).
+type NoteField = (String, Option<Value>, Option<Value>);
+
+/// One change: a page's four lists (`page` empty when none), the note's pages (sheets) and its
+/// fields.
+#[derive(Clone, Debug, Default)]
 struct Change {
     page: String,
-    strokes: Diff<DocStroke>,
-    latex: Diff<LatexBlock>,
-    text: Diff<TextBlock>,
-    image: Diff<ImageBlock>,
+    strokes: Diff<K<DocStroke>>,
+    latex: Diff<K<LatexBlock>>,
+    text: Diff<K<TextBlock>>,
+    image: Diff<K<ImageBlock>>,
+    sheets: Diff<K<Value>>,
+    note: Vec<NoteField>,
 }
 
 impl Change {
     fn is_empty(&self) -> bool {
-        self.strokes.is_empty() && self.latex.is_empty() && self.text.is_empty() && self.image.is_empty()
+        self.strokes.is_empty() && self.latex.is_empty() && self.text.is_empty() && self.image.is_empty() && self.sheets.is_empty() && self.note.is_empty()
+    }
+
+    /// The change as the page applies it (rustCore.ts `applyResult`): undone (`back`) or done
+    /// again. Each list's items out at their indices (with their ids, checked) and in at theirs,
+    /// as the page's objects (`v`) with the fields silent changes set since; the note's fields set
+    /// or taken away.
+    fn result(&self, back: bool) -> Value {
+        fn list<T: Item>(d: &Diff<K<T>>, back: bool) -> Value {
+            if d.is_empty() {
+                return Value::Null;
+            }
+            let (out, inn) = if back { (&d.added, &d.removed) } else { (&d.removed, &d.added) };
+            json!({
+                "remove": out.iter().map(|(i, x)| json!([i, x.id()])).collect::<Vec<_>>(),
+                "add": inn.iter().map(|(i, x)| json!([i, x.v, x.fields])).collect::<Vec<_>>(),
+            })
+        }
+        let mut set = serde_json::Map::new();
+        let mut unset = Vec::new();
+        for (k, before, after) in &self.note {
+            match if back { before } else { after } {
+                Some(v) => {
+                    set.insert(k.clone(), v.clone());
+                }
+                None => unset.push(k.clone()),
+            }
+        }
+        json!({
+            "page": self.page,
+            "strokes": list(&self.strokes, back),
+            "latexBlocks": list(&self.latex, back),
+            "textBlocks": list(&self.text, back),
+            "imageBlocks": list(&self.image, back),
+            "sheets": list(&self.sheets, back),
+            "note": if self.note.is_empty() { Value::Null } else { json!({ "set": set, "unset": unset }) },
+        })
     }
 }
 
@@ -327,6 +451,11 @@ type Step = Vec<Change>;
 #[derive(Default)]
 struct Doc {
     pages: HashMap<String, DocPage>,
+    /// The note's fields (all but its content pages and its sheets) and its pages (PageSheet), as
+    /// the page has them (`documentNote`); `has_note` once given.
+    note: serde_json::Map<String, Value>,
+    sheets: Vec<K<Value>>,
+    has_note: bool,
     undo: Vec<Step>,
     redo: Vec<Step>,
     /// A gesture's changes so far (begin .. end).
@@ -359,20 +488,32 @@ fn with_doc<R>(f: impl FnOnce(&mut Doc) -> R) -> R {
     f(g.get_or_insert_with(Doc::default))
 }
 
-fn list_mut(p: &mut DocPage) -> (&mut Vec<DocStroke>, &mut Vec<LatexBlock>, &mut Vec<TextBlock>, &mut Vec<ImageBlock>) {
+#[allow(clippy::type_complexity)]
+fn list_mut(p: &mut DocPage) -> (&mut Vec<K<DocStroke>>, &mut Vec<K<LatexBlock>>, &mut Vec<K<TextBlock>>, &mut Vec<K<ImageBlock>>) {
     (&mut p.strokes, &mut p.latex, &mut p.text, &mut p.image)
 }
 
 fn replay_change(d: &mut Doc, c: &Change, back: bool) -> Result<(), String> {
-    let p = d.pages.get_mut(&c.page).ok_or_else(|| format!("page {} not held", c.page))?;
-    let (s, l, t, i) = list_mut(p);
-    // All four or none: a failure leaves the page as it was.
-    let (mut s2, mut l2, mut t2, mut i2) = (s.clone(), l.clone(), t.clone(), i.clone());
-    replay(&mut s2, &c.strokes, back)?;
-    replay(&mut l2, &c.latex, back)?;
-    replay(&mut t2, &c.text, back)?;
-    replay(&mut i2, &c.image, back)?;
-    (*s, *l, *t, *i) = (s2, l2, t2, i2);
+    // All or none: a failure leaves the copy as it was.
+    let mut sheets = d.sheets.clone();
+    replay(&mut sheets, &c.sheets, back)?;
+    if !c.page.is_empty() {
+        let p = d.pages.get_mut(&c.page).ok_or_else(|| format!("page {} not held", c.page))?;
+        let (s, l, t, i) = list_mut(p);
+        let (mut s2, mut l2, mut t2, mut i2) = (s.clone(), l.clone(), t.clone(), i.clone());
+        replay(&mut s2, &c.strokes, back)?;
+        replay(&mut l2, &c.latex, back)?;
+        replay(&mut t2, &c.text, back)?;
+        replay(&mut i2, &c.image, back)?;
+        (*s, *l, *t, *i) = (s2, l2, t2, i2);
+    }
+    d.sheets = sheets;
+    for (k, before, after) in &c.note {
+        match if back { before } else { after } {
+            Some(v) => d.note.insert(k.clone(), v.clone()),
+            None => d.note.remove(k),
+        };
+    }
     Ok(())
 }
 
@@ -416,6 +557,7 @@ pub fn document_page(meta: &str, data: &[u8]) -> Result<(String, Vec<u8>), Strin
     with_doc(|d| {
         if r.only {
             d.pages.clear();
+            d.has_note = false;
         }
         d.pages.insert(page.id.clone(), page);
         d.last_step = false;
@@ -424,6 +566,30 @@ pub fn document_page(meta: &str, data: &[u8]) -> Result<(String, Vec<u8>), Strin
         d.gesture = None;
     });
     Ok((json!({ "strokes": n }).to_string(), Vec::new()))
+}
+
+#[derive(Deserialize)]
+struct NoteReq {
+    note: serde_json::Map<String, Value>,
+    #[serde(default)]
+    sheets: Vec<Ved<Value>>,
+}
+
+/// `documentNote`: the note's fields (all but its content pages and its sheets) and its pages
+/// (PageSheet, each with its object's key `v`), as they are now (on open, or when the copy lost
+/// track): the history is cleared.
+pub fn document_note(meta: &str) -> Result<(String, Vec<u8>), String> {
+    let r: NoteReq = serde_json::from_str(meta).map_err(|e| format!("documentNote: {e}"))?;
+    with_doc(|d| {
+        d.note = r.note;
+        d.sheets = r.sheets.into_iter().map(K::from).collect();
+        d.has_note = true;
+        d.last_step = false;
+        d.undo.clear();
+        d.redo.clear();
+        d.gesture = None;
+        Ok((json!({ "sheets": d.sheets.len() }).to_string(), Vec::new()))
+    })
 }
 
 /// One list's edit as the page sends it: `remove` [[index, id], …], `add` [[index, item], …].
@@ -441,9 +607,18 @@ struct ListEdit<T> {
 struct PageEdit {
     page_id: String,
     strokes: Option<ListEdit<StrokeMeta>>,
-    latex_blocks: Option<ListEdit<LatexBlock>>,
-    text_blocks: Option<ListEdit<TextBlock>>,
-    image_blocks: Option<ListEdit<ImageBlock>>,
+    latex_blocks: Option<ListEdit<Ved<LatexBlock>>>,
+    text_blocks: Option<ListEdit<Ved<TextBlock>>>,
+    image_blocks: Option<ListEdit<Ved<ImageBlock>>>,
+}
+
+/// The note's fields a change set (`set`, their new values) and took away (`unset`).
+#[derive(Deserialize, Default)]
+struct NoteEdit {
+    #[serde(default)]
+    set: serde_json::Map<String, Value>,
+    #[serde(default)]
+    unset: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -459,6 +634,9 @@ struct ChangeReq {
     /// `end`: whether the editor made the gesture an undo step (it changed the document, also
     /// where no page held here changed).
     push: Option<bool>,
+    /// The note's pages (sheets) and fields, edited.
+    sheets: Option<ListEdit<Ved<Value>>>,
+    note: Option<NoteEdit>,
 }
 
 fn edit_page(d: &mut Doc, e: PageEdit, pts: &mut Points) -> Result<Change, String> {
@@ -471,20 +649,47 @@ fn edit_page(d: &mut Doc, e: PageEdit, pts: &mut Points) -> Result<Change, Strin
     let (s, l, t, i) = list_mut(p);
     let (mut s2, mut l2, mut t2, mut i2) = (s.clone(), l.clone(), t.clone(), i.clone());
     let strokes = apply_list(&mut s2, &remove, &add)?;
-    let latex = match &e.latex_blocks {
-        Some(x) => apply_list(&mut l2, &x.remove, &x.add)?,
-        None => Diff::default(),
-    };
-    let text = match &e.text_blocks {
-        Some(x) => apply_list(&mut t2, &x.remove, &x.add)?,
-        None => Diff::default(),
-    };
-    let image = match &e.image_blocks {
-        Some(x) => apply_list(&mut i2, &x.remove, &x.add)?,
-        None => Diff::default(),
-    };
+    let latex = edit_list(&mut l2, e.latex_blocks)?;
+    let text = edit_list(&mut t2, e.text_blocks)?;
+    let image = edit_list(&mut i2, e.image_blocks)?;
     (*s, *l, *t, *i) = (s2, l2, t2, i2);
-    Ok(Change { page: e.page_id.clone(), strokes, latex, text, image })
+    Ok(Change { page: e.page_id.clone(), strokes, latex, text, image, ..Default::default() })
+}
+
+/// A list's edit as the page sent it, made on `v` (nothing when none came).
+fn edit_list<T: Item>(v: &mut Vec<K<T>>, e: Option<ListEdit<Ved<T>>>) -> Result<Diff<K<T>>, String> {
+    match e {
+        Some(x) => {
+            let add: Vec<(usize, K<T>)> = x.add.into_iter().map(|(i, w)| (i, K::from(w))).collect();
+            apply_list(v, &x.remove, &add)
+        }
+        None => Ok(Diff::default()),
+    }
+}
+
+/// The note's pages and fields edited (an empty change when neither came).
+fn edit_note(d: &mut Doc, sheets: Option<ListEdit<Ved<Value>>>, note: Option<NoteEdit>) -> Result<Change, String> {
+    if sheets.is_none() && note.is_none() {
+        return Ok(Change::default());
+    }
+    if !d.has_note {
+        return Err("note not held".into());
+    }
+    let mut list = d.sheets.clone();
+    let sheets = edit_list(&mut list, sheets)?;
+    d.sheets = list;
+    let mut fields = Vec::new();
+    let n = note.unwrap_or_default();
+    for (k, v) in n.set {
+        let before = d.note.insert(k.clone(), v.clone());
+        fields.push((k, before, Some(v)));
+    }
+    for k in n.unset {
+        if let Some(before) = d.note.remove(&k) {
+            fields.push((k, Some(before), None));
+        }
+    }
+    Ok(Change { sheets, note: fields, ..Default::default() })
 }
 
 /// Items a silent change replaced in place, patched into the undo steps and the open gesture (the
@@ -493,14 +698,22 @@ fn edit_page(d: &mut Doc, e: PageEdit, pts: &mut Points) -> Result<Change, Strin
 fn patch_history(d: &mut Doc, c: &Change) -> bool {
     // A stroke's fields (its points kept: a stroke with other points is a new stroke).
     let strokes = {
-        let as_meta = |x: &Diff<DocStroke>| Diff {
+        let as_meta = |x: &Diff<K<DocStroke>>| Diff {
             removed: x.removed.iter().map(|(i, s)| (*i, s.meta.clone())).collect(),
             added: x.added.iter().map(|(i, s)| (*i, s.meta.clone())).collect(),
         };
         let same_points = c.strokes.added.iter().all(|(_, n)| c.strokes.removed.iter().any(|(_, o)| o.meta.id == n.meta.id && o.pts == n.pts));
-        changed_fields(&as_meta(&c.strokes)).filter(|_| same_points)
+        changed_fields(&as_meta(&c.strokes), |m| serde_json::to_value(m).ok()).filter(|_| same_points)
     };
-    let (Some(s), Some(l), Some(t), Some(i)) = (strokes, changed_fields(&c.latex), changed_fields(&c.text), changed_fields(&c.image)) else {
+    if !c.sheets.is_empty() || !c.note.is_empty() {
+        return false;
+    }
+    let (Some(s), Some(l), Some(t), Some(i)) = (
+        strokes,
+        changed_fields(&c.latex, |k| serde_json::to_value(&k.item).ok()),
+        changed_fields(&c.text, |k| serde_json::to_value(&k.item).ok()),
+        changed_fields(&c.image, |k| serde_json::to_value(&k.item).ok()),
+    ) else {
         return false;
     };
     for step in d.undo.iter_mut().chain(d.gesture.iter_mut()) {
@@ -512,6 +725,103 @@ fn patch_history(d: &mut Doc, c: &Change) -> bool {
         }
     }
     true
+}
+
+/// The same object of the page's: its key (or, without one, what it holds), its id and the fields
+/// silent changes set on it.
+fn same_object<T: Item>(a: &K<T>, b: &K<T>) -> bool {
+    a.id() == b.id() && a.v == b.v && (a.v != 0 || a.item == b.item) && a.fields == b.fields
+}
+
+/// The edit from `a` to `b`: objects not in `b` out, objects not in `a` in; kept objects that
+/// changed order are taken out and put back (those off the longest run still in order), as the
+/// page's listEdit makes them.
+fn net_diff<T: Item>(a: &[K<T>], b: &[K<T>]) -> Diff<K<T>> {
+    let mut by_id: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (i, x) in a.iter().enumerate() {
+        by_id.entry(x.id()).or_default().push(i);
+    }
+    let mut used = vec![false; a.len()];
+    let mut kept: Vec<(usize, usize)> = Vec::new();
+    for (j, y) in b.iter().enumerate() {
+        if let Some(c) = by_id.get(y.id()) {
+            if let Some(&i) = c.iter().find(|&&i| !used[i] && same_object(&a[i], y)) {
+                used[i] = true;
+                kept.push((i, j));
+            }
+        }
+    }
+    // A longest increasing run of the kept objects' places in `a`, in `b`'s order.
+    let mut tails: Vec<usize> = Vec::new();
+    let mut prev = vec![usize::MAX; kept.len()];
+    for k in 0..kept.len() {
+        let x = kept[k].0;
+        let at = tails.partition_point(|&t| kept[t].0 < x);
+        prev[k] = if at > 0 { tails[at - 1] } else { usize::MAX };
+        if at == tails.len() {
+            tails.push(k);
+        } else {
+            tails[at] = k;
+        }
+    }
+    let (mut stay_a, mut stay_b) = (vec![false; a.len()], vec![false; b.len()]);
+    let mut k = tails.last().copied().unwrap_or(usize::MAX);
+    while k != usize::MAX {
+        stay_a[kept[k].0] = true;
+        stay_b[kept[k].1] = true;
+        k = prev[k];
+    }
+    Diff {
+        removed: a.iter().enumerate().filter(|(i, _)| !stay_a[*i]).map(|(i, x)| (i, x.clone())).collect(),
+        added: b.iter().enumerate().filter(|(j, _)| !stay_b[*j]).map(|(j, x)| (j, x.clone())).collect(),
+    }
+}
+
+/// A gesture's changes as one per page and one for the note, from before it to after it: the
+/// objects its previews made and took away again in between are not in it (undo puts back only
+/// what the page had before or after: the page's own objects).
+fn net(d: &Doc, changes: Step) -> Result<Step, String> {
+    let mut out = Vec::new();
+    let mut pages: Vec<&str> = Vec::new();
+    for c in &changes {
+        if !c.page.is_empty() && !pages.contains(&c.page.as_str()) {
+            pages.push(&c.page);
+        }
+    }
+    for id in pages {
+        let after = d.pages.get(id).ok_or_else(|| format!("page {id} not held"))?;
+        let mut before = after.clone();
+        for c in changes.iter().rev().filter(|c| c.page == id) {
+            let (s, l, t, i) = list_mut(&mut before);
+            replay(s, &c.strokes, true)?;
+            replay(l, &c.latex, true)?;
+            replay(t, &c.text, true)?;
+            replay(i, &c.image, true)?;
+        }
+        out.push(Change {
+            page: id.to_string(),
+            strokes: net_diff(&before.strokes, &after.strokes),
+            latex: net_diff(&before.latex, &after.latex),
+            text: net_diff(&before.text, &after.text),
+            image: net_diff(&before.image, &after.image),
+            ..Default::default()
+        });
+    }
+    let mut sheets = d.sheets.clone();
+    let mut note: Vec<NoteField> = Vec::new();
+    for c in changes.iter().rev() {
+        replay(&mut sheets, &c.sheets, true)?;
+        for (k, before, after) in c.note.iter().rev() {
+            match note.iter_mut().find(|f| &f.0 == k) {
+                Some(f) => f.1 = before.clone(),
+                None => note.push((k.clone(), before.clone(), after.clone())),
+            }
+        }
+    }
+    note.retain(|f| f.1 != f.2);
+    out.push(Change { sheets: net_diff(&sheets, &d.sheets), note, ..Default::default() });
+    out.retain(|c| !c.is_empty());
+    Ok(out)
 }
 
 fn push_undo(d: &mut Doc, step: Step) {
@@ -542,7 +852,14 @@ pub fn document_change(meta: &str, data: &[u8]) -> Result<(String, Vec<u8>), Str
             "end" => {
                 if let Some(g) = d.gesture.take() {
                     if r.push.unwrap_or_else(|| g.iter().any(|c| !c.is_empty())) {
-                        push_undo(d, g);
+                        match net(d, g) {
+                            Ok(step) => push_undo(d, step),
+                            Err(err) => {
+                                d.undo.clear();
+                                d.redo.clear();
+                                return json!({ "historyReset": true, "error": err });
+                            }
+                        }
                     }
                 }
                 return json!({});
@@ -551,12 +868,15 @@ pub fn document_change(meta: &str, data: &[u8]) -> Result<(String, Vec<u8>), Str
                 let back = r.kind == "undo";
                 let step = if back { d.undo.pop() } else { d.redo.pop() };
                 let mut ok = step.is_some();
+                // What the page applies to have Rust's result: the step's changes in the order
+                // they are made again (taken back last first).
+                let mut result = Vec::new();
                 if let Some(step) = step {
-                    let res: Result<(), String> = if back {
-                        step.iter().rev().try_for_each(|c| replay_change(d, c, true))
-                    } else {
-                        step.iter().try_for_each(|c| replay_change(d, c, false))
-                    };
+                    let order: Vec<&Change> = if back { step.iter().rev().collect() } else { step.iter().collect() };
+                    let res: Result<(), String> = order.iter().try_for_each(|c| {
+                        result.push(c.result(back));
+                        replay_change(d, c, back)
+                    });
                     ok &= res.is_ok();
                     if back {
                         d.redo.push(step);
@@ -579,12 +899,13 @@ pub fn document_change(meta: &str, data: &[u8]) -> Result<(String, Vec<u8>), Str
                 if !ok {
                     d.differ += 1;
                     d.pages.clear();
+                    d.has_note = false;
                     d.undo.clear();
                     d.redo.clear();
                     d.gesture = None;
                     return json!({ "same": false, "missing": true, "checks": d.checks, "differ": d.differ });
                 }
-                return json!({ "same": true, "checks": d.checks, "differ": d.differ });
+                return json!({ "same": true, "checks": d.checks, "differ": d.differ, "result": result });
             }
             _ => {}
         }
@@ -603,6 +924,17 @@ pub fn document_change(meta: &str, data: &[u8]) -> Result<(String, Vec<u8>), Str
                 }
             }
         }
+        match edit_note(d, r.sheets, r.note) {
+            Ok(c) if !c.is_empty() => changes.push(c),
+            Ok(_) => {}
+            Err(err) => {
+                d.has_note = false;
+                d.undo.clear();
+                d.redo.clear();
+                d.gesture = None;
+                return json!({ "missing": true, "note": true, "error": err });
+            }
+        }
         match r.kind.as_str() {
             // Inside a gesture a commit is part of it, as in the editor; outside, a step of its own
             // even when no page held here changed (the editor makes one for every commit).
@@ -613,6 +945,14 @@ pub fn document_change(meta: &str, data: &[u8]) -> Result<(String, Vec<u8>), Str
                 }
             }
             "cancel" => d.gesture = None,
+            // A change of the whole note no undo step holds (the editor's `silent`: the blank
+            // page added after writing reached the last one). The editor's undo puts back the
+            // snapshot taken before the newest step, so it goes with that step.
+            "silentDoc" => {
+                if let Some(top) = d.undo.last_mut() {
+                    top.extend(changes);
+                }
+            }
             "silent" => {
                 if !changes.iter().all(|c| patch_history(d, c)) {
                     d.undo.clear();
@@ -671,7 +1011,7 @@ pub fn document_select(meta: &str) -> Result<(String, Vec<u8>), String> {
 /// A text box of Rust's copy (`page`, its id): what the canvas draws it from
 /// (`textPicture`).
 pub fn text_block(page: &str, id: &str) -> Option<TextBlock> {
-    with_doc(|d| d.pages.get(page)?.text.iter().find(|t| t.id == id).cloned())
+    with_doc(|d| d.pages.get(page)?.text.iter().find(|t| t.id == id).map(|t| t.item.clone()))
 }
 
 /// The eraser gesture to redo (`documentEraseCheck`): its tool's mode (`partial`: the precision
@@ -789,8 +1129,8 @@ pub fn document_erase_check(meta: &str) -> Result<(String, Vec<u8>), String> {
     let r: EraseReq = serde_json::from_str(meta).map_err(|e| format!("documentEraseCheck: {e}"))?;
     with_doc(|d| {
         let (p, before) = before_last(d, &r.page_id)?;
-        let page: Vec<Stroke> = p.strokes.iter().map(DocStroke::stroke).collect();
-        let rust = erase(before.strokes.iter().map(DocStroke::stroke).collect(), &r);
+        let page: Vec<Stroke> = p.strokes.iter().map(|s| s.stroke()).collect();
+        let rust = erase(before.strokes.iter().map(|s| s.stroke()).collect(), &r);
         let diff = first_difference(&rust, &page);
         d.erase_checks += 1;
         d.erase_differ += u64::from(diff.is_some());
@@ -975,7 +1315,7 @@ pub fn document_snap_check(meta: &str) -> Result<(String, Vec<u8>), String> {
 pub fn document_status(_meta: &str) -> Result<(String, Vec<u8>), String> {
     let out = with_doc(|d| {
         let pages: HashMap<&str, String> = d.pages.iter().map(|(k, p)| (k.as_str(), digest(p))).collect();
-        json!({ "pages": pages, "undo": d.undo.len(), "redo": d.redo.len(), "gesture": d.gesture.is_some(), "checks": d.checks, "differ": d.differ, "whole": d.whole, "eraseChecks": d.erase_checks, "eraseDiffer": d.erase_differ, "transformChecks": d.transform_checks, "transformDiffer": d.transform_differ, "snapChecks": d.snap_checks, "snapDiffer": d.snap_differ, "drawChecks": d.draw_checks, "drawDiffer": d.draw_differ })
+        json!({ "pages": pages, "note": d.has_note, "sheets": d.sheets.len(), "undo": d.undo.len(), "redo": d.redo.len(), "gesture": d.gesture.is_some(), "checks": d.checks, "differ": d.differ, "whole": d.whole, "eraseChecks": d.erase_checks, "eraseDiffer": d.erase_differ, "transformChecks": d.transform_checks, "transformDiffer": d.transform_differ, "snapChecks": d.snap_checks, "snapDiffer": d.snap_differ, "drawChecks": d.draw_checks, "drawDiffer": d.draw_differ })
     });
     Ok((out.to_string(), Vec::new()))
 }
@@ -1089,7 +1429,7 @@ mod tests {
         let full = json!([{ "id": "p", "pageNumber": 1, "strokes": want.iter().map(|(m, _)| m.clone()).collect::<Vec<_>>(), "latexBlocks": [], "textBlocks": [], "imageBlocks": [] }]);
         let dg = with_doc(|d| {
             let mut p = d.pages["p"].clone();
-            p.strokes = want.iter().map(|(m, q)| DocStroke::new(serde_json::from_value::<StrokeMeta>(m.clone()).unwrap().s, q)).collect();
+            p.strokes = want.iter().map(|(m, q)| K::new(0, DocStroke::new(serde_json::from_value::<StrokeMeta>(m.clone()).unwrap().s, q))).collect();
             digest(&p)
         });
         let r = call(document_change, json!({ "kind": "undo", "digest": { "p": dg }, "full": full }), &pts);
@@ -1131,6 +1471,91 @@ mod tests {
         // A silent change that adds an item cannot be patched in: the history goes.
         let r = change("silent", json!([]), vec![(0, stroke("t", 0.0, 0.0))]);
         assert_eq!(r["historyReset"], json!(true));
+    }
+
+    /// The whole note in the copy and its history: its fields and its pages (sheets) beside the
+    /// content; undo and redo answer with what the page applies to have their result, the page's
+    /// own objects named by their keys (`v`) and the fields silent changes set on them since; the
+    /// blank page the editor adds after a commit (`silentDoc`) goes with that commit's step.
+    #[test]
+    fn undo_and_redo_answer_with_the_page_objects_and_cover_the_whole_note() {
+        let _g = lock();
+        let f = |x: f64, w: f64, v: u64| json!({ "id": "f", "x": x, "y": 0, "width": w, "height": 10, "latexCode": "x", "createdAt": 1, "v": v });
+        setup(vec![], json!({ "latexBlocks": [f(0.0, 10.0, 21)] }));
+        document_note(&json!({ "note": { "title": "T", "paperStyle": "lined" }, "sheets": [{ "id": "s1", "v": 11 }, { "id": "s2", "v": 12 }] }).to_string()).unwrap();
+        // A commit: the formula moved, the title changed, a page added.
+        call(
+            document_change,
+            json!({ "kind": "commit", "pages": [{ "pageId": "p", "latexBlocks": { "remove": [[0, "f"]], "add": [[0, f(50.0, 10.0, 22)]] } }],
+                    "note": { "set": { "title": "U" } }, "sheets": { "remove": [], "add": [[2, { "id": "s3", "v": 13 }]] } }),
+            &[],
+        );
+        // The formula measured (silent: patched into the step), a blank page after it (silentDoc).
+        let mut measured = f(50.0, 42.0, 23);
+        measured["height"] = json!(17);
+        let r = call(document_change, json!({ "kind": "silent", "pages": [{ "pageId": "p", "latexBlocks": { "remove": [[0, "f"]], "add": [[0, measured]] } }] }), &[]);
+        assert!(r.get("historyReset").is_none(), "{r}");
+        call(document_change, json!({ "kind": "silentDoc", "sheets": { "remove": [], "add": [[3, { "id": "s4", "v": 14 }]] } }), &[]);
+        assert_eq!(status()["sheets"], json!(4));
+        let r = kind("undo");
+        assert_eq!(r["same"], json!(true), "{r}");
+        let res = r["result"].as_array().unwrap();
+        // Last made first: the blank page, then the note's change, then the page's.
+        assert_eq!(res[0]["sheets"], json!({ "remove": [[3, "s4"]], "add": [] }));
+        assert_eq!(res[1]["sheets"], json!({ "remove": [[2, "s3"]], "add": [] }));
+        assert_eq!(res[1]["note"], json!({ "set": { "title": "T" }, "unset": [] }));
+        assert_eq!(res[2]["page"], json!("p"));
+        assert_eq!(res[2]["latexBlocks"], json!({ "remove": [[0, "f"]], "add": [[0, 21, { "width": 42.0, "height": 17.0 }]] }));
+        with_doc(|d| {
+            assert_eq!((d.note["title"].clone(), d.sheets.len(), d.pages["p"].latex[0].x, d.pages["p"].latex[0].width), (json!("T"), 2, 0.0, 42.0));
+        });
+        let r = kind("redo");
+        let res = r["result"].as_array().unwrap();
+        assert_eq!(res[0]["latexBlocks"]["add"], json!([[0, 22, { "width": 42.0, "height": 17.0 }]]));
+        assert_eq!(res[1]["note"]["set"], json!({ "title": "U" }));
+        assert_eq!(res[2]["sheets"]["add"], json!([[3, 14, null]]));
+        // A note edit before the note was given: the page must send it whole.
+        setup(vec![], json!({}));
+        let r = call(document_change, json!({ "kind": "commit", "note": { "set": { "title": "V" } } }), &[]);
+        assert_eq!((r["missing"].clone(), r["note"].clone()), (json!(true), json!(true)));
+    }
+
+    /// A gesture's step holds only what was there before it and after it: pieces a precision
+    /// eraser's previews cut and cut again in between are not in it (the page no longer has them
+    /// to put back), and undo answers with the objects from before.
+    #[test]
+    fn a_gesture_step_leaves_out_what_its_previews_made_and_took_away() {
+        let _g = lock();
+        let keyed = |id: &str, y: f64, v: u64| {
+            let (mut m, p) = stroke(id, 10.0, y);
+            m["v"] = json!(v);
+            (m, p)
+        };
+        setup(vec![keyed("a", 10.0, 1), keyed("b", 200.0, 2)], json!({}));
+        kind("begin");
+        // a cut in two, then the first piece cut again.
+        change("preview", json!([[0, "a"]]), vec![(0, keyed("p1", 10.0, 10)), (1, keyed("p2", 12.0, 11))]);
+        change("preview", json!([[0, "p1"]]), vec![(0, keyed("p3", 10.0, 12))]);
+        kind("end");
+        with_doc(|d| {
+            let step = d.undo.last().unwrap();
+            assert_eq!(step.len(), 1);
+            let ids = |x: &Vec<(usize, K<DocStroke>)>| x.iter().map(|(i, s)| (*i, s.v)).collect::<Vec<_>>();
+            assert_eq!((ids(&step[0].strokes.removed), ids(&step[0].strokes.added)), (vec![(0, 1)], vec![(0, 12), (1, 11)]));
+        });
+        let r = kind("undo");
+        assert_eq!(r["result"][0]["strokes"], json!({ "remove": [[0, "p3"], [1, "p2"]], "add": [[0, 1, null]] }));
+        assert_eq!(ids(), ["a", "b"]);
+        // Kept objects that changed order (a z-order change): out and back in, the rest kept.
+        kind("redo");
+        assert_eq!(ids(), ["p3", "p2", "b"]);
+        kind("begin");
+        change("preview", json!([[2, "b"]]), vec![(0, keyed("b", 200.0, 2))]);
+        kind("end");
+        with_doc(|d| {
+            let st = &d.undo.last().unwrap()[0].strokes;
+            assert_eq!((st.removed.len(), st.added.len(), st.added[0].0), (1, 1, 0));
+        });
     }
 
     /// A text box of the copy drawn as the canvas's picture (`textPicture`): its ink inside the

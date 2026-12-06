@@ -1,12 +1,17 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { NoteDocument, NotePage } from '../types';
 import { saveNote } from '../storage/db';
-import { documentMirror } from '../services/rustCore';
+import { documentHistory, documentMirror, inheritItemKey, setDocumentSource } from '../services/rustCore';
 
 /**
  * Note editing state: immutable document + undo/redo with structural sharing (no JSON deep
  * copies), gesture transactions (a whole drag/erase = one undo step, no history entry or DB write
  * per pointermove) and debounced autosave that is flushed when the app goes to background.
+ *
+ * Where Rust holds the whole note (the native canvas: services/rustCore.ts), undo and redo are
+ * Rust's (docs/native-editor.md S2 step 4): the editor applies the note Rust's answer makes, a few
+ * ms later, when it is the editor's own result object for object, else its own (and Rust's copy is
+ * sent whole again). Changes made while an answer is awaited wait for it and follow in order.
  */
 
 const HISTORY_LIMIT = 200;
@@ -59,6 +64,24 @@ export interface NoteEditor {
   flush: () => Promise<void>;
 }
 
+/**
+ * `mapPage` for a snapshot the editor patches (silentPage): each item the updater replaced answers
+ * to the key of the one it was made from (Rust's copy names the objects undo puts back by key).
+ */
+function patchSnapshot(d: NoteDocument, pageId: string, updater: PageUpdater): NoteDocument {
+  const next = mapPage(d, pageId, updater);
+  if (next === d) return d;
+  const before = d.pages.find((p) => p.id === pageId), after = next.pages.find((p) => p.id === pageId);
+  if (before && after && before !== after) {
+    for (const k of ['strokes', 'latexBlocks', 'textBlocks', 'imageBlocks'] as const) {
+      const a = before[k] ?? [], b = after[k] ?? [];
+      if (a === b || a.length !== b.length) continue;
+      for (let i = 0; i < a.length; i++) if (a[i] !== b[i] && a[i].id === b[i].id) inheritItemKey(b[i], a[i]);
+    }
+  }
+  return next;
+}
+
 function mapPage(d: NoteDocument, pageId: string, updater: PageUpdater): NoteDocument {
   let changed = false;
   const pages = d.pages.map((p) => {
@@ -89,6 +112,22 @@ export function useNoteEditor(initial: NoteDocument, onSaved: (d: NoteDocument) 
   isBusyRef.current = isBusy;
   const changeKind = useRef<ChangeKind>('silent');
   const lastChange = useCallback(() => changeKind.current, []);
+  /** An undo / redo awaiting Rust's answer, and the changes made meanwhile (run after it, in order). */
+  const awaiting = useRef(false);
+  const held = useRef<(() => void)[]>([]);
+  const whenFree = useCallback((f: () => void) => {
+    if (awaiting.current) held.current.push(f);
+    else f();
+  }, []);
+  const drain = useCallback(() => {
+    while (held.current.length && !awaiting.current) held.current.shift()!();
+  }, []);
+  // Rust's copy of the note reads its fields and pages (sheets) from here when it starts.
+  useEffect(() => {
+    const get = () => docRef.current;
+    setDocumentSource(get);
+    return () => setDocumentSource(null);
+  }, []);
 
   const flush = useCallback(async () => {
     if (saveTimer.current) {
@@ -139,7 +178,7 @@ export function useNoteEditor(initial: NoteDocument, onSaved: (d: NoteDocument) 
   };
 
   const commit = useCallback(
-    (updater: (d: NoteDocument) => NoteDocument) => {
+    (updater: (d: NoteDocument) => NoteDocument) => whenFree(() => {
       const prev = docRef.current;
       const next = updater(prev);
       if (next === prev) return;
@@ -149,30 +188,30 @@ export function useNoteEditor(initial: NoteDocument, onSaved: (d: NoteDocument) 
       // Rust's copy of the note and its history follow every change (services/rustCore.ts).
       documentMirror('commit', next);
       scheduleSave();
-    },
-    [scheduleSave, setDoc]
+    }),
+    [scheduleSave, setDoc, whenFree]
   );
 
   const commitPage = useCallback((pageId: string, updater: PageUpdater) => commit((d) => mapPage(d, pageId, updater)), [commit]);
 
-  const beginGesture = useCallback(() => {
+  const beginGesture = useCallback(() => whenFree(() => {
     if (gestureBase.current) return;
     gestureBase.current = docRef.current;
     documentMirror('begin');
-  }, []);
+  }), [whenFree]);
 
   const previewPage = useCallback(
-    (pageId: string, updater: PageUpdater) => {
+    (pageId: string, updater: PageUpdater) => whenFree(() => {
       const next = mapPage(docRef.current, pageId, updater);
       if (next === docRef.current) return;
       changeKind.current = 'gesture';
       setDoc(next);
       documentMirror('preview', next);
-    },
-    [setDoc]
+    }),
+    [setDoc, whenFree]
   );
 
-  const endGesture = useCallback(() => {
+  const endGesture = useCallback(() => whenFree(() => {
     const base = gestureBase.current;
     gestureBase.current = null;
     if (base) documentMirror('end', undefined, base !== docRef.current);
@@ -180,9 +219,9 @@ export function useNoteEditor(initial: NoteDocument, onSaved: (d: NoteDocument) 
       pushUndo(base);
       scheduleSave();
     }
-  }, [scheduleSave]);
+  }), [scheduleSave, whenFree]);
 
-  const cancelGesture = useCallback(() => {
+  const cancelGesture = useCallback(() => whenFree(() => {
     const base = gestureBase.current;
     gestureBase.current = null;
     if (base && base !== docRef.current) {
@@ -190,57 +229,83 @@ export function useNoteEditor(initial: NoteDocument, onSaved: (d: NoteDocument) 
       setDoc(base);
     }
     if (base) documentMirror('cancel', base);
-  }, [setDoc]);
+  }), [setDoc, whenFree]);
 
   const silentPage = useCallback(
-    (pageId: string, updater: PageUpdater) => {
+    (pageId: string, updater: PageUpdater) => whenFree(() => {
       const next = mapPage(docRef.current, pageId, updater);
       if (next === docRef.current) return;
       // Keep the cache in history snapshots too, so undo does not throw it away.
-      const patch = (d: NoteDocument) => mapPage(d, pageId, updater);
+      const patch = (d: NoteDocument) => patchSnapshot(d, pageId, updater);
       undoStack.current = undoStack.current.map((d) => (d.pages.some((p) => p.id === pageId) ? patch(d) : d));
       if (gestureBase.current) gestureBase.current = patch(gestureBase.current);
       changeKind.current = 'silent';
       setDoc(next);
       documentMirror('silent', next);
       scheduleSave();
-    },
-    [scheduleSave, setDoc]
+    }),
+    [scheduleSave, setDoc, whenFree]
   );
 
   const silent = useCallback(
-    (updater: (d: NoteDocument) => NoteDocument) => {
+    (updater: (d: NoteDocument) => NoteDocument) => whenFree(() => {
       const next = updater(docRef.current);
       if (next === docRef.current) return;
       changeKind.current = 'silent';
       setDoc(next);
-      documentMirror('silent', next);
+      documentMirror('silentDoc', next);
       scheduleSave();
-    },
-    [scheduleSave, setDoc]
+    }),
+    [scheduleSave, setDoc, whenFree]
   );
 
-  const undo = useCallback(() => {
+  /** Applies an undo / redo's result: Rust's when it answers with the editor's own (`own`), else `own`. */
+  const history = useCallback(
+    (kind: 'undo' | 'redo', own: NoteDocument, before: NoteDocument) => {
+      changeKind.current = 'history';
+      const apply = (d: NoteDocument) => {
+        setDoc(d);
+        setHistoryVersion((v) => v + 1);
+        scheduleSave();
+      };
+      const answer = documentHistory(kind, own, before);
+      if (!answer) {
+        apply(own);
+        documentMirror(kind, own, undefined, before);
+        return;
+      }
+      awaiting.current = true;
+      void answer.then(
+        (got) => {
+          awaiting.current = false;
+          apply(got ?? own);
+          drain();
+        },
+        () => {
+          awaiting.current = false;
+          apply(own);
+          drain();
+        }
+      );
+    },
+    [drain, scheduleSave, setDoc]
+  );
+
+  const undo = useCallback(() => whenFree(() => {
     const prev = undoStack.current.pop();
     if (!prev) return;
-    redoStack.current.push(docRef.current);
-    changeKind.current = 'history';
-    setDoc(prev);
-    documentMirror('undo', prev);
-    setHistoryVersion((v) => v + 1);
-    scheduleSave();
-  }, [scheduleSave, setDoc]);
+    const before = docRef.current;
+    redoStack.current.push(before);
+    history('undo', prev, before);
+  }), [history, whenFree]);
 
-  const redo = useCallback(() => {
+  const redo = useCallback(() => whenFree(() => {
     const next = redoStack.current.pop();
     if (!next) return;
-    undoStack.current.push(docRef.current);
-    changeKind.current = 'history';
-    setDoc(next);
-    documentMirror('redo', next);
-    setHistoryVersion((v) => v + 1);
-    scheduleSave();
-  }, [scheduleSave, setDoc]);
+    const before = docRef.current;
+    undoStack.current.push(before);
+    history('redo', next, before);
+  }), [history, whenFree]);
 
   // Flush on background / close; flush on unmount.
   useEffect(() => {

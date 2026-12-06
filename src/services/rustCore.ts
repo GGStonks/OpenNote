@@ -342,17 +342,44 @@ export function forgetImage(dataUrl: string): void {
  * page): a difference resets Rust's copy from the page and is logged (`doc-history`). One call
  * after another, in the editor's order.
  */
-export type DocKind = 'commit' | 'begin' | 'preview' | 'end' | 'cancel' | 'silent' | 'undo' | 'redo';
+export type DocKind = 'commit' | 'begin' | 'preview' | 'end' | 'cancel' | 'silent' | 'silentDoc' | 'undo' | 'redo';
 type Listed = { id: string };
 type ListEdit = { remove: [number, string][]; add: [number, unknown][] };
 
+/**
+ * Every object handed to Rust's copy (a stroke, a block, a picture, a sheet) carries a key `v` of
+ * its own: undo and redo answer with the keys of the objects to put back (document_service.rs
+ * `K`), so the page puts back its own objects, every field kept. A copy the editor patched into
+ * its undo snapshots (silentPage) takes the key of the object it was made from.
+ */
+const itemKeys = new WeakMap<object, number>();
+let nextItemKey = 1;
+export function itemKey(o: object): number {
+  let k = itemKeys.get(o);
+  if (k === undefined) itemKeys.set(o, (k = nextItemKey++));
+  return k;
+}
+/** `copy` is `from` patched (the editor's silentPage on its snapshots): it answers to the same key. */
+export function inheritItemKey(copy: object, from: object): void {
+  const k = itemKeys.get(from);
+  if (k !== undefined && copy !== from && !itemKeys.has(copy)) itemKeys.set(copy, k);
+}
+const withKey = <T extends object>(x: T) => ({ ...x, v: itemKey(x) });
+
 const docHeld = new Map<string, NotePage>();
+/** The note whose fields and pages (sheets) Rust holds (`documentNote`), and where it comes from. */
+let docNote: NoteDocument | null = null;
+let docSource: (() => NoteDocument) | null = null;
+/** The editor's document, for Rust's copy of the note's fields and pages (useNoteEditor). */
+export function setDocumentSource(get: (() => NoteDocument) | null): void {
+  docSource = get;
+}
 let docOn = false;
 let docTail: Promise<unknown> = Promise.resolve();
 let docPending: { to: NoteDocument } | null = null;
 let docTimer: ReturnType<typeof setTimeout> | null = null;
 let docCheckWhole = false;
-const docImage = (im: ImageBlock) => ({ ...im, dataUrl: '' });
+const docImage = (im: ImageBlock) => ({ ...im, dataUrl: '', v: itemKey(im) });
 
 /**
  * Strokes on their way to Rust: each stroke's fields without its points (read without touching
@@ -386,11 +413,18 @@ class DocPoints {
     this.parts.push(pts);
     this.total += pts.length;
     meta.n = pts.length / 6;
+    meta.v = itemKey(s);
     return meta;
   }
 
   page(p: NotePage): Record<string, unknown> {
-    return { ...p, strokes: p.strokes.map((s) => this.stroke(s)), imageBlocks: (p.imageBlocks ?? []).map(docImage) };
+    return {
+      ...p,
+      strokes: p.strokes.map((s) => this.stroke(s)),
+      latexBlocks: p.latexBlocks.map(withKey),
+      textBlocks: (p.textBlocks ?? []).map(withKey),
+      imageBlocks: (p.imageBlocks ?? []).map(docImage),
+    };
   }
 
   bytes(): Uint8Array {
@@ -404,23 +438,78 @@ class DocPoints {
   }
 }
 
-/** The ordered edit from `prev` to `next` (by object), null when equal, 'reorder' when kept items changed order. */
-function listEdit<T extends Listed>(prev: readonly T[] | undefined, next: readonly T[] | undefined, strip?: (x: T) => unknown): ListEdit | null | 'reorder' {
+/**
+ * The ordered edit from `prev` to `next` (by object), null when equal. Kept items that changed
+ * order (a z-order change, pages moved) are taken out and put back: those off the longest run
+ * still in order, so Rust's history keeps the change as an edit like any other.
+ */
+function listEdit<T extends Listed>(prev: readonly T[] | undefined, next: readonly T[] | undefined, strip: (x: T) => unknown): ListEdit | null {
   const a = prev ?? [], b = next ?? [];
   if (a === b) return null;
-  const inB = new Set(b), inA = new Set(a);
+  const inA = new Map<T, number>();
+  a.forEach((x, i) => inA.set(x, i));
+  // The kept items' places in `a`, in `b`'s order; those on a longest increasing run stay.
+  const kept: number[] = [], keptB: number[] = [];
+  b.forEach((x, j) => {
+    const i = inA.get(x);
+    if (i !== undefined) {
+      kept.push(i);
+      keptB.push(j);
+    }
+  });
+  const stay = new Set<number>(longestIncreasing(kept).map((k) => kept[k]));
+  const stayB = new Set<number>();
+  kept.forEach((i, k) => { if (stay.has(i)) stayB.add(keptB[k]); });
   const remove: [number, string][] = [], add: [number, unknown][] = [];
-  a.forEach((x, i) => { if (!inB.has(x)) remove.push([i, x.id]); });
-  b.forEach((x, i) => { if (!inA.has(x)) add.push([i, strip ? strip(x) : x]); });
-  // Kept items in the same order (else the page goes whole: a reorder is no list edit).
-  let j = 0;
-  for (const x of a) {
-    if (!inB.has(x)) continue;
-    while (j < b.length && !inA.has(b[j])) j++;
-    if (b[j] !== x) return 'reorder';
-    j++;
-  }
+  a.forEach((x, i) => { if (!stay.has(i)) remove.push([i, x.id]); });
+  b.forEach((x, j) => { if (!stayB.has(j)) add.push([j, strip(x)]); });
   return remove.length || add.length ? { remove, add } : null;
+}
+
+/** The indices (into `xs`) of a longest strictly increasing subsequence. */
+function longestIncreasing(xs: readonly number[]): number[] {
+  const tails: number[] = [], prevIx = new Array<number>(xs.length);
+  xs.forEach((x, i) => {
+    let lo = 0, hi = tails.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (xs[tails[mid]] < x) lo = mid + 1;
+      else hi = mid;
+    }
+    prevIx[i] = lo > 0 ? tails[lo - 1] : -1;
+    tails[lo] = i;
+  });
+  const out: number[] = [];
+  for (let i = tails.length ? tails[tails.length - 1] : -1; i >= 0; i = prevIx[i]) out.push(i);
+  return out.reverse();
+}
+
+/** The note's fields Rust holds: all but its content pages and its sheets. */
+const noteFields = (d: NoteDocument): Record<string, unknown> => {
+  const { pages: _p, sheets: _s, ...rest } = d;
+  return rest;
+};
+
+/** Rust's copy takes the note's fields and pages (sheets) as they are in `d`. */
+async function docSendNote(d: NoteDocument): Promise<void> {
+  await rustCall('documentNote', { note: noteFields(d), sheets: d.sheets.map(withKey) });
+  docNote = d;
+}
+
+/** The edit of the note's fields and pages from what Rust holds to `to` (null when none). */
+function noteEdit(to: NoteDocument): { note?: { set: Record<string, unknown>; unset: string[] }; sheets?: ListEdit } | null {
+  const held = docNote;
+  if (!held || held === to) return null;
+  const out: { note?: { set: Record<string, unknown>; unset: string[] }; sheets?: ListEdit } = {};
+  const a = noteFields(held), b = noteFields(to);
+  const set: Record<string, unknown> = {}, unset: string[] = [];
+  for (const [k, v] of Object.entries(b)) if (!Object.is(a[k], v)) set[k] = v;
+  for (const k of Object.keys(a)) if (!(k in b)) unset.push(k);
+  if (Object.keys(set).length || unset.length) out.note = { set, unset };
+  const sh = listEdit(held.sheets, to.sheets, withKey);
+  if (sh) out.sheets = sh;
+  docNote = to;
+  return out.note || out.sheets ? out : null;
 }
 
 /** A page's ids in order, hashed (FNV-1a over UTF-16 code units: document_service.rs `digest`). */
@@ -458,35 +547,38 @@ async function docSendWhole(pages: readonly NotePage[], only: boolean): Promise<
 /** The pages of `to` Rust holds, as edits from what it holds (or whole when no edit fits). */
 async function docSendChange(kind: DocKind, to: NoteDocument): Promise<void> {
   const edits: Record<string, unknown>[] = [];
-  const whole: NotePage[] = [];
   const pts = new DocPoints();
   for (const p of to.pages) {
     const held = docHeld.get(p.id);
     if (!held || held === p) continue;
-    const s = listEdit(held.strokes, p.strokes), l = listEdit(held.latexBlocks, p.latexBlocks);
-    const t = listEdit(held.textBlocks, p.textBlocks), i = listEdit(held.imageBlocks, p.imageBlocks, docImage);
-    if ([s, l, t, i].includes('reorder')) {
-      whole.push(p);
-      continue;
-    }
     docHeld.set(p.id, p);
     const e: Record<string, unknown> = { pageId: p.id };
     // Added strokes as fields and points (in this order: the data follows the edits).
-    if (s && s !== 'reorder') e.strokes = { remove: s.remove, add: s.add.map(([i, x]) => [i, pts.stroke(x as Stroke)]) };
+    const s = listEdit(held.strokes, p.strokes, (x) => pts.stroke(x));
+    const l = listEdit(held.latexBlocks, p.latexBlocks, withKey), t = listEdit(held.textBlocks, p.textBlocks, withKey);
+    const i = listEdit(held.imageBlocks, p.imageBlocks, docImage);
+    if (s) e.strokes = s;
     if (l) e.latexBlocks = l;
     if (t) e.textBlocks = t;
     if (i) e.imageBlocks = i;
     if (s || l || t || i) edits.push(e);
   }
-  if (edits.length || kind !== 'preview') {
-    const { meta } = await rustCall('documentChange', { kind, pages: edits }, pts.bytes());
-    if (meta.missing) whole.push(...to.pages.filter((p) => docHeld.has(p.id)));
+  const note = noteEdit(to);
+  if (edits.length || note || kind !== 'preview') {
+    const { meta } = await rustCall('documentChange', { kind, pages: edits, ...note }, pts.bytes());
     if (meta.historyReset) crashLog.event('doc-history', { reset: 'silent', kind });
+    if (meta.missing) {
+      crashLog.event('doc-history', { reset: meta.note ? 'note' : 'whole', kind });
+      await docResync(to);
+    }
   }
-  if (whole.length) {
-    crashLog.event('doc-history', { reset: 'whole', kind, pages: whole.length });
-    await docSendWhole(whole, false);
-  }
+}
+
+/** Rust's copy lost track: the pages it held and the note's fields and pages, sent whole again. */
+async function docResync(to: NoteDocument): Promise<void> {
+  const pages = to.pages.filter((p) => docHeld.has(p.id));
+  await docSendWhole(pages, true);
+  if (docNote) await docSendNote(to);
 }
 
 function docQueue(f: () => Promise<void>): Promise<void> {
@@ -518,8 +610,15 @@ export function documentStart(pages: readonly NotePage[], check = false): void {
   docCheckWhole = check;
   docPending = null;
   docHeld.clear();
+  docNote = null;
   const list = [...pages];
-  void docQueue(() => docSendWhole(list, true));
+  void docQueue(async () => {
+    await docSendWhole(list, true);
+    // The note's fields and pages (sheets), so its history covers the whole note. Read here, not
+    // when called: the canvas starts the copy in its effect, before the editor's own has run.
+    const doc = docSource?.();
+    if (doc && list.every((p) => doc.pages.includes(p))) await docSendNote(doc);
+  });
 }
 
 let censusTaken = false;
@@ -602,11 +701,54 @@ export function documentStop(): void {
   docOn = false;
   docPending = null;
   docHeld.clear();
+  docNote = null;
 }
 
-/** One change of the editor (useNoteEditor), `to` the document after it. */
-export function documentMirror(kind: DocKind, to?: NoteDocument, push?: boolean): void {
-  if (!docOn) return;
+/**
+ * Undo and redo checked exactly (docs/native-editor.md S2 step 4): Rust's answer (`result`)
+ * applied to the note as it was before (`applyResult`) must give the page's own result, object for
+ * object. `same` / `differ` count them; a difference sends Rust's copy whole again.
+ */
+export const docHistoryExact = { same: 0, differ: 0, last: '', late: 0, ms: 0 };
+if (typeof window !== 'undefined') (window as unknown as { __opennoteDocExact?: unknown }).__opennoteDocExact = docHistoryExact;
+
+/** How long the editor waits for Rust's answer to undo / redo before it applies its own result. */
+const HISTORY_WAIT_MS = 400;
+
+/**
+ * Undo / redo by Rust's history (docs/native-editor.md S2 step 4): `from` the note now, `own` the
+ * editor's own result. Resolves with the note Rust's answer makes of `from` when it is the
+ * editor's, object for object (that is the one the editor applies), else null (the editor applies
+ * its own; Rust's copy is sent whole again). Undefined when Rust does not hold the whole note:
+ * the editor applies its own at once.
+ */
+export function documentHistory(kind: 'undo' | 'redo', own: NoteDocument, from: NoteDocument): Promise<NoteDocument | null> | undefined {
+  if (!docOn || !docNote) return undefined;
+  const t0 = performance.now();
+  const answer = new Promise<NoteDocument | null>((resolve) => {
+    documentMirror(kind, own, undefined, from, resolve);
+  });
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<null>((r) => {
+    timer = setTimeout(() => {
+      docHistoryExact.late++;
+      r(null);
+    }, HISTORY_WAIT_MS);
+  });
+  return Promise.race([answer.then((d) => {
+    clearTimeout(timer);
+    // The longest wait for an answer (the change shown that much later than the editor's own).
+    docHistoryExact.ms = Math.max(docHistoryExact.ms, Math.round(performance.now() - t0));
+    return d;
+  }), late]);
+}
+
+/** One change of the editor (useNoteEditor), `to` the document after it; `from` before it (undo, redo). */
+export function documentMirror(kind: DocKind, to?: NoteDocument, push?: boolean, from?: NoteDocument, answer?: (d: NoteDocument | null) => void): void {
+  if (!docOn) {
+    answer?.(null);
+    return;
+  }
   if (kind === 'preview' && to) {
     docPending = { to };
     if (!docTimer) docTimer = setTimeout(docFlush, 120);
@@ -615,18 +757,168 @@ export function documentMirror(kind: DocKind, to?: NoteDocument, push?: boolean)
   docFlush();
   if (kind === 'undo' || kind === 'redo') {
     const pages = (to?.pages ?? []).filter((p) => docHeld.has(p.id));
+    let answered = false;
+    const reply = (d: NoteDocument | null) => {
+      if (!answered) answer?.(d);
+      answered = true;
+    };
     void docQueue(async () => {
       const digest = Object.fromEntries(pages.map((p) => [p.id, docDigest(p)]));
       const pts = new DocPoints();
-      const full = docCheckWhole ? pages.map((p) => pts.page(p)) : undefined;
+      // Whole pages only where the exact check cannot run (Rust not holding the whole note): it
+      // compares every object, and sending a long page whole made each undo wait a second.
+      const full = docCheckWhole && !docNote ? pages.map((p) => pts.page(p)) : undefined;
       const { meta } = await rustCall('documentChange', { kind, digest, ...(full ? { full } : {}) }, pts.bytes());
       pages.forEach((p) => docHeld.set(p.id, p));
+      const held = docNote;
+      if (held && to) docNote = to;
       if (!meta.same || docCheckWhole) crashLog.event('doc-history', { kind, same: !!meta.same, checks: meta.checks, differ: meta.differ });
-      if (meta.missing) await docSendWhole(pages, true);
-    });
+      if (meta.missing) {
+        reply(null);
+        if (to) await docResync(to);
+        return;
+      }
+      // The exact check: only where Rust held the whole note (its fields and pages) before.
+      if (!held || !from || !to || !Array.isArray(meta.result)) {
+        reply(null);
+        return;
+      }
+      const got = applyResult(from, meta.result as ResultChange[], keysOf(from, to));
+      const why = typeof got === 'string' ? got : differs(got, to);
+      if (!why && typeof got !== 'string') {
+        docHistoryExact.same++;
+        // The note as Rust's answer made it is the one applied: the copy holds exactly it.
+        got.pages.forEach((p) => { if (docHeld.has(p.id)) docHeld.set(p.id, p); });
+        docNote = got;
+        reply(got);
+        return;
+      }
+      reply(null);
+      docHistoryExact.differ++;
+      docHistoryExact.last = why;
+      crashLog.event('doc-history', { kind, exact: false, why: why.slice(0, 300) });
+      await docResync(to);
+    }).finally(() => reply(null));
     return;
   }
   void docQueue(() => (to ? docSendChange(kind, to) : rustCall('documentChange', { kind, pages: [], ...(push !== undefined ? { push } : {}) }).then(() => undefined)));
+}
+
+/** One list's edit in Rust's answer: out by index (its id checked), in by index as an object's key and the fields set on it since. */
+type ResultList = { remove: [number, string][]; add: [number, number, Record<string, unknown> | null][] } | null;
+/** One change of Rust's answer to undo / redo (document_service.rs `Change::result`). */
+export type ResultChange = {
+  page: string;
+  strokes: ResultList;
+  latexBlocks: ResultList;
+  textBlocks: ResultList;
+  imageBlocks: ResultList;
+  sheets: ResultList;
+  note: { set: Record<string, unknown>; unset: string[] } | null;
+};
+
+/** The objects of `docs` by their keys (itemKey): content items and sheets. */
+function keysOf(...docs: NoteDocument[]): Map<number, object> {
+  const m = new Map<number, object>();
+  const add = (xs: readonly object[] | undefined) => xs?.forEach((x) => { const k = itemKeys.get(x); if (k !== undefined) m.set(k, x); });
+  for (const d of docs) {
+    add(d.sheets);
+    for (const p of d.pages) {
+      add(p.strokes);
+      add(p.latexBlocks);
+      add(p.textBlocks);
+      add(p.imageBlocks);
+    }
+  }
+  return m;
+}
+
+/** Whether `o` already holds every field in `f` (then it is put back as it is, the same object). */
+const holds = (o: object, f: Record<string, unknown>) => Object.entries(f).every(([k, v]) => sameValue((o as Record<string, unknown>)[k], v));
+
+function applyList<T extends Listed>(list: readonly T[], e: NonNullable<ResultList>, byKey: Map<number, object>): T[] | string {
+  const work = [...list];
+  for (let j = e.remove.length - 1; j >= 0; j--) {
+    const [i, id] = e.remove[j];
+    if (work[i]?.id !== id) return `remove ${id} at ${i}: ${work[i]?.id ?? 'nothing'} there`;
+    work.splice(i, 1);
+  }
+  for (const [i, v, fields] of e.add) {
+    const o = byKey.get(v);
+    if (!o) return `no object for key ${v}`;
+    if (i > work.length) return `add at ${i}: past the end`;
+    work.splice(i, 0, (fields && !holds(o, fields) ? { ...o, ...fields } : o) as T);
+  }
+  return work;
+}
+
+/**
+ * The note `d` with Rust's answer to undo / redo applied: its changes in order, the objects put
+ * back found by their keys in `byKey`. A message when it does not apply.
+ */
+export function applyResult(d: NoteDocument, result: readonly ResultChange[], byKey: Map<number, object>): NoteDocument | string {
+  let doc = d;
+  for (const c of result) {
+    if (c.page) {
+      const at = doc.pages.findIndex((p) => p.id === c.page);
+      if (at < 0) return `page ${c.page} not in the note`;
+      let page = doc.pages[at];
+      for (const k of ['strokes', 'latexBlocks', 'textBlocks', 'imageBlocks'] as const) {
+        const e = c[k];
+        if (!e) continue;
+        const got = applyList<Listed>((page[k] ?? []) as Listed[], e, byKey);
+        if (typeof got === 'string') return `${k}: ${got}`;
+        page = { ...page, [k]: got };
+      }
+      const pg = page;
+      doc = { ...doc, pages: doc.pages.map((p, i) => (i === at ? pg : p)) };
+    }
+    if (c.sheets) {
+      const got = applyList(doc.sheets, c.sheets, byKey);
+      if (typeof got === 'string') return `sheets: ${got}`;
+      doc = { ...doc, sheets: got };
+    }
+    if (c.note) {
+      const n = { ...doc } as Record<string, unknown>;
+      for (const [k, v] of Object.entries(c.note.set)) n[k] = sameValue(n[k], v) ? n[k] : v;
+      for (const k of c.note.unset) delete n[k];
+      doc = n as unknown as NoteDocument;
+    }
+  }
+  return doc;
+}
+
+/** Two values alike: the same object, or alike field for field (numbers as numbers). */
+function sameValue(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true;
+  if (typeof a !== 'object' || typeof b !== 'object' || a === null || b === null) return a === b;
+  if (Array.isArray(a) !== Array.isArray(b)) return false;
+  const ka = Object.keys(a).filter((k) => (a as Record<string, unknown>)[k] !== undefined);
+  const kb = Object.keys(b).filter((k) => (b as Record<string, unknown>)[k] !== undefined);
+  return ka.length === kb.length && ka.every((k) => sameValue((a as Record<string, unknown>)[k], (b as Record<string, unknown>)[k]));
+}
+
+/** Where `got` (Rust's result) and `want` (the page's) first differ; '' when alike. */
+function differs(got: NoteDocument, want: NoteDocument): string {
+  const a = noteFields(got), b = noteFields(want);
+  for (const k of new Set([...Object.keys(a), ...Object.keys(b)])) if (!sameValue(a[k], b[k])) return `note field ${k}`;
+  const list = (x: readonly object[] | undefined, y: readonly object[] | undefined, what: string) => {
+    const p = x ?? [], q = y ?? [];
+    if (p.length !== q.length) return `${what}: ${p.length} against ${q.length}`;
+    for (let i = 0; i < p.length; i++) if (p[i] !== q[i] && !sameValue(p[i], q[i])) return `${what}[${i}] ${(q[i] as Listed).id}`;
+    return '';
+  };
+  const sh = list(got.sheets, want.sheets, 'sheets');
+  if (sh) return sh;
+  if (got.pages.length !== want.pages.length) return 'pages';
+  for (let i = 0; i < got.pages.length; i++) {
+    const p = got.pages[i], q = want.pages[i];
+    if (p === q) continue;
+    if (p.id !== q.id) return `page ${i}`;
+    const why = list(p.strokes, q.strokes, 'strokes') || list(p.latexBlocks, q.latexBlocks, 'latexBlocks') || list(p.textBlocks, q.textBlocks, 'textBlocks') || list(p.imageBlocks, q.imageBlocks, 'imageBlocks');
+    if (why) return `${q.id} ${why}`;
+  }
+  return '';
 }
 
 let methods: Promise<ReadonlySet<string>> | null = null;

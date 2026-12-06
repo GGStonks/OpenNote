@@ -224,11 +224,23 @@ Smoothness lives in the camera, which the DOM and the canvas share; never in one
   packed; the fields as JSON with `n`): as JSON a 2,000-page note was 272 MB and 1.2 s to encode
   on this PC; packed, the bench's 2,000-page note (16,000 strokes) is made ready in 17 ms
   (`doc-page`, `--native --only cameracoherence --big 2000`). Rust keeps each stroke packed with
-  its bounds (48 bytes a point) and turns into `Stroke`s only those a lasso's bounds meet. Rust's history follows the editor's rules (a
-  step per commit, even one no held page shows; a gesture one step; silent sizes patched into the
-  undo steps as the editor patches its snapshots), and after each undo / redo Rust's result is
-  checked against the page's (ids in order; whole with `opennote_doc_check`): a difference resets
-  Rust's copy from the page (`doc-history`). The page's history still counts (shadow). The lasso
+  its bounds (48 bytes a point) and turns into `Stroke`s only those a lasso's bounds meet. Rust's copy holds the whole note:
+  its fields and its pages (sheets, `documentNote`, read from the editor through
+  `setDocumentSource`) beside the content, so its history covers renames, bookmarks, page
+  operations. Rust's history follows the editor's rules (a step per commit, even one no held page
+  shows; a gesture one step, made net at its end: pieces its previews cut and cut again are not in
+  it; silent sizes patched into the undo steps as the editor patches its snapshots; the editor's
+  `silent` (the blank page after writing) goes with the newest step, `silentDoc`; a reorder is an
+  edit, the items off the longest run still in order out and back in). Undo and redo are Rust's
+  (S2 step 4): every object handed over carries the page's key for it (rustCore `itemKey`, `v`;
+  a snapshot copy silentPage patched answers to its original's key), Rust answers with what to
+  apply (`result`: list edits naming objects by key, with the fields silent changes set since, the
+  note's fields), the page applies it to the note before (`applyResult`) and, when that is its own
+  result object for object, shows that (useNoteEditor `history`: changes made while it waits run
+  after it, in order); else its own, Rust's copy sent whole again (`doc-history` `exact: false`).
+  `HISTORY_WAIT_MS` (400) without an answer: its own (`late`). The page's stacks still give the
+  check and the fallback. `--native --only doccheck`: 34 answers applied, 0 differing, 0 late,
+  longest wait 19 ms through the bench's stand-in shell. The lasso
   is answered from the copy (`documentSelect`; the page's selectInLasso when it cannot).
   `opennote_doc_check` = '1' also computes each lasso both ways (`doc-check`). and redoes each eraser gesture in Rust
   (crates/ink, on the page as it was before it: the gesture's changes taken back) against the
@@ -329,7 +341,10 @@ Smoothness lives in the camera, which the DOM and the canvas share; never in one
   rest; until 3.0.16 a rest mid-gesture counted, and scored `worstFps` 0, so every `fpsDrops`
   entry said 0), `arriveP50` / `arriveMax` (how long the fingers' samples took to reach Rust, ms:
   the main thread's delay; `late_finger_samples_show_in_the_gesture_record`: 33 ms bursts cost 24
-  of 91 camera frames; `a_finger_resting_mid_pan_is_neither_a_stall_nor_a_drop`). `follow` says whether the page followed the camera (the canvas waited for
+  of 91 camera frames; `a_finger_resting_mid_pan_is_neither_a_stall_nor_a_drop`). `penMs` (ms
+  from the pen's last lift to the gesture's start, null before any pen) and `penStopped` (the pen
+  pinned it) tell a palm taken for a scroll from a scroll: read them before adding a palm window
+  after the pen's lift. `follow` says whether the page followed the camera (the canvas waited for
   its DOM: text, formulas, a selection on the page) and `pageFps` the DOM cameras it placed per
   second meanwhile; `acquireP50` / `acquireSlow` (drawn ticks waiting over half a frame for a
   drawable) tell a gesture the system took at 60 Hz throughout from one stall (`acquireMax` alone). The report keeps each session's 10 lowest `worstFps` gestures
@@ -553,8 +568,12 @@ show the iPad's compositing cost).
   drops the selection: the frame, handles and bar lie over it. `--native --only pen` (the shell's
   drawings, no page canvas, a touch outside, the laser).
 - The laser tool (the dock's red pointer): a red dot and a trail fading over 300 ms where the pen
-  is, nothing saved (CanvasPage `paintLaser`, an SVG changed in place), sent to the cast's viewers
-  (`mirrorLaser`, LaserPointer packets in surface px). 3.0.0 added the button wired to nothing.
+  is, nothing saved (CanvasPage `paintLaser`), sent to the cast's viewers (`mirrorLaser`,
+  LaserPointer packets in surface px). In the apps the shell's native ink layer draws it (a `d`
+  drawing a frame, `drawLaser`: the trail, the dot and a halo for the page's glow; cleared with
+  `c` once the trail has faded); elsewhere an SVG changed in place. WebKit painted that SVG and
+  its drop-shadow filter every frame the pen pointed. `--native --only pen` (the shell's
+  drawings, the page's SVG left empty, the clear). 3.0.0 added the button wired to nothing.
 - After a zoom the content is placed exactly: positions from getBoundingClientRect, and the scroll
   rounding absorbed by a sub-pixel CSS `translate` on the content (only under 1 px).
 - Hold to snap: the pen must be held still `PEN_HOLD_MS` (1 s; the Draw tool `SHAPE_HOLD_MS`, 0.45 s)
