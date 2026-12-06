@@ -104,6 +104,7 @@ public class OpenNoteRustPlugin extends Plugin {
     static native String viewportPoll();
     /** The fingers of one event, n x [id, phase, x, y, t] (WebView CSS px, t s of CLOCK_MONOTONIC). */
     static native int viewportTouches(double[] samples, int n);
+    static native String viewportPen(boolean down);
     /** Whether the camera moves or holds fingers. */
     static native boolean viewportBusy();
     /** Draws the frame presented at `presentMs` (CLOCK_MONOTONIC ms); render thread only. */
@@ -163,6 +164,32 @@ public class OpenNoteRustPlugin extends Plugin {
                 break;
         }
         if (n > 0) viewportTouches(buf, n);
+    }
+
+    /** The camera is pinned by the stylus (UI thread only). */
+    private static boolean penPinned = false;
+
+    /**
+     * The stylus pins the camera (a palm taken for a scroll, a glide): it stops where it shows
+     * until the stylus lifts, and the page is given that camera before the stylus's samples
+     * (OpenNoteInkPlugin.onTouch, after this), so it places its content there before it reads
+     * where the stylus is. MainActivity.dispatchTouchEvent, UI thread, every event.
+     */
+    static void onPen(MotionEvent ev, View webView) {
+        if (!LOADED) return;
+        int action = ev.getActionMasked();
+        boolean stylus = ev.getToolType(ev.getActionIndex()) == MotionEvent.TOOL_TYPE_STYLUS;
+        boolean down;
+        if ((action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN) && stylus) down = true;
+        else if ((action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_POINTER_UP) && stylus) down = false;
+        else if (action == MotionEvent.ACTION_CANCEL) down = false;
+        else return;
+        if (down == penPinned) return;
+        penPinned = down;
+        String cam = viewportPen(down);
+        if (cam != null && webView instanceof WebView) {
+            ((WebView) webView).evaluateJavascript("window.__opennoteCamera&&window.__opennoteCamera(" + cam + ")", null);
+        }
     }
 
     /** Up to 64 samples of one event (UI thread only). */

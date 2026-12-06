@@ -318,6 +318,8 @@ pub struct Viewport {
     pub resampled: bool,
     /// Timestamp (ms) of the most recent finger-count transition (e.g. 2->1).
     transition_at: Option<f64>,
+    /// The pen is on the glass (`pen`): the camera stays where it is and takes no finger.
+    pinned: bool,
 }
 
 impl Default for Viewport {
@@ -368,6 +370,7 @@ impl Viewport {
             last_pinch: None,
             resampled: false,
             transition_at: None,
+            pinned: false,
         };
         v.recompute();
         v
@@ -622,6 +625,9 @@ impl Viewport {
         if !x.is_finite() || !y.is_finite() || !t.is_finite() {
             return;
         }
+        if self.pinned && phase == Phase::Began {
+            return;
+        }
         let now = t * 1000.0;
         let p = P { x, y };
         self.events += 1;
@@ -633,6 +639,73 @@ impl Viewport {
             Phase::Cancelled => self.up(id, now, true),
         }
         self.recompute();
+    }
+
+    /// The pen (the shells' Pencil or stylus) touched the glass (`down`) or lifted. Ink is placed
+    /// through the camera: a camera moving under the pen (a palm taken for a scroll, a fling still
+    /// gliding) bent the stroke and made the page's ink and the shell's live line disagree. So the
+    /// pen pins the camera: it stops where it shows (a pinch's zoom, a stretch or a settle taken as
+    /// they are, within the zoom's and the scroll's limits), the fingers down are let go without a
+    /// fling, and no finger is taken until the pen lifts. A camera at rest is left as it is.
+    pub fn pen(&mut self, down: bool) {
+        if !down || self.pinned {
+            self.pinned = down;
+            return;
+        }
+        self.pinned = true;
+        let moved = self.navigating || self.two || self.moving() || self.over != P::default();
+        self.pointers.clear();
+        self.last = None;
+        self.history.clear();
+        self.velocity = P::default();
+        self.tap = None;
+        self.navigating = false;
+        self.two = false;
+        self.transition_at = None;
+        if !moved || !self.has_layout {
+            self.pinch = None;
+            self.pending = P::default();
+            self.recompute();
+            return;
+        }
+        // The content as the last frame showed it, less the pulls past the end going back (a
+        // translation the scroll cannot hold: let go; the page's own pull, held, stays).
+        let now = self.release_clock();
+        let (shown, ez) = self.visual(now);
+        let corner = P {
+            x: shown.x,
+            y: shown.y + self.pull_now(now) + self.page_pull_now(now) - self.page_pull,
+        };
+        self.pinch = None;
+        self.pending = P::default();
+        self.momentum = None;
+        self.glide = None;
+        self.bounce = [None, None];
+        self.settle = None;
+        self.over = P::default();
+        self.release_pull(now, false);
+        self.page_pull_release = None;
+        let (w, h) = self.dims();
+        let zoom = self.zoom;
+        self.set_view_inner(
+            ez,
+            Some(Anchor {
+                cx: (w / 2.0 - corner.x) / ez,
+                cy: (h / 2.0 - corner.y) / ez,
+                sx: w / 2.0,
+                sy: h / 2.0,
+            }),
+            f64::INFINITY,
+        );
+        if (self.zoom - zoom).abs() > 1e-9 {
+            self.fit = None;
+        }
+        self.recompute();
+    }
+
+    /// The pen is down (`pen`).
+    pub fn pinned(&self) -> bool {
+        self.pinned
     }
 
     /// Fingers the camera holds now.

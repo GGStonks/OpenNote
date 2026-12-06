@@ -153,9 +153,20 @@ export function useViewport({ contentWidth, fingersNavigate: fingersNavigateProp
     return { cx: (sx - o.x) / z, cy: (sy - o.y) / z, sx, sy };
   };
 
+  /** The Rust camera's mirror: places the newest camera now (set while Rust owns the camera). */
+  const placeRust = useRef<(() => void) | null>(null);
+
   const applyAnchor = () => {
     const el = scrollRef.current, outer = outerRef.current, a = anchor.current;
     anchor.current = null;
+    // The Rust camera places the content itself: after a zoom it committed, its camera is placed
+    // again on the new layout before the frame is painted. Its transform (the rest of the scroll's
+    // rounding) cleared here left the content a fraction of a px off the camera for a frame, until
+    // the mirror's next frame.
+    if (rustLive.current && !a) {
+      placeRust.current?.();
+      return;
+    }
     if (outer) {
       outer.style.transform = '';
       outer.style.transformOrigin = '';
@@ -884,11 +895,30 @@ export function useViewport({ contentWidth, fingersNavigate: fingersNavigateProp
       void rustViewportSet({ op: 'scroll', sl: l, st: t, dsl, dst });
     };
     el0?.addEventListener('scroll', onScroll, { passive: true });
+    // A camera at rest is placed as soon as the shell pushes it, not at the next page frame. The
+    // pen pins the camera (crates/viewport `pen`: a palm taken for a scroll, a glide) and the
+    // shell pushes that camera ahead of the pen's events: the page must show it before the pen's
+    // pointerdown picks its page and reads where the content is (the stroke went to the page the
+    // last frame left under the pen, its first points read off the old place).
+    const placeAtRest = () => {
+      const el = scrollRef.current, outer = outerRef.current, r = cameraFeed.latest;
+      if (!el || !outer || !r?.owned || r.camera.gesture || r.camera.moving || r.camera.seq === applied) return false;
+      const wasOut = out;
+      apply(r.camera, el, outer);
+      if (wasOut) outer.style.transition = 'none';
+      return true;
+    };
+    cameraFeed.onPush = placeAtRest;
+    placeRust.current = () => {
+      const el = scrollRef.current, outer = outerRef.current, r = cameraFeed.latest;
+      if (el && outer && r?.owned) apply(r.camera, el, outer);
+    };
     // A touch on hidden content (the pen landing while the note glides): placed at the camera now,
     // before the page reads where it is.
     const onDownWhileOut = () => {
       const el = scrollRef.current, outer = outerRef.current, r = cameraFeed.latest;
-      if (!out || !el || !outer || !r?.owned) return;
+      if (!el || !outer || !r?.owned || placeAtRest()) return;
+      if (!out) return;
       const o = laidOutCorner(el, outer);
       const c = r.camera, k = c.ez / laidOutZoom(outer);
       outer.style.transformOrigin = '0 0';
@@ -1066,6 +1096,8 @@ export function useViewport({ contentWidth, fingersNavigate: fingersNavigateProp
       cancelAnimationFrame(raf);
       el0?.removeEventListener('scroll', onScroll);
       el0?.removeEventListener('pointerdown', onDownWhileOut, { capture: true });
+      if (cameraFeed.onPush === placeAtRest) cameraFeed.onPush = null;
+      placeRust.current = null;
       onRustGesture(null);
       if (rustLive.current && lastLayout) void rustViewportLayout({ ...lastLayout, owned: false });
       rustLive.current = false;

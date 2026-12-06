@@ -170,6 +170,7 @@ extern void opennote_viewport_display_hz(double hz);
 extern void opennote_viewport_link(double duration, double lead);
 extern bool opennote_viewport_busy(void);
 extern char *opennote_viewport_poll(void);
+extern char *opennote_viewport_pen(bool down);
 extern void opennote_viewport_free(char *p);
 /** The web view the camera is pushed to (the canvas thread evaluates it on the main thread). */
 static __weak WKWebView *gCameraWebView;
@@ -302,6 +303,15 @@ static void ONAppendTouch(NSMutableString *js, UITouch *t, UIView *view) {
             UIView *hit = touch.view ?: [self hitTest:[touch locationInView:self] withEvent:event];
             if (![hit isDescendantOfView:view] && (!self.rustCanvasView || ![hit isDescendantOfView:(UIView *)self.rustCanvasView])) continue;
             _pencil = touch;
+            // The pen pins the Rust camera (a palm taken for a scroll, a glide): it stops where
+            // it shows until the lift, and the page is given that camera before the pen's first
+            // sample, so it places its content there before it reads where the pen is.
+            if (self.rustCanvasView) {
+                char *cam = opennote_viewport_pen(true);
+                NSString *json = cam ? [NSString stringWithUTF8String:cam] : nil;
+                if (cam) opennote_viewport_free(cam);
+                if (json) [view evaluateJavaScript:[NSString stringWithFormat:@"window.__opennoteCamera&&window.__opennoteCamera(%@)", json] completionHandler:nil];
+            }
         } else if (touch != _pencil) {
             continue;
         }
@@ -341,6 +351,8 @@ static void ONAppendTouch(NSMutableString *js, UITouch *t, UIView *view) {
         }
         if (phase >= 2) {
             _pencil = nil;
+            char *cam = opennote_viewport_pen(false);
+            if (cam) opennote_viewport_free(cam);
             [ink dropLead];
             [ink touchEnded];
         }

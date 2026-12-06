@@ -215,6 +215,7 @@ public class MainActivity extends BridgeActivity {
     /** Native live ink: the stylus's newest position reaches the ink overlay before the WebView. */
     @Override
     public boolean dispatchTouchEvent(MotionEvent ev) {
+        OpenNoteRustPlugin.onPen(ev, getBridge() != null ? getBridge().getWebView() : null);
         OpenNoteInkPlugin.onTouch(ev);
         // Fingers to the Rust camera (native canvas only), after the stylus is known.
         if (rustCanvasSurface != null) OpenNoteRustPlugin.onTouch(ev, getBridge() != null ? getBridge().getWebView() : null);

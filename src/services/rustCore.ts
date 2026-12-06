@@ -1066,7 +1066,13 @@ export function nativeViewportFor(note?: Pick<NoteDocument, 'sheets' | 'pages'> 
  * bridge call. Each gesture's record (the render thread's frame intervals) goes to the crash report
  * as a `pinch` entry, as useViewport logs its own pinches (`gl: 'rust'`).
  */
-export const cameraFeed: { latest: RustCameraReply | null; pushedAt: number; pushes: number } = { latest: null, pushedAt: -Infinity, pushes: 0 };
+export const cameraFeed: {
+  latest: RustCameraReply | null;
+  pushedAt: number;
+  pushes: number;
+  /** Called after each push (useViewport: a camera at rest is placed at once, not at the next frame). */
+  onPush: (() => void) | null;
+} = { latest: null, pushedAt: -Infinity, pushes: 0, onPush: null };
 let gestureLogger: ((g: RustGesture) => void) | null = null;
 /** Who logs the gestures (useViewport, with the page's frame rate and power state). */
 export function onRustGesture(fn: ((g: RustGesture) => void) | null): void {
@@ -1084,6 +1090,7 @@ if (typeof window !== 'undefined') {
     cameraFeed.pushedAt = performance.now();
     cameraFeed.pushes++;
     takeCamera(r);
+    cameraFeed.onPush?.();
   };
 }
 

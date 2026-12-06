@@ -4274,6 +4274,154 @@ if (ONLY.has('rustlive') && process.argv.includes('--native')) {
   } else process.exitCode = 1;
   console.log(`rustlive ${verdict}`);
 }
+// --native --only penpin: the pen landing while the Rust camera glides (a palm taken for a fling).
+// The stand-in shell (opennote_native_cli --serve --tick 120) is handed a two-finger fling, then,
+// mid-glide, a pen stroke: a straight line of the shell's samples (window.__opennotePencil) and the
+// web view's pen events. Run twice: as the shells did before (the camera goes on gliding under the
+// pen) and as they do now (`viewportPen`: the camera pinned, its camera given to the page before
+// the pen's samples). Checked with the pin: the camera stands still for the whole stroke, a finger
+// landing meanwhile is not taken, and the saved stroke is straight and lies where the pen was.
+if (ONLY.has('penpin') && process.argv.includes('--native')) {
+  const root = join(dirname(fileURLToPath(import.meta.url)), '..');
+  execFileSync('cargo', ['build', '--release', '-q', '-p', 'opennote_native', '--bin', 'opennote_native_cli'], { cwd: root, stdio: 'inherit' });
+  const vp = page.viewportSize(), dpr = Number(arg('dpr', 2));
+  const shell = spawn(join(root, 'target/release/opennote_native_cli'), ['--serve', String(vp.width * dpr), String(vp.height * dpr), '--tick', '120'], { stdio: ['pipe', 'pipe', 'inherit'] });
+  let buf = Buffer.alloc(0);
+  const waiting = [];
+  shell.stdout.on('data', (d) => {
+    buf = Buffer.concat([buf, d]);
+    while (buf.length >= 4 && buf.length >= 4 + buf.readUInt32LE(0)) {
+      const n = buf.readUInt32LE(0);
+      waiting.shift()(buf.subarray(4, 4 + n));
+      buf = buf.subarray(4 + n);
+    }
+  });
+  const rust = (method, req) => new Promise((res) => {
+    waiting.push(res);
+    const m = Buffer.from(method), x = Buffer.alloc(4), y = Buffer.alloc(4);
+    x.writeUInt32LE(m.length);
+    y.writeUInt32LE(req.length);
+    shell.stdin.write(Buffer.concat([x, m, y, req]));
+  });
+  const framed = (obj) => { const m = Buffer.from(JSON.stringify(obj)), h = Buffer.alloc(4); h.writeUInt32LE(m.length); return Buffer.concat([h, m]); };
+  const meta = (reply) => JSON.parse(reply.subarray(4, 4 + reply.readUInt32LE(0)).toString());
+  const call = async (method, obj) => meta(await rust(method, framed(obj)));
+  await page.route('**/__rust/*', async (route) => route.fulfill({
+    status: 200, contentType: 'application/octet-stream',
+    body: await rust(route.request().url().split('/__rust/')[1], route.request().postDataBuffer() ?? Buffer.alloc(0)),
+  }));
+  await page.addInitScript(() => {
+    window.OpenNoteNative = { platform: 'ios', version: 'bench', nativeCanvas: true, nativeViewport: true };
+    window.webkit = { messageHandlers: { opennote: { postMessage: async (m) => (m.cmd === 'pendingFiles' ? { files: [] } : {}) } } };
+  });
+  const savedStroke = () => page.evaluate(async () => {
+    const db = await new Promise((res, rej) => { const r = indexedDB.open('OpenNote_Database'); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
+    const notes = await new Promise((res) => { const q = db.transaction('notes').objectStore('notes').getAll(); q.onsuccess = () => res(q.result); });
+    db.close();
+    const strokes = notes.flatMap((n) => (n.pages ?? []).flatMap((p) => p.strokes ?? []));
+    const s = strokes.sort((a, b) => (a.createdAt ?? 0) - (b.createdAt ?? 0)).pop();
+    if (!s) return null;
+    if (s.points) return s.points.map((p) => [p.x, p.y]);
+    const out = [];
+    for (let i = 0; i + 5 < s.pts.length; i += 6) out.push([s.pts[i], s.pts[i + 1]]);
+    return out;
+  });
+  for (const pin of [false, true]) {
+    await cdp.send('Emulation.setCPUThrottlingRate', { rate: 1 });
+    await page.reload();
+    await page.evaluate(() => {
+      localStorage.removeItem('opennote_note_views_v1');
+      const st = JSON.parse(localStorage.getItem('opennote_settings_v2') || '{}');
+      st.stylusOnly = false;
+      localStorage.setItem('opennote_settings_v2', JSON.stringify(st));
+    });
+    await page.reload();
+    await page.getByText('Bench note').first().click();
+    await page.waitForTimeout(2500);
+    await instrument();
+    await sleep(1000);
+    const cam = async () => (await call('viewportCamera', { keep: true })).camera;
+    // The fling (two fingers up 400 px in 100 ms, one lifting first, the other on alone 24 ms).
+    const a = [[360, 900], [460, 900]];
+    const n = 12;
+    let at = a;
+    await call('viewportTouch', { touches: a.map(([x, y], i) => [i, 0, x, y]) });
+    for (let i = 1; i <= n; i++) {
+      at = a.map(([x, y]) => [x, y - (400 * i) / n]);
+      await call('viewportTouch', { touches: at.map(([x, y], k) => [k, 1, x, y]) });
+      await sleep(8);
+    }
+    await call('viewportTouch', { touches: [[1, 2, ...at[1]]] });
+    for (let i = 1; i <= 3; i++) {
+      await call('viewportTouch', { touches: [[0, 1, at[0][0], at[0][1] - (400 / n) * i]] });
+      await sleep(8);
+    }
+    await call('viewportTouch', { touches: [[0, 2, at[0][0], at[0][1] - (400 / n) * 3]] });
+    await sleep(60);
+    const gliding = (await cam()).moving;
+    // The pen lands mid-glide.
+    let pushed = null;
+    if (pin) {
+      pushed = (await call('viewportPen', { down: true })).camera;
+      if (pushed) await page.evaluate((r) => window.__opennoteCamera?.(r), pushed);
+    }
+    const c0 = await cam();
+    const T = 240, t0 = await page.evaluate(() => performance.now());
+    // How far the page's content lies from the camera (px): at pen-down, the page placed the
+    // pinned camera before the pen's events reached it.
+    const domErr = () => page.evaluate((c) => {
+      const outer = document.querySelector('[data-note-content]'), el = outer.parentElement;
+      const r = el.getBoundingClientRect(), o = outer.getBoundingClientRect();
+      return [o.left - r.left - el.clientLeft - c.x, o.top - r.top - el.clientTop - c.y, o.width / parseFloat(outer.firstElementChild.style.width) / c.ez - 1].map((v) => +v.toFixed(4));
+    }, c0);
+    const domAtDown = await domErr();
+    const pt = (ms) => [250 + 300 * (ms / T), 600];
+    const sample = (ms) => { const [x, y] = pt(ms); return [x, y, 0.4, (t0 + ms) / 1000, 1.2, 0.5]; };
+    await page.evaluate(([d, now]) => window.__opennotePencil(0, now, d, []), [sample(0), t0 / 1000]);
+    await mouse('mousePressed', ...pt(0), 0.4);
+    let last = 0, camMoved = 0, fingerTaken = false;
+    for (let ms = 16; ms <= T; ms += 16) {
+      await sleep(16);
+      const batch = [];
+      for (let m = last + 4; m <= ms; m += 4) batch.push(...sample(m));
+      await page.evaluate(([d, now]) => window.__opennotePencil(1, now, d, []), [batch, (t0 + ms) / 1000]);
+      last = ms;
+      await mouse('mouseMoved', ...pt(ms), 0.4);
+      const c = await cam();
+      camMoved = Math.max(camMoved, Math.abs(c.x - c0.x), Math.abs(c.y - c0.y), Math.abs(c.ez / c0.ez - 1) * 1000);
+      if (ms === 96) fingerTaken = (await call('viewportTouch', { touches: [[7, 0, 300, 800]] })).taken[0];
+    }
+    const [lx, ly] = pt(T);
+    await page.evaluate(([d, now]) => window.__opennotePencil(2, now, d, []), [[lx, ly, 0, (t0 + T + 4) / 1000, 1.2, 0.5], (t0 + T + 4) / 1000]);
+    await mouse('mouseReleased', lx, ly, 0);
+    if (pin) await call('viewportPen', { down: false });
+    await call('viewportTouch', { touches: [[7, 3, 300, 800]] });
+    await sleep(1500);
+    const pts = await savedStroke();
+    const layout = (await call('viewportCamera', { keep: true, layout: true })).layout;
+    // Where the pen's first and last samples lie on the page, through the camera at pen-down.
+    const onPage = ([sx, sy]) => {
+      const cx = (sx - layout.view[0] - c0.x) / c0.ez - layout.surface[0], cy = (sy - layout.view[1] - c0.y) / c0.ez - layout.surface[1];
+      // Strokes are kept in the note's surface coordinates (the sheets one under the other).
+      return [cx, cy];
+    };
+    const e0 = onPage(pt(0)), e1 = onPage(pt(T));
+    let verdict = 'no stroke saved';
+    let ok = false;
+    if (pts?.length) {
+      const ys = pts.map((p) => p[1]);
+      const bend = Math.max(...ys) - Math.min(...ys);
+      const p0 = pts[0], p1 = pts[pts.length - 1];
+      const off0 = Math.hypot(p0[0] - e0[0], p0[1] - e0[1]), off1 = Math.hypot(p1[0] - e1[0], p1[1] - e1[1]);
+      ok = bend < 0.05 && off0 < 0.05 && off1 < 0.05 && camMoved < 1e-6 && !fingerTaken && !!pushed;
+      verdict = `page's content at pen-down ${Math.hypot(domAtDown[0], domAtDown[1]).toFixed(2)} px off the camera; stroke ${pts.length} points, bent ${bend.toFixed(3)} page px (a straight pen line), start ${off0.toFixed(2)} / end ${off1.toFixed(2)} page px from the pen`;
+    }
+    console.log(`penpin ${pin ? 'pinned ' : 'as before'}: camera gliding at pen-down ${gliding}, moved under the pen ${camMoved.toFixed(2)} px, camera to the page first ${!!pushed}, a finger landing taken ${fingerTaken}; ${verdict}${pin ? (ok ? '  ok' : '  FAIL') : ''}`);
+    if (pin && !ok) process.exitCode = 1;
+  }
+  shell.stdin.end();
+  await page.unroute('**/__rust/*');
+}
 // --native --only leadend: pen strokes from the shell's samples (window.__opennotePencil), the last
 // move pressing (then the shell's lead reaches its newest sample) or not (no lead). When the pen
 // lifts, the shell gets the stroke the page saves ("f,id,…": its line, which then ends at the lead,

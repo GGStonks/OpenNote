@@ -293,6 +293,21 @@ Smoothness lives in the camera, which the DOM and the canvas share; never in one
   for a zoom (`anyZoom`). Its typefaces are the page's CSS stacks (textStyle.ts `fontStack`)
   resolved in the font database as a browser picks (crates/text `resolve_family`). Without it,
   the page's bitmap as before. `--native --only nativeblocks` (pictures `drawn`: Rust's).
+- The pen pins the camera (crates/viewport `Viewport::pen`, viewport_service `pen`): when the
+  Pencil / stylus touches the glass the camera stops where it shows (a palm taken for a scroll, a
+  glide, a pinch's zoom, a settle: committed as shown, within the zoom's and scroll's limits; a
+  stretch past an edge is let go), the fingers down are dropped without a fling and none is taken
+  until the pen lifts. The shells call it before the page hears of the pen (iOS `forwardPencil`,
+  Android `OpenNoteRustPlugin.onPen` from dispatchTouchEvent) and evaluate the camera it returns
+  ahead of the pen's samples; the page places a camera at rest as soon as it is pushed
+  (useViewport `placeAtRest`, `cameraFeed.onPush`), before the pen's pointerdown picks its page and
+  measures the canvas. Ink is read through the camera: one moving under the pen bent the stroke
+  (`--native --only penpin`: a straight 300 px pen line written during a glide saved 125-1350 page
+  px bent; pinned, 0.000 px and where the pen was). After a zoom the Rust camera committed,
+  React's layout effect places the mirrored camera again (`placeRust`): `applyAnchor` cleared its
+  transform, and the content sat up to 0.5 px off the camera for a frame (a pen landing then
+  started its stroke off by that much). Tests: gestures.rs `the_pen_*`,
+  `the_pen_pins_a_moving_camera_and_the_page_hears_of_it_first`.
 - Three fingers or more (a palm, the three-finger redo tap, the system's gestures) leave the
   content still: no pan, no glide (crates/viewport `moved` and useViewport's onMove alike;
   `three_fingers_or_more_leave_the_page_still`). A gesture whose camera moved less than

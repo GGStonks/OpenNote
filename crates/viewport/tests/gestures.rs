@@ -901,3 +901,99 @@ fn a_pinch_going_in_and_out_does_not_rebase_at_every_swing() {
     }
     assert_eq!(v.rebases, 0, "rebases {}", v.rebases);
 }
+
+/// The camera as drawn: (x, y, ez).
+fn drawn(v: &Viewport) -> (f64, f64, f64) {
+    let c = v.camera();
+    (c.x, c.y, c.ez)
+}
+
+#[test]
+fn the_pen_pins_a_scrolling_palm_where_it_shows() {
+    // A palm taken for a one-finger scroll (fingers navigate), the pen landing while it moves.
+    let mut l = layout(5);
+    l.single = true;
+    let mut v = Viewport::new();
+    v.set_layout(l);
+    v.fit_width(None);
+    let t = fingers(&mut v, &[(360.0, 700.0)], &[(360.0, 400.0)], 1.0, 100.0, 120.0, false);
+    assert!(v.gesture());
+    let at = drawn(&v);
+    v.pen(true);
+    assert_eq!(drawn(&v), at, "the camera stops where it shows");
+    assert!(!v.gesture() && !v.moving() && !v.busy());
+    assert!(!v.camera().gesture && !v.camera().moving, "at rest: the page places it");
+    assert_eq!(v.fingers(), 0);
+    // The palm goes on moving, lifts, lands again: nothing moves while the pen is down.
+    let mut tt = t;
+    for s in 1..=20 {
+        tt += 0.008;
+        v.touch(0, Phase::Moved, 360.0, 400.0 - 10.0 * s as f64, tt);
+        v.tick(tt);
+    }
+    v.touch(0, Phase::Ended, 360.0, 200.0, tt);
+    v.touch(5, Phase::Began, 300.0, 500.0, tt);
+    v.touch(5, Phase::Moved, 300.0, 300.0, tt + 0.008);
+    let tt = run(&mut v, tt + 0.008, 500.0, 120.0);
+    assert_eq!(drawn(&v), at);
+    assert!(!v.gliding());
+    assert_eq!(v.fingers(), 0);
+    // Lifted: fingers are taken again.
+    v.pen(false);
+    let c = v.camera().clone();
+    fingers(&mut v, &[(360.0, 700.0)], &[(360.0, 600.0)], tt, 50.0, 120.0, false);
+    assert!(v.camera().st > c.st);
+}
+
+#[test]
+fn the_pen_stops_a_glide() {
+    let mut v = fitted(20);
+    let t = fling(&mut v, 900.0, 400.0, 80.0, 120.0);
+    let t = run(&mut v, t, 100.0, 120.0);
+    assert!(v.gliding());
+    let at = drawn(&v);
+    v.pen(true);
+    assert!(!v.gliding() && !v.moving());
+    run(&mut v, t, 500.0, 120.0);
+    assert_eq!(drawn(&v), at);
+}
+
+#[test]
+fn the_pen_keeps_a_pinch_at_the_zoom_it_shows() {
+    let mut v = fitted(5);
+    fingers(&mut v, &[(300.0, 500.0), (500.0, 500.0)], &[(200.0, 500.0), (600.0, 500.0)], 1.0, 150.0, 120.0, false);
+    let (x, y, ez) = drawn(&v);
+    assert!(ez > v.camera().zoom * 1.2, "mid-pinch");
+    v.pen(true);
+    let c = v.camera();
+    assert!(close(c.zoom, ez, 1e-9) && close(c.ez, ez, 1e-9), "zoom {} ez {} shown {ez}", c.zoom, c.ez);
+    assert!(close(c.x, x, 1e-6) && close(c.y, y, 1e-6), "moved {} {}", c.x - x, c.y - y);
+    assert_eq!(c.fit, None);
+    // The fingers lifting: no settle, no snap.
+    v.touch(0, Phase::Ended, 200.0, 500.0, 1.2);
+    v.touch(1, Phase::Ended, 600.0, 500.0, 1.2);
+    run(&mut v, 1.2, 500.0, 120.0);
+    let c = v.camera();
+    assert!(close(c.ez, ez, 1e-9) && close(c.x, x, 1e-6) && close(c.y, y, 1e-6));
+}
+
+#[test]
+fn the_pen_lets_a_stretch_go_within_the_edges() {
+    let mut v = fitted(5);
+    let y0 = shown_y(&v);
+    fingers(&mut v, &[(360.0, 400.0), (460.0, 400.0)], &[(360.0, 700.0), (460.0, 700.0)], 1.0, 300.0, 120.0, false);
+    assert!(shown_y(&v) > y0 + 50.0);
+    v.pen(true);
+    assert!(close(shown_y(&v), y0, 1e-6), "{}", shown_y(&v) - y0);
+    assert!(!v.moving());
+}
+
+#[test]
+fn the_pen_leaves_a_camera_at_rest_alone() {
+    let mut v = fitted(5);
+    let c0 = v.camera().clone();
+    v.pen(true);
+    assert_eq!(v.camera(), &c0);
+    v.pen(false);
+    assert_eq!(v.camera(), &c0);
+}

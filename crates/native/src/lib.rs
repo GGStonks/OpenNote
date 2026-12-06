@@ -137,6 +137,7 @@ pub fn call(method: &str, meta: &str, data: &[u8]) -> Result<(String, Vec<u8>), 
         "viewportSet" => viewport_service::viewport_set(meta),
         "viewportCamera" => viewport_service::viewport_camera(meta),
         "viewportTouch" => viewport_service::viewport_touch(meta),
+        "viewportPen" => viewport_service::viewport_pen(meta),
         "viewportShown" => viewport_service::viewport_shown(meta),
         "viewportTrace" => viewport_service::viewport_trace(meta),
         "documentPage" => document_service::document_page(meta, data),
@@ -374,7 +375,7 @@ fn text_render(meta: &str) -> Result<(String, Vec<u8>), String> {
 /// `text` feature: the page asks before handing Rust its text boxes).
 fn info() -> String {
     #[allow(unused_mut)]
-    let mut methods = vec!["info", "geometry", "liveReplay", "renderThumbnail", "canvasRender", "canvasScene", "canvasSceneBin", "canvasFrame", "canvasImage", "canvasImageStatus", "canvasStats", "canvasForget", "canvasBudget", "viewportLayout", "viewportSet", "viewportCamera", "viewportTouch", "viewportShown", "viewportTrace", "documentPage", "documentChange", "documentSelect", "documentStatus", "documentEraseCheck", "documentTransformCheck", "documentSnapCheck", "documentDrawCheck", "fontCensus", "selectInRect", "selectInLasso", "selectionBounds", "transformPageItems", "shapeHandles", "moveShapeHandle", "snapStroke", "uiThemeTokens", "uiLayoutCompute", "uiFormatPill"];
+    let mut methods = vec!["info", "geometry", "liveReplay", "renderThumbnail", "canvasRender", "canvasScene", "canvasSceneBin", "canvasFrame", "canvasImage", "canvasImageStatus", "canvasStats", "canvasForget", "canvasBudget", "viewportLayout", "viewportSet", "viewportCamera", "viewportTouch", "viewportPen", "viewportShown", "viewportTrace", "documentPage", "documentChange", "documentSelect", "documentStatus", "documentEraseCheck", "documentTransformCheck", "documentSnapCheck", "documentDrawCheck", "fontCensus", "selectInRect", "selectInLasso", "selectionBounds", "transformPageItems", "shapeHandles", "moveShapeHandle", "snapStroke", "uiThemeTokens", "uiLayoutCompute", "uiFormatPill"];
     #[cfg(feature = "text")]
     methods.push("textPicture");
     json!({ "version": VERSION, "methods": methods }).to_string()
@@ -1326,6 +1327,23 @@ mod android {
             .ok()
             .flatten();
         match polled.and_then(|s| env.new_string(s).ok()) {
+            Some(s) => s.into_raw(),
+            None => std::ptr::null_mut(),
+        }
+    }
+
+    /// The stylus touched the glass (`down`) or lifted (OpenNoteRustPlugin.onTouch, UI thread):
+    /// the camera pinned while it is down; the camera for the page when that changed it, else null.
+    #[no_mangle]
+    pub extern "system" fn Java_com_opennote_app_OpenNoteRustPlugin_viewportPen<'l>(
+        env: JNIEnv<'l>,
+        _class: JClass<'l>,
+        down: jboolean,
+    ) -> jni::sys::jstring {
+        let cam = catch_unwind(|| crate::viewport_service::pen(down != JNI_FALSE))
+            .ok()
+            .flatten();
+        match cam.and_then(|s| env.new_string(s).ok()) {
             Some(s) => s.into_raw(),
             None => std::ptr::null_mut(),
         }

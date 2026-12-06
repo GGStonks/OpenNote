@@ -295,7 +295,7 @@ pub fn touch(id: i64, phase: i32, x: f64, y: f64, t_ms: Option<f64>) -> bool {
         let held = v.held.contains(&id);
         match phase {
             Phase::Began if !held => {
-                if !(owned(v) && l.accepts(cx, cy)) || v.held.len() >= FINGERS {
+                if !(owned(v) && l.accepts(cx, cy)) || v.held.len() >= FINGERS || v.vp.pinned() {
                     return false;
                 }
                 v.held.push(id);
@@ -334,6 +334,32 @@ pub fn touch(id: i64, phase: i32, x: f64, y: f64, t_ms: Option<f64>) -> bool {
         }
         v.queue.push_back(s);
         true
+    })
+}
+
+/// The pen touched the glass (`down`) or lifted (the shells' Pencil / stylus, before the page
+/// hears of it): the camera stops where it shows and takes no finger until the lift
+/// (`Viewport::pen`); the fingers held and their queued samples are let go. When that changed the
+/// camera, it is returned for the page at once (the shells evaluate it before the pen's samples:
+/// the page places its content there before it reads where the pen is), else None.
+pub fn pen(down: bool) -> Option<String> {
+    with_view(|v| {
+        if !down {
+            v.vp.pen(false);
+            return None;
+        }
+        v.queue.clear();
+        v.held.clear();
+        v.fingers.clear();
+        let seq = v.vp.camera().seq;
+        v.vp.pen(true);
+        if !owned(v) || v.vp.camera().seq == seq {
+            return None;
+        }
+        v.pushed_active = false;
+        v.pushed_seq = v.vp.camera().seq;
+        v.pushed_at = clock_ms();
+        Some(camera_value(v).to_string())
     })
 }
 
@@ -1131,6 +1157,19 @@ pub fn viewport_touch(meta: &str) -> Result<(String, Vec<u8>), String> {
     Ok((json!({ "taken": taken }).to_string(), Vec::new()))
 }
 
+#[derive(Deserialize)]
+struct PenReq {
+    down: bool,
+}
+
+/// `viewportPen`: the pen down or lifted, as the shells call [`pen`] (the bench's stand-in shell).
+/// Replies `{ camera }`: what the shell would give the page first, or null.
+pub fn viewport_pen(meta: &str) -> Result<(String, Vec<u8>), String> {
+    let req: PenReq = serde_json::from_str(meta).map_err(|e| format!("viewportPen: {e}"))?;
+    let cam = pen(req.down).and_then(|s| serde_json::from_str::<Value>(&s).ok());
+    Ok((json!({ "camera": cam }).to_string(), Vec::new()))
+}
+
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct TraceReq {
@@ -1225,6 +1264,17 @@ pub fn touches(s: &[f64]) -> i32 {
             ))
         })
         .sum()
+}
+
+/// The pen down (`down` true) or lifted (see [`pen`]): the camera for the page to evaluate before
+/// the pen's samples, to be freed with `opennote_viewport_free`, or null. Main thread.
+#[no_mangle]
+pub extern "C" fn opennote_viewport_pen(down: bool) -> *mut std::ffi::c_char {
+    std::panic::catch_unwind(|| pen(down))
+        .ok()
+        .flatten()
+        .and_then(|s| std::ffi::CString::new(s).ok())
+        .map_or(std::ptr::null_mut(), std::ffi::CString::into_raw)
 }
 
 /// The display's best rate (Hz).
@@ -1465,6 +1515,60 @@ mod tests {
         let (newest, pushes) = pan_with_page(false);
         assert!(newest.iter().all(|n| *n), "{newest:?}");
         assert!(pushes <= 2, "{pushes} pushes");
+        reset();
+    }
+
+    #[test]
+    fn the_pen_pins_a_moving_camera_and_the_page_hears_of_it_first() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        reset();
+        let mut l: Value = serde_json::from_str(&layout()).unwrap();
+        l["layout"]["follow"] = json!(false);
+        viewport_layout(&l.to_string()).unwrap();
+        let t0 = clock_ms() - 800.0;
+        let period = 1000.0 / 120.0;
+        let mut k = 0;
+        let mut step = |k: usize, fingers: bool| {
+            let t = t0 + k as f64 * period;
+            if fingers {
+                let y = 700.0 - 0.6 * (k as f64 * period);
+                let phase = if k == 0 { 0 } else { 1 };
+                touch(1, phase, 300.0, y + 50.0, Some(t));
+                touch(2, phase, 400.0, y + 50.0, Some(t));
+            }
+            draw_tick(t + period);
+            poll(t + period);
+        };
+        while k < 30 {
+            step(k, true);
+            k += 1;
+        }
+        let shown = with_view(|v| {
+            let c = v.vp.camera();
+            (c.x, c.y, c.ez)
+        });
+        // The pen lands: the camera, at rest where it showed, for the page at once.
+        let cam: Value = serde_json::from_str(&pen(true).expect("the camera for the page")).unwrap();
+        assert_eq!(cam["camera"]["moving"], json!(false));
+        assert_eq!(cam["camera"]["gesture"], json!(false));
+        assert_eq!((cam["camera"]["y"].as_f64().unwrap()), shown.1);
+        // The fingers go on (a palm), then a new one lands: the camera stays.
+        while k < 90 {
+            step(k, true);
+            k += 1;
+        }
+        assert!(!touch(3, 0, 300.0, 500.0, None), "a finger taken while the pen is down");
+        let after = with_view(|v| {
+            let c = v.vp.camera();
+            (c.x, c.y, c.ez)
+        });
+        assert_eq!(after, shown);
+        assert!(pen(false).is_none());
+        assert!(touch(3, 0, 300.0, 500.0, None), "a finger after the lift");
+        // A pen at rest changes nothing and sends nothing.
+        touch(3, 2, 300.0, 500.0, None);
+        assert!(pen(true).is_none());
+        pen(false);
         reset();
     }
 
