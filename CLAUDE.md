@@ -213,7 +213,9 @@ Smoothness lives in the camera, which the DOM and the canvas share; never in one
   moves, as the lasso bar). A picture drawn again at a new zoom
   keeps the old one under it until decoded (`prev`: never a blank block). TikZ on dark paper (a
   CSS filter) stays the page's. Each batch logs `block-pictures` (drawn, ms, slowestMs).
-  `--native --only nativeblocks [--shots <dir>]`.
+  `--native --only nativeblocks [--shots <dir>]` (now and then, 3 runs in about 15 on 3.0.19 and
+  3.1.1, the fit view ends with the page still showing its 5 blocks over the canvas's drawn
+  pictures, `block-pictures` 5 of 5: not caught with the poll logged; run it again before chasing).
   Rust holds a copy of the open note (crates/native document_service.rs) and its undo history:
   useNoteEditor reports every change with its kind (rustCore `documentMirror`: commit, begin,
   preview, end, cancel, silent, undo, redo; CanvasPage `documentStart` when the note opens in the
@@ -354,6 +356,9 @@ Smoothness lives in the camera, which the DOM and the canvas share; never in one
   rest (0.5 s until 3.0.7, 5 s in 3.0.8 work), the next movement after 20 s or more could stay at
   60 Hz for its whole length (link at 8.3 ms, each drawable 16.5 ms: `acquireMax`, 12.6 s of one
   pinch). A tick at rest draws nothing.
+- `--native --only nativecanvas`'s cast stroke must be written with no selection on the page (the
+  big lasso before it is dropped with Escape): pressed inside a selection the pen moves it, and
+  from 3.0.8 to 3.1.1 the check read 0 ink pixels on the PC with the cast working.
 - `--native --only cameracoherence` is bimodal on this PC (since at least 3.0.2): some runs lock the
   canvas a page frame off the DOM (pan p50 exactly 20 px, the frame's motion). Run it twice.
 - Rubber banding (crates/viewport): pans past any edge stretch on UIScrollView's curve

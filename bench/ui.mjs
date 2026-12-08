@@ -1700,6 +1700,10 @@ if (ONLY.has('nativecanvas')) {
     console.log(`nativecanvas big selection: ${JSON.stringify(big)}`);
     if (arg('shots')) await page.screenshot({ path: join(arg('shots'), 'big-selection.png') });
     await seen('big-selection');
+    // Dropped again: the cast's stroke below is written where the selection lay (pressed inside a
+    // selection, the pen moves it instead of writing).
+    await page.keyboard.press('Escape');
+    await sleep(300);
   }
   // Cast to PC: a browser opening the cast's address gets the viewer, which shows the note as
   // the canvas holds it (paper and ink near the view), placed as the device's screen shows it.
@@ -2830,7 +2834,7 @@ if (ONLY.has('rustcamera')) {
     const okTs = dz < 1e-3 && (!exact || (dx <= 2 && dy <= 2)) && (c.fit === a.fit || (!c.fit && !a.fit));
     const okDom = domErr <= 0.5 && Math.abs(b.ez / c.ez - 1) < 1e-4;
     if (!okTs || !okDom) fail = true;
-    console.log(`rustcamera ${b.name.padEnd(13)} ${f2(a.ez).padStart(6)} ${f2(a.x).padStart(8)} ${f2(a.y).padStart(9)}   | ${f2(c.ez).padStart(6)} ${f2(c.x).padStart(8)} ${f2(c.y).padStart(9)}  ${String(c.fit).padEnd(5)} | ${domErr.toFixed(3)}${okTs ? '' : '  FAIL (vs the page\'s own)'}${exact ? '' : `  (place ${(c.x - a.x).toFixed(1)}, ${(c.y - a.y).toFixed(1)} px from the page's: timing-dependent)`}${okDom ? '' : '  FAIL (DOM)'}`);
+    console.log(`rustcamera ${b.name.padEnd(13)} ${f2(a.ez).padStart(6)} ${f2(a.x).padStart(8)} ${f2(a.y).padStart(9)}   | ${f2(c.ez).padStart(6)} ${f2(c.x).padStart(8)} ${f2(c.y).padStart(9)}  ${String(c.fit).padEnd(5)} | ${domErr.toFixed(3)}${okTs ? '' : `  FAIL (vs the page's own: zoom ${a.ez.toFixed(4)} / ${c.ez.toFixed(4)}, fit ${a.fit} / ${c.fit})`}${exact ? '' : `  (place ${(c.x - a.x).toFixed(1)}, ${(c.y - a.y).toFixed(1)} px from the page's: timing-dependent)`}${okDom ? '' : '  FAIL (DOM)'}`);
   }
   const limitsOk = Math.abs(rs.find((r) => r.name === 'past max').rust.ez - 5) < 1e-9 && Math.abs(rs.find((r) => r.name === 'past min').rust.ez - Math.min(0.5, layout.view[2] / layout.content[0])) < 1e-9;
   const snapOk = ['snap', 'back to fit'].every((n) => { const r = rs.find((q) => q.name === n).rust; return r.fit === 'width' && Math.abs(r.ez - zf) < 1e-9; });

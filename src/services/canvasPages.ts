@@ -309,7 +309,8 @@ export function useCanvasPageStream(o: {
       for (const id of ids) if (!s.inflight.has(id)) s.sent.delete(id);
       pump();
     });
-    // What is near, measured on demand (scroll, resize, Rust camera move) rather than polling 120 Hz at rest.
+    // What is near, measured on demand (scroll, resize, a placed zoom, the page placing the Rust camera:
+    // tileWork.moved) rather than polling 120 Hz at rest.
     let raf = 0;
     let restTimer: ReturnType<typeof setTimeout> | null = null;
     const frame = () => {
@@ -350,7 +351,6 @@ export function useCanvasPageStream(o: {
     root.addEventListener('scroll', schedule, { passive: true });
     window.addEventListener('resize', schedule);
     window.addEventListener(CONTENT_PLACED, schedule);
-    window.addEventListener('opennote-native-camera', schedule);
     tileWork.moved.add(schedule);
     const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(schedule) : null;
     if (ro && o.container.current) ro.observe(o.container.current);
@@ -363,7 +363,6 @@ export function useCanvasPageStream(o: {
       root.removeEventListener('scroll', schedule);
       window.removeEventListener('resize', schedule);
       window.removeEventListener(CONTENT_PLACED, schedule);
-      window.removeEventListener('opennote-native-camera', schedule);
       tileWork.moved.delete(schedule);
       ro?.disconnect();
       onCanvasDropped(null);
@@ -475,7 +474,6 @@ export function useSheetWindow(enabled: boolean, sheets: readonly SheetBox[], su
     root.addEventListener('scroll', schedule, { passive: true });
     window.addEventListener('resize', schedule);
     window.addEventListener(CONTENT_PLACED, schedule);
-    window.addEventListener('opennote-native-camera', schedule);
     tileWork.moved.add(schedule);
     const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(schedule) : null;
     if (ro && container.current) ro.observe(container.current);
@@ -487,7 +485,6 @@ export function useSheetWindow(enabled: boolean, sheets: readonly SheetBox[], su
       root.removeEventListener('scroll', schedule);
       window.removeEventListener('resize', schedule);
       window.removeEventListener(CONTENT_PLACED, schedule);
-      window.removeEventListener('opennote-native-camera', schedule);
       tileWork.moved.delete(schedule);
       ro?.disconnect();
     };

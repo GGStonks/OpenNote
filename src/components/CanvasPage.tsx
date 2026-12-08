@@ -1389,7 +1389,9 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
   /** When the page sent the canvas its first frame (performance.now()): the health checks wait for it. */
   const firstFrameAt = useRef(0);
 
-  // Where the canvas draws them: read from the page's own box every animation frame, so scrolling,
+  // Where the canvas draws them: read from the page's own box in the animation frame after anything
+  // that may move it (scroll, resize, the visual viewport, a placed zoom, each pinch frame's
+  // transform: tileWork.moved, a theme change), never every frame at rest (3.1.0), so scrolling,
   // zooming, a pinch's CSS transform and the sub-pixel placement are all followed (device px; the
   // shell's view covers the web view from its origin). Sent only when it changes. The sheets go
   // compact (crates/canvas FrameSpec: the note's distinct papers, each sheet's box and paper, its
@@ -1464,7 +1466,6 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
     window.visualViewport?.addEventListener('resize', schedule);
     window.visualViewport?.addEventListener('scroll', schedule);
     window.addEventListener(CONTENT_PLACED, schedule);
-    window.addEventListener('opennote-native-camera', schedule);
     tileWork.moved.add(schedule);
     const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(schedule) : null;
     if (ro && containerRef.current) ro.observe(containerRef.current);
@@ -1484,7 +1485,6 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
       window.visualViewport?.removeEventListener('resize', schedule);
       window.visualViewport?.removeEventListener('scroll', schedule);
       window.removeEventListener(CONTENT_PLACED, schedule);
-      window.removeEventListener('opennote-native-camera', schedule);
       tileWork.moved.delete(schedule);
       ro?.disconnect();
       mo?.disconnect();
