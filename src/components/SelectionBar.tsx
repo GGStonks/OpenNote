@@ -228,13 +228,13 @@ export const SelectionBar: React.FC<{
 
         {menu === 'convert' && (
           <OnScreen data-ui-panel data-no-pan data-viewport-hole className={`absolute ${menuSide} left-1/2 -translate-x-1/2 z-50 glass-pill rounded-[20px] p-1.5 w-56 pop-enter text-gray-900 dark:text-gray-100`}>
-            <button onClick={run(() => actions.convert('math'))} className={ROW} title="Transcribe handwriting to LaTeX math (Qwen3-VL)">
+            <button onClick={run(() => actions.convert('math'))} className={ROW} title="Transcribe handwriting to LaTeX math (Qwen4)">
               <Sparkles className="w-4 h-4 text-blue-600 dark:text-blue-400" strokeWidth={1.75} /> LaTeX
             </button>
             <button onClick={run(() => actions.convert('text'))} className={ROW} title="Transcribe notes (text + math)">
               <FileText className="w-4 h-4 text-blue-600 dark:text-blue-400" strokeWidth={1.75} /> Notes
             </button>
-            <button onClick={run(() => actions.convert('tikz'))} className={ROW} title="Diagram → TikZ (Qwen3-VL)">
+            <button onClick={run(() => actions.convert('tikz'))} className={ROW} title="Diagram → TikZ (Qwen4)">
               <Share2 className="w-4 h-4 text-indigo-600 dark:text-indigo-400" strokeWidth={1.75} /> TikZ
             </button>
             <button onClick={run(actions.vectorize)} className={ROW} title="Convert ink geometry to TikZ offline (no AI)">

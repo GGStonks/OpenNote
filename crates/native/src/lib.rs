@@ -26,8 +26,13 @@ pub use canvas_service::{
     opennote_canvas_detach, opennote_canvas_draw_active, opennote_canvas_resize,
 };
 pub mod live;
+pub mod ota_service;
 pub mod remote_service;
 pub mod viewport_service;
+pub use ota_service::{
+    opennote_ota_active_version, opennote_ota_boot_root, opennote_ota_clear, opennote_ota_confirm,
+    opennote_ota_free, opennote_ota_install_zip, opennote_ota_mark_booting,
+};
 
 use ink::stroke_geometry;
 use model::{ModeledKind, PenStyle, Point, Stroke};

@@ -7,6 +7,7 @@
     "copy-tikzjax": "node scripts/copy-tikzjax.mjs && node scripts/copy-pdfjs.mjs",
     "dev": "npm run copy-tikzjax && vite --host 0.0.0.0 --port 5173",
     "build": "npm run test:engine && npm run test:storage && npm run copy-tikzjax && tsc --noEmit && vite build",
+    "build:ota": "node scripts/build-web-ota.mjs",
     "preview": "vite preview",
     "typecheck": "tsc --noEmit",
     "bench:pen": "esbuild bench/pen.ts --bundle --platform=node --format=esm --log-level=error --outfile=node_modules/.cache/pen-bench.mjs && node node_modules/.cache/pen-bench.mjs",

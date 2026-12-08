@@ -1704,7 +1704,7 @@ export const Editor: React.FC<EditorProps> = ({ note, settings, setSettings, onS
           document.body
         )}
 
-      <ExportModal isOpen={exportOpen} onClose={() => setExportOpen(false)} document={doc} onPdf={exportPdf} onPrint={printNote} onError={(m) => showToast(m, true)} />
+      <ExportModal isOpen={exportOpen} onClose={() => setExportOpen(false)} document={doc} settings={settings} onPdf={exportPdf} onPrint={printNote} onError={(m) => showToast(m, true)} />
       <SelectionExportModal
         isOpen={selExportOpen && !!selection && !!selPage}
         onClose={() => setSelExportOpen(false)}

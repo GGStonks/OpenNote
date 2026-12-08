@@ -1877,11 +1877,13 @@ dependencies = [
  "renderer",
  "serde",
  "serde_json",
+ "sha2",
  "shapes",
  "text",
  "tokio",
  "ui",
  "viewport",
+ "zip",
 ]
 
 [[package]]

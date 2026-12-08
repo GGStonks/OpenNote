@@ -4,8 +4,12 @@ import {
   FileText, Plus, Search, MoreVertical, Trash2, Edit2, BookOpen, Settings as SettingsIcon,
   Grid as GridIcon, List as ListIcon, Copy, FolderInput, Upload, Folder as FolderIcon, FolderPlus,
   ChevronRight, ChevronDown, Tag as TagIcon, SlidersHorizontal, Check, X, Hash, PencilLine, CalendarPlus,
+  Sparkles, Loader2, FolderDown, Share2, Download,
 } from 'lucide-react';
 import { Folder, NoteDocument, Tag } from '../types';
+import { AppSettings } from '../settings';
+import { convertPdfBytesToLatex, PdfLatexProgress, PdfLatexResult } from '../services/pdfToLatex';
+import { HttpAbortError, ExportMode, exportFile, exportOffersBoth } from '../platform';
 import { NoteThumb } from './NoteThumb';
 import { OnScreen, useOnScreen } from './onScreen';
 import { Logo } from './Logo';
@@ -46,6 +50,7 @@ interface LibraryViewProps {
   onDeleteTag: (tagId: string) => void;
   onOpenSettings: () => void;
   onImportFiles: (files: File[]) => void;
+  settings: AppSettings;
 }
 
 /** What the "Move to…" sheet is moving. */
@@ -184,8 +189,73 @@ export const LibraryView: React.FC<LibraryViewProps> = (p) => {
   const [filterOpen, setFilterOpen] = useState(false);
   const [fabMenu, setFabMenu] = useState(false);
   const [dropFolder, setDropFolder] = useState<string | null>(null);
+  const [pdfLatexJob, setPdfLatexJob] = useState<{
+    title: string;
+    progress: PdfLatexProgress | null;
+    result: PdfLatexResult | null;
+    error: string | null;
+    saved: string | null;
+  } | null>(null);
   const importRef = useRef<HTMLInputElement>(null);
+  const pdfLatexRef = useRef<HTMLInputElement>(null);
+  const pdfLatexAbortRef = useRef<AbortController | null>(null);
   const press = useRef<{ timer: number; long: boolean } | null>(null);
+
+  useEffect(() => () => {
+    pdfLatexAbortRef.current?.abort();
+    pdfLatexAbortRef.current = null;
+  }, []);
+
+  const closePdfLatex = () => {
+    pdfLatexAbortRef.current?.abort();
+    pdfLatexAbortRef.current = null;
+    setPdfLatexJob(null);
+  };
+
+  const runPdfLatexFile = async (file: File) => {
+    pdfLatexAbortRef.current?.abort();
+    const ac = new AbortController();
+    pdfLatexAbortRef.current = ac;
+    const baseTitle = file.name.replace(/\.pdf$/i, '').trim() || 'document';
+    setPdfLatexJob({
+      title: baseTitle,
+      progress: { current: 0, total: 1, detail: 'Reading PDF…' },
+      result: null,
+      error: null,
+      saved: null,
+    });
+    try {
+      const buf = new Uint8Array(await file.arrayBuffer());
+      if (ac.signal.aborted) return;
+      const result = await convertPdfBytesToLatex(buf, baseTitle, p.settings, {
+        signal: ac.signal,
+        onProgress: (progress) => setPdfLatexJob((cur) => (cur ? { ...cur, progress } : cur)),
+      });
+      if (pdfLatexAbortRef.current === ac) pdfLatexAbortRef.current = null;
+      setPdfLatexJob((cur) => (cur ? { ...cur, progress: null, result } : cur));
+    } catch (err) {
+      if (pdfLatexAbortRef.current === ac) pdfLatexAbortRef.current = null;
+      if (ac.signal.aborted || err instanceof HttpAbortError || (err instanceof Error && err.name === 'AbortError')) {
+        setPdfLatexJob(null);
+        return;
+      }
+      const msg = err instanceof Error ? err.message : String(err);
+      setPdfLatexJob((cur) => (cur ? { ...cur, progress: null, error: msg } : cur));
+    }
+  };
+
+  const savePdfLatexResult = async (mode?: ExportMode) => {
+    if (!pdfLatexJob?.result) return;
+    try {
+      const file = `${pdfLatexJob.title}.tex`;
+      const where = await exportFile(file, new Blob([pdfLatexJob.result.tex], { type: 'application/x-tex' }), mode);
+      if (where) setPdfLatexJob((cur) => (cur ? { ...cur, saved: where } : cur));
+      else setPdfLatexJob(null);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (!/cancel/i.test(msg)) setPdfLatexJob((cur) => (cur ? { ...cur, error: `Save failed: ${msg}` } : cur));
+    }
+  };
 
   const folderIds = useMemo(() => new Set(folders.map((f) => f.id)), [folders]);
   const tagIds = useMemo(() => new Set(tags.map((t) => t.id)), [tags]);
@@ -972,6 +1042,15 @@ export const LibraryView: React.FC<LibraryViewProps> = (p) => {
               <button onClick={() => setPrefs({ viewMode: 'grid' })} className={`p-1.5 rounded-lg ${prefs.viewMode === 'grid' ? 'bg-white dark:bg-ui-high text-blue-600 shadow-sm' : 'text-gray-400'}`} title="Grid"><GridIcon className="w-4 h-4" /></button>
               <button onClick={() => setPrefs({ viewMode: 'list' })} className={`p-1.5 rounded-lg ${prefs.viewMode === 'list' ? 'bg-white dark:bg-ui-high text-blue-600 shadow-sm' : 'text-gray-400'}`} title="List"><ListIcon className="w-4 h-4" /></button>
             </div>
+            <button
+              onClick={() => pdfLatexRef.current?.click()}
+              className="flex items-center justify-center gap-1.5 min-w-[40px] px-3 h-10 sm:h-9 rounded-xl text-xs font-semibold bg-violet-50 dark:bg-violet-900/30 text-violet-700 dark:text-violet-300 hover:bg-violet-100 dark:hover:bg-violet-900/45 transition"
+              title="Convert a PDF file to LaTeX (.tex) using Qwen4"
+              aria-label="PDF to LaTeX via Qwen4"
+            >
+              <Sparkles className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">PDF → LaTeX</span>
+            </button>
             <div className="relative" onClick={(e) => e.stopPropagation()}>
               <button
                 onClick={() => { const open = !filterOpen; closeMenus(); setFilterOpen(open); }}
@@ -1019,6 +1098,13 @@ export const LibraryView: React.FC<LibraryViewProps> = (p) => {
                 <span className="block text-[11px] text-gray-400 font-normal">PDF, Notability (.note, .ntb), .opennote, images, .txt / .md / .tex</span>
               </span>
             </button>
+            <button className={MENU_ITEM} onClick={() => { setFabMenu(false); pdfLatexRef.current?.click(); }}>
+              <Sparkles className="w-4 h-4 text-violet-600 dark:text-violet-400" />
+              <span className="flex-1">
+                PDF → LaTeX (Qwen4)…
+                <span className="block text-[11px] text-gray-400 font-normal">Convert a whole PDF into one .tex document</span>
+              </span>
+            </button>
             <button className={MENU_ITEM} onClick={() => { setFabMenu(false); startCreateFolder(current); if (collapsed) setPrefs({ sidebarCollapsed: false }); }}>
               <FolderPlus className="w-4 h-4" /> New folder{current ? ' here' : ''}
             </button>
@@ -1052,10 +1138,117 @@ export const LibraryView: React.FC<LibraryViewProps> = (p) => {
             if (files.length) p.onImportFiles(files);
           }}
         />
+        <input
+          ref={pdfLatexRef}
+          type="file"
+          accept=".pdf,application/pdf"
+          className="hidden"
+          onChange={(e) => {
+            const file = e.target.files?.[0];
+            e.target.value = '';
+            if (file) void runPdfLatexFile(file);
+          }}
+        />
       </div>
 
       {moveSheet}
       {tagSheet}
+      {pdfLatexJob && (
+        <Sheet title={`PDF → LaTeX: ${pdfLatexJob.title}`} onClose={closePdfLatex}>
+          <div className="p-2 space-y-3">
+            {pdfLatexJob.progress && (
+              <div className="space-y-2.5">
+                <div className="flex items-center gap-2.5 text-sm text-violet-800 dark:text-violet-200 bg-violet-50 dark:bg-violet-900/30 rounded-2xl px-3.5 py-3">
+                  <Loader2 className="w-4 h-4 animate-spin flex-shrink-0" />
+                  <div className="min-w-0 flex-1">
+                    <div className="font-semibold">
+                      {pdfLatexJob.progress.total > 0
+                        ? `Converting page ${pdfLatexJob.progress.current} of ${pdfLatexJob.progress.total}`
+                        : 'Converting PDF…'}
+                    </div>
+                    <div className="text-xs opacity-80 truncate">{pdfLatexJob.progress.detail}</div>
+                  </div>
+                </div>
+                {pdfLatexJob.progress.total > 0 && (
+                  <div className="h-1.5 w-full rounded-full bg-gray-100 dark:bg-ui-raised overflow-hidden">
+                    <div
+                      className="h-full bg-violet-600 transition-all duration-300"
+                      style={{ width: `${Math.min(100, Math.round((pdfLatexJob.progress.current / pdfLatexJob.progress.total) * 100))}%` }}
+                    />
+                  </div>
+                )}
+                <button
+                  type="button"
+                  onClick={closePdfLatex}
+                  className="w-full h-10 rounded-xl bg-gray-100 dark:bg-ui-raised text-sm font-semibold text-gray-700 dark:text-gray-200 hover:bg-gray-200 dark:hover:bg-ui-high transition"
+                >
+                  Cancel conversion
+                </button>
+              </div>
+            )}
+
+            {pdfLatexJob.error && (
+              <div className="space-y-3">
+                <div className="rounded-2xl bg-red-50 dark:bg-red-900/30 text-red-700 dark:text-red-200 px-3.5 py-3 text-sm">
+                  {pdfLatexJob.error}
+                </div>
+                <button
+                  type="button"
+                  onClick={closePdfLatex}
+                  className="w-full h-10 rounded-xl bg-gray-100 dark:bg-ui-raised text-sm font-semibold text-gray-700 dark:text-gray-200"
+                >
+                  Close
+                </button>
+              </div>
+            )}
+
+            {pdfLatexJob.result && (
+              <div className="space-y-3">
+                <div className="flex items-start gap-2 rounded-2xl bg-emerald-50 dark:bg-emerald-900/30 text-emerald-800 dark:text-emerald-200 px-3.5 py-3 text-sm">
+                  <Check className="w-4 h-4 mt-0.5 flex-shrink-0" />
+                  <div>
+                    <div className="font-semibold">
+                      Converted {pdfLatexJob.result.pagesConverted} of {pdfLatexJob.result.totalPages} page{pdfLatexJob.result.totalPages === 1 ? '' : 's'}
+                    </div>
+                    <div className="text-xs opacity-80">
+                      Finished in {(pdfLatexJob.result.elapsedMs / 1000).toFixed(1)}s · Ready to export as {pdfLatexJob.title}.tex
+                    </div>
+                  </div>
+                </div>
+                {pdfLatexJob.saved && (
+                  <div className="text-xs text-emerald-700 dark:text-emerald-300 px-1">{pdfLatexJob.saved}</div>
+                )}
+                {exportOffersBoth() ? (
+                  <div className="flex gap-2">
+                    <button
+                      type="button"
+                      onClick={() => void savePdfLatexResult('save')}
+                      className="flex-1 flex items-center justify-center gap-2 h-10 rounded-xl text-sm font-semibold bg-gray-100 text-gray-800 active:bg-gray-200 dark:bg-ui-raised dark:text-gray-100"
+                    >
+                      <FolderDown className="w-4 h-4" /> Save to…
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void savePdfLatexResult('share')}
+                      className="flex-1 flex items-center justify-center gap-2 h-10 rounded-xl text-sm font-semibold bg-violet-600 text-white active:bg-violet-700"
+                    >
+                      <Share2 className="w-4 h-4" /> Share .tex
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => void savePdfLatexResult()}
+                    className="w-full flex items-center justify-center gap-2 h-10 rounded-xl text-sm font-semibold bg-violet-600 text-white hover:bg-violet-700 transition"
+                  >
+                    <Download className="w-4 h-4" /> Save {pdfLatexJob.title}.tex
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+        </Sheet>
+      )}
 
       {/* Translucent full-window dropzone overlay */}
       {isDraggingFiles && (

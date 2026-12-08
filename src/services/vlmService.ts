@@ -14,7 +14,7 @@ import { crashLog } from './crashLog';
  * output format; robust parsing of the reply.
  */
 
-export type ConversionMode = 'math' | 'text' | 'tikz';
+export type ConversionMode = 'math' | 'text' | 'tikz' | 'document';
 
 export interface ConversionResult {
   latex: string;
@@ -51,6 +51,16 @@ const PROMPTS: Record<ConversionMode, string> = {
     '- Use only standard TikZ: \\draw, \\fill, \\node, \\coordinate, --, rectangle, circle, ellipse, arc, .. controls .., node labels. Arrows: \\draw[->].',
     '- Put math in labels inside $...$. Use black unless colour is clearly intended.',
     '- If the drawing is a function graph, draw axes with \\draw[->] and the curve with plot[smooth] coordinates {...}.',
+  ].join('\n'),
+  document: [
+    'Transcribe this entire document page (printed or handwritten text, mathematics, tables, and diagrams) into clean compilable LaTeX body code.',
+    'Rules:',
+    '- Preserve the original headings, paragraph order, wording, theorems/proofs, lists, and equations faithfully without summarising.',
+    '- Use \\section*{...} and \\subsection*{...} for headings; \\begin{itemize} / \\begin{enumerate} for lists.',
+    '- Inline math as $...$; displayed equations as \\[ ... \\] or \\begin{aligned} ... \\end{aligned}.',
+    '- Represent tables with \\begin{tabular}{...} ... \\end{tabular} (and \\toprule/\\midrule/\\bottomrule if appropriate).',
+    '- If there is a clear geometric diagram or plot, represent it concisely with \\begin{tikzpicture} ... \\end{tikzpicture}.',
+    '- Output ONLY the LaTeX body for this page: NO \\documentclass, NO \\usepackage, NO \\begin{document}/\\end{document}, NO markdown fences, NO commentary.',
   ].join('\n'),
 };
 
@@ -154,7 +164,8 @@ export async function convertImage(
         model: settings.modelName,
         temperature: 0,
         top_p: 1,
-        max_tokens: mode === 'math' ? 1024 : mode === 'tikz' ? 2048 : 3072,
+        reasoning_effort: 'none',
+        max_tokens: mode === 'math' ? 1024 : mode === 'tikz' ? 2048 : mode === 'document' ? 4096 : 3072,
         // Greedy decoding can fall into a loop that runs to max_tokens (minutes of GPU/CPU time and
         // a timeout in the app). llama.cpp's DRY sampler penalises only long verbatim repeats, so
         // LaTeX's short recurring patterns (& =, \\) are unaffected.
@@ -183,7 +194,7 @@ export async function convertImage(
 
   const refused = authError(res);
   if (refused) throw new HttpError(refused, res.status, res.text);
-  if (res.status === 503) throw new Error('The VLM server answered 503: the model failed to start (see the switchboard / llama-vision service logs).');
+  if (res.status === 503) throw new Error('The VLM server answered 503: the Qwen4 model failed to start (see the switchboard / Basalt logs).');
   if (res.status < 200 || res.status >= 300) {
     const detail = typeof res.data === 'object' ? res.data?.error?.message ?? JSON.stringify(res.data).slice(0, 300) : res.text.slice(0, 300);
     throw new HttpError(`VLM server returned HTTP ${res.status}: ${detail}`, res.status, res.text);

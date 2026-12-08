@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Download, Loader2, X, AlertCircle } from 'lucide-react';
-import { AppRelease, UpdateProgress, canUpdate, cleanupUpdates, downloadUpdate, findUpdate, installUpdate } from '../services/updater';
+import { AppRelease, UpdateProgress, canUpdate, cleanupUpdates, confirmOtaBoot, downloadUpdate, findUpdate, installUpdate } from '../services/updater';
 import { platformKind } from '../platform';
 import { useBack } from '../services/backStack';
 
@@ -17,14 +17,16 @@ type Phase =
  * small card shows the progress; the app stays usable) and then opens the installer (Android) or
  * the share sheet (iOS).
  */
-export const UpdatePrompt: React.FC<{ enabled: boolean }> = ({ enabled }) => {
+export const UpdatePrompt: React.FC<{ enabled: boolean; autoOta?: boolean }> = ({ enabled, autoOta = true }) => {
   const [phase, setPhase] = useState<Phase>({ kind: 'idle' });
   const checked = useRef(false);
 
   useEffect(() => {
     if (!canUpdate()) return;
-    // Packages of an earlier update (installed now, or abandoned) are deleted at every start.
+    // Packages of an earlier update (installed now, or abandoned) are deleted at every start,
+    // and verified OTA launches confirm healthy boot so rollback disarms.
     void cleanupUpdates();
+    void confirmOtaBoot();
   }, []);
 
   useEffect(() => {
@@ -33,15 +35,22 @@ export const UpdatePrompt: React.FC<{ enabled: boolean }> = ({ enabled }) => {
     // A little after start, so opening the library is not slowed down.
     const t = setTimeout(() => {
       findUpdate()
-        .then((rel) => rel && setPhase({ kind: 'offer', rel }))
+        .then((rel) => {
+          if (!rel) return;
+          if (rel.mode === 'ota' && autoOta) {
+            void start(rel);
+          } else {
+            setPhase({ kind: 'offer', rel });
+          }
+        })
         .catch(() => undefined); // offline, rate-limited: try again next start
     }, 2500);
     return () => clearTimeout(t);
-  }, [enabled]);
+  }, [enabled, autoOta]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const install = async (rel: AppRelease, path: string) => {
     try {
-      await installUpdate(path);
+      await installUpdate(path, rel);
       setPhase({ kind: 'idle' });
     } catch (err) {
       const e = err as { code?: string; message?: string };
@@ -54,6 +63,10 @@ export const UpdatePrompt: React.FC<{ enabled: boolean }> = ({ enabled }) => {
     setPhase({ kind: 'downloading', rel, progress: { received: 0, total: rel.asset.size || 0 } });
     try {
       const path = await downloadUpdate(rel, (p) => setPhase((cur) => (cur.kind === 'downloading' ? { ...cur, progress: p } : cur)));
+      if (rel.mode === 'ota') {
+        setPhase({ kind: 'ready', rel, path, note: 'Verified and staged. Tap Restart now to switch immediately, or keep working — it applies automatically next open.' });
+        return;
+      }
       setPhase({ kind: 'ready', rel, path });
       await install(rel, path);
     } catch (err) {
@@ -82,9 +95,11 @@ export const UpdatePrompt: React.FC<{ enabled: boolean }> = ({ enabled }) => {
             </div>
           </div>
           <p className="text-sm text-gray-600 dark:text-gray-300 mb-4">
-            {ios
-              ? `Download the update${mb} in the background? When it is ready, open it in the app you install OpenNote with.`
-              : `Download and install the update${mb}? It downloads in the background while you keep working.`}
+            {phase.rel.mode === 'ota'
+              ? `Download verified web update${mb} in the background? It installs inside OpenNote without reinstalling the app.`
+              : ios
+                ? `Download the update${mb} in the background? When it is ready, open it in the app you install OpenNote with.`
+                : `Download and install the update${mb}? It downloads in the background while you keep working.`}
           </p>
           <div className="flex justify-end gap-2">
             <button onClick={() => setPhase({ kind: 'idle' })} className="px-4 py-2 rounded-xl text-sm font-semibold text-gray-600 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-white/10">
@@ -127,7 +142,7 @@ export const UpdatePrompt: React.FC<{ enabled: boolean }> = ({ enabled }) => {
           {phase.kind === 'error' && <div className="text-xs text-gray-500 dark:text-gray-400 mt-1 break-words">{phase.message}</div>}
           {phase.kind === 'ready' && (
             <button onClick={() => void install(phase.rel, phase.path)} className="mt-2 px-3 py-1.5 rounded-lg text-xs font-semibold bg-blue-600 text-white">
-              {ios ? 'Open' : 'Install'}
+              {phase.rel.mode === 'ota' ? 'Restart' : ios ? 'Open' : 'Install'}
             </button>
           )}
         </div>

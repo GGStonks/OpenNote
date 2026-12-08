@@ -463,7 +463,7 @@ export const Toolbar: React.FC<ToolbarProps> = (p) => {
                 ? 'glass-chosen'
                 : 'text-blue-600 dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-900/20'
             }`}
-            title="AI Assist (Qwen3-VL)"
+            title="AI Assist (Qwen4)"
           >
             <Sparkles className="w-4 h-4" strokeWidth={1.75} />
             <span className="hidden md:inline">AI Assist</span>
@@ -504,7 +504,7 @@ export const Toolbar: React.FC<ToolbarProps> = (p) => {
             <HeaderPopover align="right">
               <div className="flex flex-col gap-1 text-sm">
                 <div className="px-2 py-1 text-[11px] font-bold text-gray-400 uppercase tracking-wider">
-                  Qwen3-VL Multimodal Assist
+                  Qwen4 Multimodal Assist
                 </div>
                 <button
                   onClick={() => { headerPop.setOpen(null); p.onConvertPage(); }}

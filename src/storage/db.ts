@@ -51,7 +51,7 @@ function welcomeNote(): NoteDocument {
             color: '#111827',
             createdAt: now,
             text:
-              'Write with the pen, lasso handwriting and tap “LaTeX” or “TikZ” to transcribe it with your Qwen3-VL server. ' +
+              'Write with the pen, lasso handwriting and tap “LaTeX” or “TikZ” to transcribe it with your Qwen4 server. ' +
               'Draw a shape and hold the pencil still to snap it, then move the pencil to size it. Two fingers scroll and pinch to zoom; pull up past the last page to add a new one.',
           },
         ],

@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { canUpdate } from '../services/updater';
+import { canUpdate, nativeAppVersion, otaSupported } from '../services/updater';
 import { X, Settings as SettingsIcon, Check, Loader2, Wifi, AlertCircle, Download, Upload, FolderDown, Share2 } from 'lucide-react';
 import { THEMES, THEME_IDS, applyTheme } from '../theme';
 import { penRecorder } from '../ink/penRecorder';
@@ -156,7 +156,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose: c
 
           <section className="space-y-3 border-t border-gray-100 dark:border-gray-800 pt-3">
             <div>
-              <label className={label}>Qwen3-VL server</label>
+              <label className={label}>Qwen4 server</label>
               <input className={field} value={draft.vlmEndpoint} onChange={(e) => set({ vlmEndpoint: e.target.value })} placeholder={DEFAULT_SERVER} autoCapitalize="off" autoCorrect="off" />
               <p className="text-[11px] text-gray-400 mt-1">
                 The default, <code className="font-mono break-all">{DEFAULT_SERVER}</code>, works from any device with internet access, no VPN needed. Requests go to <code className="font-mono break-all">{resolveChatUrl(draft.vlmEndpoint)}</code>.
@@ -165,7 +165,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose: c
             <div className="grid grid-cols-2 gap-3">
               <div>
                 <label className={label}>Model</label>
-                <input className={field} value={draft.modelName} onChange={(e) => set({ modelName: e.target.value })} autoCapitalize="off" />
+                <input className={field} value={draft.modelName} onChange={(e) => set({ modelName: e.target.value })} placeholder="qwen4-35b-a3b" autoCapitalize="off" />
               </div>
               <div>
                 <label className={label}>Timeout (s)</label>
@@ -223,7 +223,24 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose: c
           {canUpdate() && (
             <section className="border-t border-gray-100 dark:border-gray-800 pt-3">
               <div className={label}>Updates</div>
-              <Toggle checked={draft.checkUpdates} onChange={(v) => set({ checkUpdates: v })} title="Check for updates at startup" sub={`Looks for a newer OpenNote release on GitHub (this is v${__APP_VERSION__})`} />
+              <Toggle
+                checked={draft.checkUpdates}
+                onChange={(v) => set({ checkUpdates: v })}
+                title="Check for updates at startup"
+                sub={
+                  otaSupported() && nativeAppVersion() !== __APP_VERSION__
+                    ? `Looks for a newer OpenNote release on GitHub (web v${__APP_VERSION__}, native v${nativeAppVersion()})`
+                    : `Looks for a newer OpenNote release on GitHub (this is v${__APP_VERSION__})`
+                }
+              />
+              {otaSupported() && (
+                <Toggle
+                  checked={draft.autoInstallOta}
+                  onChange={(v) => set({ autoInstallOta: v })}
+                  title="Auto-install compatible web updates"
+                  sub="Downloads and SHA-256 verifies UI/editor updates in the background without reinstalling the IPA."
+                />
+              )}
             </section>
           )}
 

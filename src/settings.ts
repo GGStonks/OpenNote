@@ -10,7 +10,7 @@ export interface AppSettings {
   apiKey: string;
   /** Name of this device as the server's owner sees it; empty = autoDeviceName(). */
   deviceName: string;
-  /** Request timeout. A cold Qwen3-VL start through the switchboard can take ~30-60 s. */
+  /** Request timeout. A cold Qwen4 start through the switchboard can take ~30-60 s. */
   vlmTimeoutSec: number;
   stylusOnly: boolean;
   penStyle: PenStyle;
@@ -27,6 +27,8 @@ export interface AppSettings {
   adaptDarkPaper: boolean;
   /** At start, look for a newer release on GitHub and offer to update (services/updater.ts). */
   checkUpdates: boolean;
+  /** Automatically download & verify compatible web-bundle OTA updates on iOS in the background. */
+  autoInstallOta: boolean;
   /** Developer setting: show live frame rate (FPS) on-screen while using the app. */
   showFps: boolean;
 }
@@ -38,6 +40,10 @@ export const DEFAULT_SERVER = 'https://darksoul.tailf66262.ts.net:10000';
 /** The default before v2.2.1 (Tailscale only): moved to DEFAULT_SERVER unless it was changed. */
 const OLD_DEFAULT_SERVER = 'http://100.77.212.97:9191';
 
+export const DEFAULT_MODEL = 'qwen4-35b-a3b';
+/** Previous defaults migrated automatically to Qwen4 unless the user picked another model. */
+const LEGACY_MODELS = new Set(['qwen3-vl', 'qwen3.8-flash-next']);
+
 function defaultEndpoint(): string {
   // In the Vite dev server the /v1 path is proxied to 127.0.0.1:9191.
   if (platformKind() === 'web' && location.port === '5173') return '/v1/chat/completions';
@@ -47,7 +53,7 @@ function defaultEndpoint(): string {
 export function defaultSettings(): AppSettings {
   return {
     vlmEndpoint: defaultEndpoint(),
-    modelName: 'qwen3-vl',
+    modelName: DEFAULT_MODEL,
     apiKey: '',
     deviceName: '',
     vlmTimeoutSec: 180,
@@ -60,6 +66,7 @@ export function defaultSettings(): AppSettings {
     theme: 'light',
     adaptDarkPaper: true,
     checkUpdates: true,
+    autoInstallOta: true,
     showFps: false,
   };
 }
@@ -72,9 +79,11 @@ export function loadSettings(): AppSettings {
       const s: AppSettings = { ...defaults, ...JSON.parse(raw) };
       if (typeof s.showFps !== 'boolean') s.showFps = false;
       if (typeof s.adaptDarkPaper !== 'boolean') s.adaptDarkPaper = true;
+      if (typeof s.autoInstallOta !== 'boolean') s.autoInstallOta = true;
       // The old placeholder key; the server now issues real ones.
       if (s.apiKey === 'sk-dummy') s.apiKey = '';
       if (s.vlmEndpoint.trim().replace(/\/+$/, '') === OLD_DEFAULT_SERVER) s.vlmEndpoint = DEFAULT_SERVER;
+      if (LEGACY_MODELS.has(s.modelName.trim())) s.modelName = DEFAULT_MODEL;
       return s;
     }
     // Migrate the single v1.0 setting.

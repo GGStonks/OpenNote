@@ -390,10 +390,11 @@ export const App: React.FC = () => {
           onDeleteTag={deleteTag}
           onOpenSettings={() => setSettingsOpen(true)}
           onImportFiles={importExternal}
+          settings={settings}
         />
       )}
       <SettingsModal isOpen={settingsOpen} onClose={() => setSettingsOpen(false)} settings={settings} onSave={setSettings} onBackup={backup} onImport={importFile} />
-      <UpdatePrompt enabled={settings.checkUpdates} />
+      <UpdatePrompt enabled={settings.checkUpdates} autoOta={settings.autoInstallOta} />
       {settings.showFps && <FpsOverlay />}
       <ToastContainer />
       <DialogContainer />

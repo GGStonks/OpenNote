@@ -19,7 +19,54 @@ export interface AppRelease {
   version: string;
   tag: string;
   url: string;
+  mode: 'ota' | 'package';
+  sha256?: string;
+  minNative?: string;
   asset: { name: string; url: string; size: number };
+}
+
+interface NativeOtaInfo {
+  version?: string;
+  otaSupported?: boolean;
+  otaVersion?: string | null;
+}
+
+function nativeBridgeInfo(): NativeOtaInfo {
+  return (window as unknown as { OpenNoteNative?: NativeOtaInfo }).OpenNoteNative ?? {};
+}
+
+export function otaSupported(): boolean {
+  return platformKind() === 'ios' && Boolean(nativeBridgeInfo().otaSupported);
+}
+
+export function nativeAppVersion(): string {
+  return nativeBridgeInfo().version || __APP_VERSION__;
+}
+
+export async function otaStatus(): Promise<{ supported: boolean; nativeVersion: string; otaVersion: string | null }> {
+  const info = nativeBridgeInfo();
+  if (platformKind() !== 'ios' || !info.otaSupported) {
+    return { supported: false, nativeVersion: info.version || __APP_VERSION__, otaVersion: null };
+  }
+  try {
+    const res = await window.webkit!.messageHandlers!.opennote!.postMessage({ cmd: 'otaStatus' });
+    return {
+      supported: Boolean(res?.supported),
+      nativeVersion: typeof res?.nativeVersion === 'string' ? res.nativeVersion : (info.version || __APP_VERSION__),
+      otaVersion: typeof res?.otaVersion === 'string' ? res.otaVersion : null,
+    };
+  } catch {
+    return { supported: true, nativeVersion: info.version || __APP_VERSION__, otaVersion: info.otaVersion ?? null };
+  }
+}
+
+export async function confirmOtaBoot(): Promise<void> {
+  if (!otaSupported()) return;
+  try {
+    await window.webkit!.messageHandlers!.opennote!.postMessage({ cmd: 'otaConfirm' });
+  } catch {
+    /* ignore */
+  }
 }
 
 interface UpdatePlugin {
@@ -65,7 +112,15 @@ export function compareVersions(a: string, b: string): number {
   return 0;
 }
 
-/** The latest release, when it is newer than the running app and has a package for this platform. */
+interface OtaManifestJson {
+  version?: string;
+  minNative?: string;
+  webAsset?: string;
+  sha256?: string;
+  size?: number;
+}
+
+/** The latest release, when it is newer than the running app and has a compatible OTA or package. */
 export async function findUpdate(current = __APP_VERSION__): Promise<AppRelease | null> {
   const t = target();
   if (!t) return null;
@@ -78,13 +133,57 @@ export async function findUpdate(current = __APP_VERSION__): Promise<AppRelease 
   const rel = res.data as { tag_name?: string; html_url?: string; draft?: boolean; prerelease?: boolean; assets?: { name: string; browser_download_url: string; size: number }[] };
   if (!rel.tag_name || rel.draft || rel.prerelease) return null;
   if (compareVersions(rel.tag_name, current) <= 0) return null;
+  const assets = rel.assets ?? [];
+
+  if (t === 'ios') {
+    const ota = await otaStatus();
+    const manifestAsset = ota.supported ? assets.find((a) => a.name.toLowerCase() === 'opennote-ota.json') : undefined;
+    if (manifestAsset) {
+      try {
+        const mRes = await httpRequest({
+          url: manifestAsset.browser_download_url,
+          headers: { Accept: 'application/json' },
+          timeoutMs: 10000,
+        });
+        const m = (typeof mRes.data === 'string' ? JSON.parse(mRes.data) : mRes.data) as OtaManifestJson | null;
+        if (
+          mRes.status === 200 &&
+          m &&
+          typeof m.version === 'string' &&
+          typeof m.minNative === 'string' &&
+          typeof m.sha256 === 'string' &&
+          /^[0-9a-f]{64}$/i.test(m.sha256) &&
+          compareVersions(m.version, current) > 0 &&
+          compareVersions(ota.nativeVersion, m.minNative) >= 0
+        ) {
+          const webName = (m.webAsset || 'OpenNote-web.zip').toLowerCase();
+          const webAsset = assets.find((a) => a.name.toLowerCase() === webName);
+          if (webAsset) {
+            return {
+              version: m.version.replace(/^v/i, ''),
+              tag: rel.tag_name,
+              url: rel.html_url ?? `https://github.com/${REPO}/releases`,
+              mode: 'ota',
+              sha256: m.sha256.toLowerCase(),
+              minNative: m.minNative,
+              asset: { name: webAsset.name, url: webAsset.browser_download_url, size: webAsset.size || m.size || 0 },
+            };
+          }
+        }
+      } catch {
+        /* Fall back cleanly to package update check */
+      }
+    }
+  }
+
   const ext = t === 'android' ? '.apk' : '.ipa';
-  const asset = (rel.assets ?? []).find((a) => a.name.toLowerCase().endsWith(ext));
+  const asset = assets.find((a) => a.name.toLowerCase().endsWith(ext));
   if (!asset) return null;
   return {
     version: rel.tag_name.replace(/^v/i, ''),
     tag: rel.tag_name,
     url: rel.html_url ?? `https://github.com/${REPO}/releases`,
+    mode: 'package',
     asset: { name: asset.name, url: asset.browser_download_url, size: asset.size },
   };
 }
@@ -113,6 +212,17 @@ export async function downloadUpdate(rel: AppRelease, onProgress: (p: UpdateProg
     const w = window as unknown as { __opennoteUpdateProgress?: (r: number, total: number) => void };
     w.__opennoteUpdateProgress = report;
     try {
+      if (rel.mode === 'ota') {
+        const res = await window.webkit!.messageHandlers!.opennote!.postMessage({
+          cmd: 'otaDownload',
+          url: rel.asset.url,
+          version: rel.version,
+          minNative: rel.minNative ?? rel.version,
+          sha256: rel.sha256 ?? '',
+        });
+        if (res?.error) throw new Error(String(res.error));
+        return 'ota-staged';
+      }
       const res = await window.webkit!.messageHandlers!.opennote!.postMessage({ cmd: 'updateDownload', url: rel.asset.url, fileName });
       if (res?.error) throw new Error(String(res.error));
       return String(res.path);
@@ -128,10 +238,15 @@ export async function downloadUpdate(rel: AppRelease, onProgress: (p: UpdateProg
  * deleted when it closes). Rejects with code 'permission' when Android first needs the user to
  * allow installs from OpenNote (its settings page has been opened).
  */
-export async function installUpdate(path: string): Promise<void> {
+export async function installUpdate(path: string, rel?: AppRelease): Promise<void> {
   const t = target();
   if (t === 'android') return plugin().install({ path });
   if (t === 'ios') {
+    if (rel?.mode === 'ota' || path === 'ota-staged') {
+      const res = await window.webkit!.messageHandlers!.opennote!.postMessage({ cmd: 'otaApply' });
+      if (res?.error) throw new Error(String(res.error));
+      return;
+    }
     const res = await window.webkit!.messageHandlers!.opennote!.postMessage({ cmd: 'updateShare', path });
     if (res?.error && res.error !== 'cancelled') throw new Error(String(res.error));
   }

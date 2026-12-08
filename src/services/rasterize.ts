@@ -43,6 +43,24 @@ function wrapText(ctx: CanvasRenderingContext2D, text: string, maxWidth: number)
   return lines;
 }
 
+/** Draws text blocks onto an already transformed canvas context. */
+export function drawTextBlocksForVlm(ctx: CanvasRenderingContext2D, textBlocks: readonly TextBlock[]): void {
+  for (const t of textBlocks) {
+    ctx.fillStyle = '#000000';
+    ctx.font = canvasFont(t);
+    ctx.textBaseline = 'top';
+    wrapText(ctx, t.text, t.width).forEach((line, i) => ctx.fillText(line, t.x, t.y + i * t.fontSize * 1.35));
+  }
+}
+
+/** Draws readable high-contrast pen strokes onto an already transformed canvas context. */
+export function drawInkForVlm(ctx: CanvasRenderingContext2D, strokes: readonly Stroke[], inkColors?: Map<string, string>): void {
+  const ink = strokes
+    .filter((s) => s.tool === 'pen')
+    .map((s) => ({ ...s, color: inkColors?.get(normalizeHex(s.color) ?? '') ?? readableInk(s.color), opacity: 1, width: Math.max(s.width, 2) }));
+  if (ink.length) drawStrokes(ctx, ink);
+}
+
 /**
  * `inkColors`: several ink colours to keep apart (inkColors.ts): each ink is drawn in its own
  * colour (light ones darkened, keeping their hue) instead of all light inks becoming black.
@@ -62,18 +80,12 @@ export function renderInkImage(strokes: Stroke[], bounds: Rect, textBlocks: Text
   ctx.scale(scale, scale);
   ctx.translate(-bounds.x, -bounds.y);
 
-  for (const t of textBlocks) {
-    ctx.fillStyle = '#000000';
-    ctx.font = canvasFont(t);
-    ctx.textBaseline = 'top';
-    wrapText(ctx, t.text, t.width).forEach((line, i) => ctx.fillText(line, t.x, t.y + i * t.fontSize * 1.35));
-  }
+  drawTextBlocksForVlm(ctx, textBlocks);
   // Highlighters carry no content for transcription; ink is drawn dark and fully opaque.
-  const ink = strokes
-    .filter((s) => s.tool === 'pen')
-    .map((s) => ({ ...s, color: inkColors?.get(normalizeHex(s.color) ?? '') ?? readableInk(s.color), opacity: 1, width: Math.max(s.width, 2) }));
-  drawStrokes(ctx, ink);
-  return canvas.toDataURL('image/png');
+  drawInkForVlm(ctx, strokes, inkColors);
+  const url = canvas.toDataURL('image/png');
+  canvas.width = canvas.height = 0;
+  return url;
 }
 
 export function boundsOfStrokes(strokes: Stroke[], textBlocks: TextBlock[] = []): Rect | null {

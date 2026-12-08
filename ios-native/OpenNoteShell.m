@@ -173,6 +173,21 @@ extern bool opennote_viewport_has_push(void);
 extern char *opennote_viewport_poll(void);
 extern char *opennote_viewport_pen(bool down);
 extern void opennote_viewport_free(char *p);
+
+// Verified OTA web-bundle manager (crates/native ota_service.rs).
+extern char *opennote_ota_boot_root(const char *ota_dir, const char *native_ver, char **out_version, bool *out_rolled_back);
+extern bool opennote_ota_install_zip(const char *zip_path, const char *ota_dir, const char *version, const char *min_native, const char *expected_sha256, const char *native_ver, char **out_err);
+extern bool opennote_ota_confirm(const char *ota_dir);
+extern bool opennote_ota_mark_booting(const char *ota_dir, const char *version);
+extern void opennote_ota_clear(const char *ota_dir);
+extern char *opennote_ota_active_version(const char *ota_dir, const char *native_ver);
+extern void opennote_ota_free(char *p);
+
+static NSString *ONOtaDir(void) {
+    NSString *appSupport = NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory, NSUserDomainMask, YES).firstObject
+        ?: NSTemporaryDirectory();
+    return [[appSupport stringByAppendingPathComponent:@"OpenNote"] stringByAppendingPathComponent:@"ota"];
+}
 /** The web view the camera is pushed to (the canvas thread evaluates it on the main thread). */
 static __weak WKWebView *gCameraWebView;
 
@@ -1537,7 +1552,15 @@ static void ONStartCanvasThread(void) {
 - (void)loadView {
     WKWebViewConfiguration *config = [[WKWebViewConfiguration alloc] init];
     self.schemeHandler = [[ONSchemeHandler alloc] init];
-    self.schemeHandler.root = [[[NSBundle mainBundle].resourcePath stringByAppendingPathComponent:@"public"] stringByStandardizingPath];
+    NSString *bundledRoot = [[[NSBundle mainBundle].resourcePath stringByAppendingPathComponent:@"public"] stringByStandardizingPath];
+    char *otaVerC = NULL;
+    bool otaRolledBack = false;
+    char *otaRootC = opennote_ota_boot_root(ONOtaDir().UTF8String, kVersion.UTF8String, &otaVerC, &otaRolledBack);
+    NSString *otaVer = otaVerC ? [NSString stringWithUTF8String:otaVerC] : nil;
+    NSString *otaRoot = otaRootC ? [NSString stringWithUTF8String:otaRootC] : nil;
+    if (otaVerC) opennote_ota_free(otaVerC);
+    if (otaRootC) opennote_ota_free(otaRootC);
+    self.schemeHandler.root = (otaRoot.length > 0) ? [otaRoot stringByStandardizingPath] : bundledRoot;
     [config setURLSchemeHandler:self.schemeHandler forURLScheme:kScheme];
     config.allowsInlineMediaPlayback = YES;
     config.mediaTypesRequiringUserActionForPlayback = WKAudiovisualMediaTypeNone;
@@ -1561,9 +1584,16 @@ static void ONStartCanvasThread(void) {
 
     WKUserContentController *ucc = config.userContentController;
     NSProcessInfo *info = [NSProcessInfo processInfo];
-    NSString *bootstrap = [NSString stringWithFormat:@"window.OpenNoteNative = { platform: 'ios', version: '%@', fullFrameRate: %@, pageRate: '%@', unlockFailed: %@, maxFps: %ld, nativePinch: true, rustInk: true, nativeCanvas: %@, nativeViewport: %@, lowPower: %@, thermal: %ld, nativeCrash: %@ };",
+    NSString *otaVerJs = @"null";
+    if (otaVer.length > 0) {
+        NSData *oj = [NSJSONSerialization dataWithJSONObject:@[ otaVer ] options:0 error:nil];
+        NSString *oa = oj ? [[NSString alloc] initWithData:oj encoding:NSUTF8StringEncoding] : nil;
+        if (oa.length > 2) otaVerJs = [oa substringWithRange:NSMakeRange(1, oa.length - 2)];
+    }
+    NSString *bootstrap = [NSString stringWithFormat:@"window.OpenNoteNative = { platform: 'ios', version: '%@', fullFrameRate: %@, pageRate: '%@', unlockFailed: %@, maxFps: %ld, nativePinch: true, rustInk: true, nativeCanvas: %@, nativeViewport: %@, lowPower: %@, thermal: %ld, nativeCrash: %@, otaSupported: true, otaVersion: %@, otaRolledBack: %@ };",
                                                      kVersion, fullFrameRate ? @"true" : @"false", pageRate, unlockFailed ? @"true" : @"false", (long)ONMaxFramesPerSecond(),
-                                                     nativeCanvas ? @"true" : @"false", nativeCanvas ? @"true" : @"false", info.lowPowerModeEnabled ? @"true" : @"false", (long)info.thermalState, nativeCrashJs];
+                                                     nativeCanvas ? @"true" : @"false", nativeCanvas ? @"true" : @"false", info.lowPowerModeEnabled ? @"true" : @"false", (long)info.thermalState, nativeCrashJs,
+                                                     otaVerJs, otaRolledBack ? @"true" : @"false"];
     [ucc addUserScript:[[WKUserScript alloc] initWithSource:bootstrap injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:YES]];
     [ucc addScriptMessageHandlerWithReply:self contentWorld:[WKContentWorld pageWorld] name:@"opennote"];
     // Native live ink (fire and forget: no reply, so no round trip).
@@ -1773,6 +1803,36 @@ static void ONStartCanvasThread(void) {
     } else if ([cmd isEqualToString:@"updateCleanup"]) {
         [[NSFileManager defaultManager] removeItemAtPath:ONUpdatesDir() error:nil];
         replyHandler(@{}, nil);
+    } else if ([cmd isEqualToString:@"otaStatus"]) {
+        char *av = opennote_ota_active_version(ONOtaDir().UTF8String, kVersion.UTF8String);
+        NSString *ver = av ? [NSString stringWithUTF8String:av] : nil;
+        if (av) opennote_ota_free(av);
+        replyHandler(@{@"supported": @YES, @"nativeVersion": kVersion, @"otaVersion": ver ?: [NSNull null]}, nil);
+    } else if ([cmd isEqualToString:@"otaDownload"]) {
+        [self handleOtaDownload:msg reply:replyHandler];
+    } else if ([cmd isEqualToString:@"otaApply"]) {
+        char *av = opennote_ota_active_version(ONOtaDir().UTF8String, kVersion.UTF8String);
+        NSString *ver = av ? [NSString stringWithUTF8String:av] : nil;
+        if (av) opennote_ota_free(av);
+        if (!ver.length) {
+            replyHandler(@{@"error": @"No verified OTA bundle staged"}, nil);
+            return;
+        }
+        NSString *otaCurrent = [[ONOtaDir() stringByAppendingPathComponent:@"current"] stringByStandardizingPath];
+        opennote_ota_mark_booting(ONOtaDir().UTF8String, ver.UTF8String);
+        self.schemeHandler.root = otaCurrent;
+        replyHandler(@{@"ok": @YES, @"version": ver}, nil);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            NSURL *appURL = [NSURL URLWithString:[NSString stringWithFormat:@"%@://app/", kScheme]];
+            [self.webView loadRequest:[NSURLRequest requestWithURL:appURL]];
+        });
+    } else if ([cmd isEqualToString:@"otaConfirm"]) {
+        bool ok = opennote_ota_confirm(ONOtaDir().UTF8String);
+        replyHandler(@{@"ok": @(ok)}, nil);
+    } else if ([cmd isEqualToString:@"otaClear"]) {
+        opennote_ota_clear(ONOtaDir().UTF8String);
+        self.schemeHandler.root = [[[NSBundle mainBundle].resourcePath stringByAppendingPathComponent:@"public"] stringByStandardizingPath];
+        replyHandler(@{@"ok": @YES}, nil);
     } else if ([cmd isEqualToString:@"print"]) {
         [self handlePrint:msg reply:replyHandler];
     } else if ([cmd isEqualToString:@"pdfPage"]) {
@@ -1919,6 +1979,67 @@ static NSString *ONUpdatesDir(void) {
         reply(completed ? @{@"ok": @YES} : @{@"error": @"cancelled"}, nil);
     };
     [self presentViewController:avc animated:YES completion:nil];
+}
+
+- (void)handleOtaDownload:(NSDictionary *)msg reply:(void (^)(id, NSString *))reply {
+    NSURL *url = [NSURL URLWithString:msg[@"url"] ?: @""];
+    NSString *version = [msg[@"version"] isKindOfClass:[NSString class]] ? msg[@"version"] : @"";
+    NSString *minNative = [msg[@"minNative"] isKindOfClass:[NSString class]] ? msg[@"minNative"] : @"";
+    NSString *sha256 = [msg[@"sha256"] isKindOfClass:[NSString class]] ? msg[@"sha256"] : @"";
+    if (!url || ![url.scheme isEqualToString:@"https"] || !version.length || !minNative.length || sha256.length != 64) {
+        reply(@{@"error": @"Invalid OTA update request"}, nil);
+        return;
+    }
+    __weak ONViewController *weakSelf = self;
+    __block NSTimer *progressTimer = nil;
+    NSURLSessionConfiguration *sc = [NSURLSessionConfiguration defaultSessionConfiguration];
+    sc.timeoutIntervalForRequest = 45;
+    sc.timeoutIntervalForResource = 600;
+    NSURLSession *session = [NSURLSession sessionWithConfiguration:sc];
+    NSURLSessionDownloadTask *task = [session downloadTaskWithURL:url completionHandler:^(NSURL *location, NSURLResponse *response, NSError *error) {
+        NSInteger status = [response isKindOfClass:[NSHTTPURLResponse class]] ? ((NSHTTPURLResponse *)response).statusCode : 0;
+        if (error || status / 100 != 2 || !location) {
+            NSString *failure = error ? (error.localizedDescription ?: @"Download failed") : [NSString stringWithFormat:@"HTTP %ld", (long)status];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [progressTimer invalidate];
+                [session finishTasksAndInvalidate];
+                reply(@{@"error": failure}, nil);
+            });
+            return;
+        }
+        NSString *tempZip = [NSTemporaryDirectory() stringByAppendingPathComponent:@"opennote-ota-download.zip"];
+        NSFileManager *fm = [NSFileManager defaultManager];
+        [fm removeItemAtPath:tempZip error:nil];
+        NSError *mvErr = nil;
+        if (![fm moveItemAtURL:location toURL:[NSURL fileURLWithPath:tempZip] error:&mvErr]) {
+            NSString *failure = mvErr.localizedDescription ?: @"Could not stage archive";
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [progressTimer invalidate];
+                [session finishTasksAndInvalidate];
+                reply(@{@"error": failure}, nil);
+            });
+            return;
+        }
+        dispatch_async(ONRustQueue(), ^{
+            char *errC = NULL;
+            bool ok = opennote_ota_install_zip(tempZip.UTF8String, ONOtaDir().UTF8String, version.UTF8String, minNative.UTF8String, sha256.UTF8String, kVersion.UTF8String, &errC);
+            [fm removeItemAtPath:tempZip error:nil];
+            NSString *errMsg = errC ? [NSString stringWithUTF8String:errC] : nil;
+            if (errC) opennote_ota_free(errC);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [progressTimer invalidate];
+                [session finishTasksAndInvalidate];
+                reply(ok ? @{@"ok": @YES, @"version": version} : @{@"error": errMsg ?: @"OTA verification failed"}, nil);
+            });
+        });
+    }];
+    progressTimer = [NSTimer timerWithTimeInterval:0.25 repeats:YES block:^(NSTimer *t) {
+        NSString *js = [NSString stringWithFormat:@"window.__opennoteUpdateProgress&&window.__opennoteUpdateProgress(%lld,%lld)",
+                                                  task.countOfBytesReceived, task.countOfBytesExpectedToReceive];
+        [weakSelf.webView evaluateJavaScript:js completionHandler:nil];
+    }];
+    [[NSRunLoop mainRunLoop] addTimer:progressTimer forMode:NSRunLoopCommonModes];
+    [task resume];
 }
 
 - (void)handleShare:(NSDictionary *)msg reply:(void (^)(id, NSString *))reply {

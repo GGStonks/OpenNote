@@ -1,15 +1,17 @@
 import { splitIntoPages } from '../editor/sheets';
 import { zLayers } from '../editor/zorder';
-import React, { useState } from 'react';
-import { X, FileText, FileCode, Printer, Download, Save, Check, FolderDown, Share2 } from 'lucide-react';
+import React, { useEffect, useRef, useState } from 'react';
+import { X, FileText, FileCode, Printer, Download, Save, Check, FolderDown, Share2, Sparkles, Loader2 } from 'lucide-react';
 import { NoteDocument } from '../types';
+import { AppSettings } from '../settings';
+import { convertNoteToLatex, PdfLatexProgress } from '../services/pdfToLatex';
 import { latexForDocument, renderLatexContent, escapeHtml } from '../services/latexRender';
 import { layerSvg, svgHead } from '../services/svgExport';
 import { prepareTikz, renderTikzPreview } from '../services/tikzEngine';
 import { convertStrokesToTikz } from '../services/shapeRecognition';
 import { paperHex, paperIsDark, paperSvg } from './CanvasPage';
 import { textHeight } from '../editor/selection';
-import { ExportMode, canMakePdf, exportFile, exportOffersBoth } from '../platform';
+import { ExportMode, HttpAbortError, canMakePdf, exportFile, exportOffersBoth } from '../platform';
 import { textCssString } from '../editor/textStyle';
 import { RICH_TEXT_CSS, listMarkers, parasOf, richTextClass, textBlockHtml } from '../editor/richText';
 import type { TextBlock } from '../types';
@@ -59,6 +61,7 @@ interface ExportModalProps {
   isOpen: boolean;
   onClose: () => void;
   document: NoteDocument;
+  settings?: AppSettings;
   onPdf: (mode?: ExportMode) => void;
   onPrint: () => void;
   onError: (msg: string) => void;
@@ -221,8 +224,9 @@ function useExportRun(onClose: () => void, onError: (msg: string) => void) {
       if (where) setSaved(where);
       else onClose();
     } catch (err) {
+      if (err instanceof HttpAbortError || (err instanceof Error && err.name === 'AbortError')) return;
       const msg = err instanceof Error ? err.message : String(err);
-      if (!/cancel/i.test(msg)) onError(`Export failed: ${msg}`);
+      if (!/cancel|abort/i.test(msg)) onError(`Export failed: ${msg}`);
     } finally {
       setBusy(false);
     }
@@ -295,14 +299,54 @@ export const SelectionExportModal: React.FC<{
   );
 };
 
-export const ExportModal: React.FC<ExportModalProps> = ({ isOpen, onClose, document: doc, onPdf, onPrint, onError }) => {
+export const ExportModal: React.FC<ExportModalProps> = ({ isOpen, onClose, document: doc, settings, onPdf, onPrint, onError }) => {
   const [includeInk, setIncludeInk] = useState(true);
+  const [qwenProgress, setQwenProgress] = useState<PdfLatexProgress | null>(null);
+  const qwenAbortRef = useRef<AbortController | null>(null);
   const { busy, saved, run } = useExportRun(onClose, onError);
+
+  useEffect(() => {
+    if (!isOpen) {
+      qwenAbortRef.current?.abort();
+      qwenAbortRef.current = null;
+      setQwenProgress(null);
+    }
+    return () => {
+      qwenAbortRef.current?.abort();
+      qwenAbortRef.current = null;
+    };
+  }, [isOpen]);
+
   useBack(isOpen, onClose);
   if (!isOpen) return null;
 
   const b = baseName(doc);
   const Format: React.FC<{ icon: React.ReactNode; title: string; sub: string; tint: string; onExport: (mode?: ExportMode) => void; children?: React.ReactNode }> = (props) => <FormatCard {...props} busy={busy} />;
+
+  const exportQwenLatex = (m?: ExportMode) => {
+    if (!settings) return;
+    qwenAbortRef.current?.abort();
+    const ac = new AbortController();
+    qwenAbortRef.current = ac;
+    setQwenProgress({ current: 0, total: Math.max(1, splitIntoPages(doc).length), detail: 'Preparing pages…' });
+    void run(
+      `${b}.tex`,
+      async () => {
+        try {
+          const res = await convertNoteToLatex(doc, settings, {
+            signal: ac.signal,
+            onProgress: (p) => setQwenProgress(p),
+          });
+          return res.tex;
+        } finally {
+          if (qwenAbortRef.current === ac) qwenAbortRef.current = null;
+          setQwenProgress(null);
+        }
+      },
+      'application/x-tex',
+      m,
+    );
+  };
 
   return (
     <div className="fixed inset-0 bg-black/50 backdrop-blur-sm z-50 flex items-end sm:items-center justify-center sm:p-4 overscroll-contain" data-no-pan data-viewport-hole>
@@ -329,6 +373,34 @@ export const ExportModal: React.FC<ExportModalProps> = ({ isOpen, onClose, docum
               Include remaining handwriting as TikZ drawings
             </label>
           </Format>
+          {settings && (
+            <Format
+              icon={<Sparkles className="w-5 h-5" />}
+              tint="bg-violet-100 text-violet-600 dark:bg-violet-900/40"
+              title="Whole Note / PDF → LaTeX via Qwen4 (.tex)"
+              sub="Reads every page (PDFs, handwriting, text, math) with Qwen4 into one .tex document"
+              onExport={exportQwenLatex}
+            >
+              {qwenProgress && (
+                <div className="flex items-center justify-between gap-2 text-xs rounded-xl bg-violet-50 dark:bg-violet-900/30 text-violet-800 dark:text-violet-200 px-3 py-2">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <Loader2 className="w-3.5 h-3.5 animate-spin flex-shrink-0" />
+                    <span className="truncate">
+                      {qwenProgress.total > 0 ? `Page ${qwenProgress.current}/${qwenProgress.total} · ` : ''}
+                      {qwenProgress.detail}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => qwenAbortRef.current?.abort()}
+                    className="px-2 py-0.5 rounded-lg bg-white/80 dark:bg-ui-raised text-violet-700 dark:text-violet-200 font-semibold hover:bg-white flex-shrink-0"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              )}
+            </Format>
+          )}
           <Format icon={<FileText className="w-5 h-5" />} tint="bg-blue-100 text-blue-600 dark:bg-blue-900/40" title="Markdown (.md)" sub="Obsidian / GitHub compatible ($$ math, latex code blocks)" onExport={(m) => run(`${b}.md`, buildMarkdown(doc), 'text/markdown', m)} />
           <Format icon={<Save className="w-5 h-5" />} tint="bg-gray-100 text-gray-700 dark:bg-gray-800 dark:text-gray-300" title="OpenNote file (.opennote)" sub="Full-fidelity note (ink with pressure, blocks) for backup or another device" onExport={(m) => run(`${b}.opennote`, async () => JSON.stringify({ ...doc, files: await filesForBackup([doc]) }), 'application/json', m)} />
           {canMakePdf() && (
