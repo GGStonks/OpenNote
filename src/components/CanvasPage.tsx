@@ -27,7 +27,7 @@ import { prewarmTools } from '../editor/prewarm';
 import { ShapeHandle, SnapAdjust, adjustSnappedShape, dragHandle, shapeHandles } from '../editor/shapeEdit';
 import { XY } from '../ink/spline';
 import { haptic } from '../platform';
-import { cameraFeed, canvasFellBack, canvasHealth, deskRgba, documentEraseCheck, documentDrawCheck, documentSelect, documentSnapCheck, documentTransformCheck, documentStart, documentStop, fallBackFromNativeCanvas, forgetImage, imageKey, mirrorLaser, rustCanvasImageStatus, rustGetCanvasStats, rustSetCanvasFrame, rustSetCanvasOverlay, rustSetCanvasScene, rustSetCanvasSelection } from '../services/rustCore';
+import { cameraFeed, canvasFellBack, canvasHealth, deskRgba, documentErase, documentEraseCheck, documentDrawCheck, documentSelect, documentSnapCheck, documentTransformCheck, documentStart, documentStop, fallBackFromNativeCanvas, forgetImage, imageKey, mirrorLaser, rustCanvasImageStatus, rustGetCanvasStats, rustSetCanvasFrame, rustSetCanvasOverlay, rustSetCanvasScene, rustSetCanvasSelection } from '../services/rustCore';
 import { useCanvasPageStream, useSheetWindow } from '../services/canvasPages';
 import { GestureBus } from '../editor/gestures';
 import {
@@ -3129,10 +3129,14 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
       editor.commitPage(page.id, (p) => ({ ...p, strokes: [...p.strokes, stroke] }));
       if (d.snapped && d.snapN && d.tool === 'pen' && !d.smart) documentSnapCheck(page.id, stroke.id, d.points.slice(0, d.snapN), style.width, d.snapPen);
     } else if (d.tool === 'eraser') {
-      editor.endGesture();
       const log = eraseLog.current;
       eraseLog.current = null;
-      if (log) documentEraseCheck(page.id, log.mode, log.r, log.at);
+      // The gesture's result as Rust makes it, applied when it is the page's own (S2 step 3).
+      const pid = page.id;
+      editor.endGesture(
+        log ? (own) => documentErase(pid, log.mode, log.r, log.at, own) : undefined,
+        log ? () => documentEraseCheck(pid, log.mode, log.r, log.at) : undefined
+      );
       if (pointerType === 'touch') eraserPos.current = null;
     } else if (!cancelled && d.tool === 'lasso') {
       // The rectangle and the freehand lasso select alike: the rectangle is a lasso of its four

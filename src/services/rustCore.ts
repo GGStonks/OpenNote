@@ -654,6 +654,99 @@ export function documentEraseCheck(pageId: string, mode: string, radius: number,
 }
 
 /**
+ * Eraser gestures done by Rust (docs/native-editor.md S2 step 3): `same` answers applied, `differ`
+ * not (the page's own kept, `last` why), `late` not in time; `ms` the longest wait.
+ */
+export const docEraseExact = { same: 0, differ: 0, last: '', late: 0, ms: 0 };
+if (typeof window !== 'undefined') (window as unknown as { __opennoteDocErase?: unknown }).__opennoteDocErase = docEraseExact;
+
+/** Two JSON-like values alike, numbers within `tol`, absent and null fields alike. */
+function closeValue(a: unknown, b: unknown, tol: number): boolean {
+  if (typeof a === 'number' && typeof b === 'number') return Math.abs(a - b) <= tol || Object.is(a, b);
+  if (typeof a !== 'object' || typeof b !== 'object' || a === null || b === null) return (a ?? null) === (b ?? null);
+  if (Array.isArray(a) !== Array.isArray(b)) return false;
+  const keys = (o: object) => Object.keys(o).filter((k) => (o as Record<string, unknown>)[k] != null);
+  const ka = keys(a), kb = keys(b);
+  return ka.length === kb.length && ka.every((k) => closeValue((a as Record<string, unknown>)[k], (b as Record<string, unknown>)[k], tol));
+}
+
+/** A value as the page keeps it: null fields left out (Rust writes an absent field as null). */
+function withoutNulls<T>(v: T): T {
+  if (Array.isArray(v)) return v.map(withoutNulls) as T;
+  if (typeof v !== 'object' || v === null) return v;
+  return Object.fromEntries(Object.entries(v).filter(([, x]) => x != null).map(([k, x]) => [k, withoutNulls(x)])) as T;
+}
+
+/**
+ * An eraser gesture ending (useNoteEditor `endGesture`'s answer): Rust does it on the page as it
+ * was before it (crates/native `documentErase`, crates/ink) and answers with the page's strokes:
+ * the ones it kept by their keys, the pieces it cut whole. When that is the page's own result
+ * (`own`; pieces within 1e-6 page px, their ids the page's), resolves with the note holding Rust's
+ * strokes, which the editor puts in place of its own; else null (its own stays). Undefined where
+ * Rust does not hold the page and the whole note.
+ */
+export function documentErase(pageId: string, mode: string, radius: number, at: { x: number; y: number }[][], own: NoteDocument): Promise<NoteDocument | null> | undefined {
+  const page = own.pages.find((p) => p.id === pageId);
+  if (!docOn || !docNote || !page || !docHeld.has(pageId) || !at.length) return undefined;
+  const t0 = performance.now();
+  const req = { pageId, mode, radius, at: at.map((call) => call.map((q) => [q.x, q.y])) };
+  // The gesture's last preview reaches Rust's copy first (previews are sent at most every 120 ms).
+  docFlush();
+  let result: NoteDocument | null = null;
+  const work = async (): Promise<NoteDocument | null> => {
+    const { meta } = await rustCall('documentErase', req);
+    const got = meta.strokes as ([number, Record<string, unknown> | null] | { s: Stroke })[] | undefined;
+    const fail = (why: string) => {
+      docEraseExact.differ++;
+      docEraseExact.last = why;
+      crashLog.event('doc-erase', { mode, applied: false, why: why.slice(0, 300) });
+      return null;
+    };
+    if (!Array.isArray(got)) return fail(String(meta.error ?? 'no answer'));
+    if (got.length !== page.strokes.length) return fail(`strokes: ${got.length} against ${page.strokes.length}`);
+    const byKey = keysOf(own, docNote ?? own);
+    const strokes: Stroke[] = [];
+    for (let i = 0; i < got.length; i++) {
+      const mine = page.strokes[i], g = got[i];
+      if (Array.isArray(g)) {
+        const o = byKey.get(g[0]) as Stroke | undefined;
+        if (!o) return fail(`no object for key ${g[0]}`);
+        const kept = g[1] && !holds(o, g[1]) ? ({ ...o, ...g[1] } as Stroke) : o;
+        if (kept !== mine && !sameValue(kept, mine)) return fail(`strokes[${i}] ${mine.id}: kept ${kept.id}`);
+        strokes.push(mine);
+      } else {
+        const piece = withoutNulls({ ...g.s, id: mine.id }) as Stroke;
+        if (!closeValue(piece, mine, 1e-6)) return fail(`strokes[${i}] ${mine.id}: piece`);
+        strokes.push(piece);
+      }
+    }
+    docEraseExact.same++;
+    return { ...own, pages: own.pages.map((p) => (p === page ? { ...p, strokes } : p)) };
+  };
+  // A failed question leaves Rust's copy as it was (docQueue would count it out of step).
+  const answer = docQueue(async () => {
+    try {
+      result = await work();
+    } catch (e) {
+      docEraseExact.differ++;
+      docEraseExact.last = e instanceof Error ? e.message : String(e);
+    }
+  }).then(() => result);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<null>((r) => {
+    timer = setTimeout(() => {
+      docEraseExact.late++;
+      r(null);
+    }, HISTORY_WAIT_MS);
+  });
+  return Promise.race([answer.then((d) => {
+    clearTimeout(timer);
+    docEraseExact.ms = Math.max(docEraseExact.ms, Math.round(performance.now() - t0));
+    return d;
+  }), late]);
+}
+
+/**
  * A selection's move, resize or turn just committed: with `opennote_doc_check`, Rust redoes it on
  * the page as it was before it (crates/native `documentTransformCheck`, crates/shapes
  * `transform_selection`) and compares with the page's own result (docs/native-editor.md S2 step 5,

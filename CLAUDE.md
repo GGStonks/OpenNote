@@ -242,7 +242,11 @@ Smoothness lives in the camera, which the DOM and the canvas share; never in one
   after it, in order); else its own, Rust's copy sent whole again (`doc-history` `exact: false`).
   `HISTORY_WAIT_MS` (400) without an answer: its own (`late`). The page's stacks still give the
   check and the fallback. `--native --only doccheck`: 34 answers applied, 0 differing, 0 late,
-  longest wait 19 ms through the bench's stand-in shell. The lasso
+  longest wait 19 ms through the bench's stand-in shell. An eraser gesture's result is Rust's
+  too (S2 step 3): useNoteEditor `endGesture`'s answer asks `documentErase` (the gesture done on
+  the page as it was before it: kept strokes by key, pieces whole) and puts Rust's strokes in place
+  of its own, when they are its own within 1e-6 px, before the gesture becomes a step; changes
+  made meanwhile wait (`doccheck erasers applied`: 2 of 2, longest wait 118 ms). The lasso
   is answered from the copy (`documentSelect`; the page's selectInLasso when it cannot).
   `opennote_doc_check` = '1' also computes each lasso both ways (`doc-check`). and redoes each eraser gesture in Rust
   (crates/ink, on the page as it was before it: the gesture's changes taken back) against the

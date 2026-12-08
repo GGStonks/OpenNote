@@ -2580,11 +2580,16 @@ if (ONLY.has('doccheck')) {
   console.log(`doccheck history exact: ${exact?.same} of Rust's answers applied (each the page's own result, object for object), ${exact?.differ} differing${exact?.last ? ` (${exact.last})` : ''}, ${exact?.late} late; longest wait ${exact?.ms} ms; title after redo "${title}"${exactOk ? '  ok' : '  FAIL'}`);
   if (!exactOk) process.exitCode = 1;
   // The two eraser gestures, redone by Rust (crates/ink) from the page before each.
-  const erases = crumbs.filter((c) => c.kind === 'doc-erase');
+  const erases = crumbs.filter((c) => c.kind === 'doc-erase' && 'same' in c);
   const eraseOk = st.eraseChecks === 2 && st.eraseDiffer === 0;
   console.log(`doccheck erasers: ${st.eraseChecks} gestures redone by Rust (${erases.map((c) => `${c.mode} ${c.rust}/${c.strokes}, ${c.pieces} cut`).join(', ')}), ${st.eraseDiffer} differing${eraseOk ? '  ok' : '  FAIL'}`);
   for (const c of erases.filter((x) => !x.same)) console.log('doccheck erase differs', c.diff);
   if (!eraseOk) process.exitCode = 1;
+  // Each eraser gesture's result as Rust made it (documentErase), put in place of the page's own.
+  const er = await page.evaluate(() => window.__opennoteDocErase ?? null);
+  const appliedOk = er && er.same === 2 && er.differ === 0 && er.late === 0;
+  console.log(`doccheck erasers applied: ${er?.same} of the gestures' results Rust's (the page's own, pieces within 1e-6 px), ${er?.differ} differing${er?.last ? ` (${er.last})` : ''}, ${er?.late} late; longest wait ${er?.ms} ms${appliedOk ? '  ok' : '  FAIL'}`);
+  if (!appliedOk) process.exitCode = 1;
   // The four selection transforms, redone by Rust (crates/shapes) from the page before each.
   const tfs = crumbs.filter((c) => c.kind === 'doc-transform');
   const tfOk = st.transformChecks === 4 && st.transformDiffer === 0 && !transformsMissing;

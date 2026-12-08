@@ -93,7 +93,13 @@ replacement has shipped and matched it.
   3. Erasers (stroke, precision: crates/ink) and the highlighter the same way. First in shadow
      (in): with `opennote_doc_check` each eraser gesture is redone by Rust on its copy of the
      page as it was before it and compared with the page's result (`documentEraseCheck`, pieces
-     matched by what they hold; `doccheck`: both modes, 11 pieces cut, 0 differing).
+     matched by what they hold; `doccheck`: both modes, 11 pieces cut, 0 differing). Then Rust's
+     result applied (in): as an eraser gesture ends the editor asks Rust (`documentErase`: the
+     gesture done on its copy of the page as it was before it, the kept strokes answered by the
+     page's keys, the pieces whole) and, when that is its own result (pieces within 1e-6 page px),
+     puts Rust's strokes in place of its own before the gesture becomes an undo step; changes
+     made meanwhile wait, as for undo (`doccheck`: 2 of 2 applied, the longest wait 118 ms on the
+     bench's 3,000-stroke page). The page still draws the gesture's previews itself.
   4. Undo / redo and z-order in Rust; the page only saves what Rust changed. First in shadow
      (in): Rust keeps the history by the editor's rules from ordered edits and checks every undo
      and redo against the page's own result; then Rust's result becomes the one applied (in):
@@ -103,8 +109,8 @@ replacement has shipped and matched it.
      (changes made while it waits follow it), else its own and Rust's copy is sent again
      (`doccheck`: 34 of 34 applied, the longest wait 19 ms). Next: the page's own stacks go
      (Rust's answer alone, the page keeping the objects Rust's history names), then tools whose
-     work Rust does (erasers, transforms) answer the same way, so the page applies Rust's changes
-     instead of making them.
+     work Rust does answer the same way (erasers: in, step 3; transforms next), so the page
+     applies Rust's changes instead of making them.
   5. Shapes, the Draw tool, text placement, the laser; selection moves (crates/shapes). Selection
      moves in shadow (in): with `opennote_doc_check` each committed move, resize, stretch or turn
      is redone by Rust (`transform_selection`) on the page as it was before it and compared with

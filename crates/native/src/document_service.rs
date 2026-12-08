@@ -1157,6 +1157,37 @@ pub fn document_erase_check(meta: &str) -> Result<(String, Vec<u8>), String> {
     })
 }
 
+/// `documentErase` (docs/native-editor.md S2 step 3): the open eraser gesture done by Rust
+/// (crates/ink, as `documentEraseCheck`) on the page as it was before the gesture (the gesture's
+/// changes so far taken back; the page itself with no gesture open), before the editor ends it.
+/// Replies the page's strokes after it, in order: `[v, fields]` for a stroke kept (the page's
+/// object by its key, with the fields silent changes set since) and `{ s }` for a piece Rust cut
+/// (the stroke whole, its id Rust's own). The page applies it when it is its own result.
+pub fn document_erase(meta: &str) -> Result<(String, Vec<u8>), String> {
+    let r: EraseReq = serde_json::from_str(meta).map_err(|e| format!("documentErase: {e}"))?;
+    with_doc(|d| {
+        let mut before = d.pages.get(&r.page_id).ok_or_else(|| format!("page {} not held", r.page_id))?.clone();
+        for c in d.gesture.iter().flatten().rev().filter(|c| c.page == r.page_id) {
+            let (s, l, t, i) = list_mut(&mut before);
+            replay(s, &c.strokes, true)?;
+            replay(l, &c.latex, true)?;
+            replay(t, &c.text, true)?;
+            replay(i, &c.image, true)?;
+        }
+        let keys: HashMap<String, (u64, Option<serde_json::Map<String, Value>>)> =
+            before.strokes.iter().map(|k| (k.stroke().id, (k.v, k.fields.clone()))).collect();
+        let out = erase(before.strokes.iter().map(|s| s.stroke()).collect(), &r);
+        let mut strokes = Vec::with_capacity(out.len());
+        for s in &out {
+            match keys.get(&s.id) {
+                Some((v, f)) if !s.id.starts_with(PIECE) => strokes.push(json!([v, f])),
+                _ => strokes.push(json!({ "s": s })),
+            }
+        }
+        Ok((json!({ "strokes": strokes }).to_string(), Vec::new()))
+    })
+}
+
 /// A selection's transform to redo (`documentTransformCheck`): as the page's selection.ts
 /// `transformSelection` takes it.
 #[derive(Deserialize)]
@@ -1656,6 +1687,29 @@ mod tests {
         assert_eq!(check("partial", json!([[[20, 200]]]))["same"], json!(false));
         let st = status();
         assert_eq!((st["eraseChecks"].as_u64(), st["eraseDiffer"].as_u64()), (Some(4), Some(2)));
+    }
+
+    /// The open eraser gesture done by Rust, before the editor ends it: the page's kept strokes
+    /// by their keys, the pieces it cut whole; with no gesture open, from the page as it is.
+    #[test]
+    fn an_open_eraser_gesture_is_answered_with_the_page_keys_and_the_pieces() {
+        let _l = lock();
+        let erase = |mode: &str, at: Value| call(|m, _| document_erase(m), json!({ "pageId": "p", "mode": mode, "radius": 6, "at": at }), &[]);
+        abc();
+        let keys: Vec<u64> = with_doc(|d| d.pages["p"].strokes.iter().map(|k| k.v).collect());
+        // The stroke eraser over b, its preview already in the copy: a and c, by their keys.
+        kind("begin");
+        change("preview", json!([[1, "b"]]), vec![]);
+        let r = erase("stroke", json!([[[30, 200]]]));
+        assert_eq!(r["strokes"], json!([[keys[0], null], [keys[2], null]]), "{r}");
+        kind("end");
+        // The precision eraser through b's middle, no gesture open: a, two pieces of b, c.
+        abc();
+        let r = erase("partial", json!([[[32, 200]]]));
+        let got = r["strokes"].as_array().unwrap();
+        assert_eq!(got.len(), 4, "{r}");
+        assert_eq!((got[0].clone(), got[3].clone()), (json!([keys[0], null]), json!([keys[2], null])));
+        assert!(got[1]["s"]["points"].as_array().is_some_and(|p| !p.is_empty()) && got[2]["s"]["id"].as_str().is_some_and(|id| id.starts_with(PIECE)), "{r}");
     }
 
     /// A selection's move committed by the page, redone by Rust from the page before it: the

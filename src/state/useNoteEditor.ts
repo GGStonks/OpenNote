@@ -23,12 +23,18 @@ const MAX_SAVE_DELAY_MS = 5000;
 
 export type PageUpdater = (page: NotePage) => NotePage;
 
+/**
+ * Asked as a gesture ends, with the document as the editor made it: Rust's result for the gesture
+ * when it is the editor's own (null when it is not), undefined when Rust cannot answer.
+ */
+export type GestureAnswer = (own: NoteDocument) => Promise<NoteDocument | null> | undefined;
+
 /** The page-level operations; a stable object, so memoised pages do not re-render on every edit. */
 export interface PageOps {
   commitPage: (pageId: string, updater: PageUpdater) => void;
   beginGesture: () => void;
   previewPage: (pageId: string, updater: PageUpdater) => void;
-  endGesture: () => void;
+  endGesture: (answer?: GestureAnswer, after?: () => void) => void;
   /** Ends a gesture leaving no trace: the document goes back to how it was before it began. */
   cancelGesture: () => void;
   silentPage: (pageId: string, updater: PageUpdater) => void;
@@ -51,7 +57,7 @@ export interface NoteEditor {
   /** Start of a continuous gesture (drag, erase, scale); changes until endGesture are one undo step. */
   beginGesture: () => void;
   previewPage: (pageId: string, updater: PageUpdater) => void;
-  endGesture: () => void;
+  endGesture: (answer?: GestureAnswer, after?: () => void) => void;
   cancelGesture: () => void;
   /** What made the current document (see ChangeKind). */
   lastChange: () => ChangeKind;
@@ -211,15 +217,40 @@ export function useNoteEditor(initial: NoteDocument, onSaved: (d: NoteDocument) 
     [setDoc, whenFree]
   );
 
-  const endGesture = useCallback(() => whenFree(() => {
-    const base = gestureBase.current;
-    gestureBase.current = null;
-    if (base) documentMirror('end', undefined, base !== docRef.current);
-    if (base && base !== docRef.current) {
-      pushUndo(base);
-      scheduleSave();
+  const endGesture = useCallback((answer?: GestureAnswer, after?: () => void) => whenFree(() => {
+    const finish = () => {
+      const base = gestureBase.current;
+      gestureBase.current = null;
+      if (base) documentMirror('end', undefined, base !== docRef.current);
+      if (base && base !== docRef.current) {
+        pushUndo(base);
+        scheduleSave();
+      }
+    };
+    // The gesture's result as Rust made it, when it is the editor's own (an eraser: services/
+    // rustCore.ts documentErase): put in place of the editor's before the gesture ends, changes
+    // made meanwhile held until then, as for undo / redo.
+    const pending = gestureBase.current ? answer?.(docRef.current) : undefined;
+    if (!pending) {
+      finish();
+      after?.();
+      return;
     }
-  }), [scheduleSave, whenFree]);
+    awaiting.current = true;
+    void pending
+      .catch(() => null)
+      .then((got) => {
+        awaiting.current = false;
+        if (got && got !== docRef.current) {
+          changeKind.current = 'gesture';
+          setDoc(got);
+          documentMirror('preview', got);
+        }
+        finish();
+        after?.();
+        drain();
+      });
+  }), [drain, scheduleSave, setDoc, whenFree]);
 
   const cancelGesture = useCallback(() => whenFree(() => {
     const base = gestureBase.current;
