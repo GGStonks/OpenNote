@@ -246,7 +246,11 @@ Smoothness lives in the camera, which the DOM and the canvas share; never in one
   too (S2 step 3): useNoteEditor `endGesture`'s answer asks `documentErase` (the gesture done on
   the page as it was before it: kept strokes by key, pieces whole) and puts Rust's strokes in place
   of its own, when they are its own within 1e-6 px, before the gesture becomes a step; changes
-  made meanwhile wait (`doccheck erasers applied`: 2 of 2, longest wait 118 ms). The lasso
+  made meanwhile wait (`doccheck erasers applied`: 2 of 2, longest wait 118 ms). So is a
+  selection's committed move, resize, stretch or turn (S2 step 5): useNoteEditor `commitPage`'s
+  answer asks `documentTransform` (selected items whole, the rest by key) and commits Rust's items
+  when they are its own within 1e-6 px (`doccheck transforms applied`: 4 of 4, longest wait
+  30 ms). The lasso
   is answered from the copy (`documentSelect`; the page's selectInLasso when it cannot).
   `opennote_doc_check` = '1' also computes each lasso both ways (`doc-check`). and redoes each eraser gesture in Rust
   (crates/ink, on the page as it was before it: the gesture's changes taken back) against the

@@ -2591,11 +2591,16 @@ if (ONLY.has('doccheck')) {
   console.log(`doccheck erasers applied: ${er?.same} of the gestures' results Rust's (the page's own, pieces within 1e-6 px), ${er?.differ} differing${er?.last ? ` (${er.last})` : ''}, ${er?.late} late; longest wait ${er?.ms} ms${appliedOk ? '  ok' : '  FAIL'}`);
   if (!appliedOk) process.exitCode = 1;
   // The four selection transforms, redone by Rust (crates/shapes) from the page before each.
-  const tfs = crumbs.filter((c) => c.kind === 'doc-transform');
+  const tfs = crumbs.filter((c) => c.kind === 'doc-transform' && 'same' in c);
   const tfOk = st.transformChecks === 4 && st.transformDiffer === 0 && !transformsMissing;
   console.log(`doccheck transforms: ${st.transformChecks} redone by Rust (${tfs.map((c) => `${c.fx.toFixed(2)}x${c.fy.toFixed(2)} ${c.rot.toFixed(1)}°`).join(', ')}), ${st.transformDiffer} differing, handles missing ${transformsMissing}${tfOk ? '  ok' : '  FAIL'}`);
   for (const c of tfs.filter((x) => !x.same)) console.log('doccheck transform differs', c.diff);
   if (!tfOk) process.exitCode = 1;
+  // Each transform as Rust made it (documentTransform), committed in place of the page's own.
+  const ta = await page.evaluate(() => window.__opennoteDocTransform ?? null);
+  const taOk = ta && ta.same === 4 && ta.differ === 0 && ta.late === 0;
+  console.log(`doccheck transforms applied: ${ta?.same} of the transforms Rust's (the page's own, items made anew within 1e-6), ${ta?.differ} differing${ta?.last ? ` (${ta.last})` : ''}, ${ta?.late} late; longest wait ${ta?.ms} ms${taOk ? '  ok' : '  FAIL'}`);
+  if (!taOk) process.exitCode = 1;
   // The two held strokes, snapped by the page and made again by Rust (crates/shapes).
   const snaps = crumbs.filter((c) => c.kind === 'doc-snap');
   const snapOk = st.snapChecks === 2 && st.snapDiffer === 0;

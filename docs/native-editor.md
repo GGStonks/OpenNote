@@ -109,12 +109,17 @@ replacement has shipped and matched it.
      (changes made while it waits follow it), else its own and Rust's copy is sent again
      (`doccheck`: 34 of 34 applied, the longest wait 19 ms). Next: the page's own stacks go
      (Rust's answer alone, the page keeping the objects Rust's history names), then tools whose
-     work Rust does answer the same way (erasers: in, step 3; transforms next), so the page
+     work Rust does answer the same way (erasers: in, step 3; transforms: in, step 5), so the page
      applies Rust's changes instead of making them.
   5. Shapes, the Draw tool, text placement, the laser; selection moves (crates/shapes). Selection
      moves in shadow (in): with `opennote_doc_check` each committed move, resize, stretch or turn
      is redone by Rust (`transform_selection`) on the page as it was before it and compared with
      the page's result (`documentTransformCheck`; `doccheck`: 4 of 4, a 37° turn among them).
+     Then Rust's result applied (in): as the page commits a move, resize, stretch or turn it asks
+     Rust (`documentTransform`: `transform_selection` on its copy of the page, the selected items
+     answered whole, the others by the page's keys) and, when that is its own result (within 1e-6
+     page px), commits Rust's items in place of its own; changes made meanwhile wait (`doccheck`:
+     4 of 4 applied, the longest wait 30 ms).
      Hold to snap in shadow (in): each pen stroke snapped by a held pen is made again by Rust
      (`detect_shape`, `snap_width`, `adjust_snapped_shape`) from the points the hold snapped and
      the pen's last sizing, against the stroke as Rust's copy holds it (`documentSnapCheck`;

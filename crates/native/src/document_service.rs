@@ -1240,6 +1240,54 @@ pub fn document_transform_check(meta: &str) -> Result<(String, Vec<u8>), String>
     })
 }
 
+/// One list of a page as Rust answers it: `[v, fields]` for an item it left as it was (the page's
+/// object by its key, with the fields silent changes set since), `{ s }` for one it made anew.
+fn answer_list<T: Item>(held: &[K<T>], out: &[impl serde::Serialize + Item], changed: &HashSet<&str>) -> Vec<Value> {
+    let by_id: HashMap<&str, &K<T>> = held.iter().map(|k| (k.id(), k)).collect();
+    out.iter()
+        .map(|x| match by_id.get(x.id()) {
+            Some(k) if !changed.contains(x.id()) => json!([k.v, k.fields]),
+            _ => json!({ "s": x }),
+        })
+        .collect()
+}
+
+/// `documentTransform` (docs/native-editor.md S2 step 5): a selection's move, resize, stretch or
+/// turn done by Rust (crates/shapes `transform_selection`) on its copy of the page, before the
+/// page commits it. Replies the page's four lists after it (`answer_list`): the selected items
+/// made anew, the others by their keys. The page applies it when it is its own result.
+pub fn document_transform(meta: &str) -> Result<(String, Vec<u8>), String> {
+    let r: TransformReq = serde_json::from_str(meta).map_err(|e| format!("documentTransform: {e}"))?;
+    with_doc(|d| {
+        let all = [f64::NEG_INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::INFINITY];
+        let p = d.pages.get(&r.page_id).ok_or_else(|| format!("page {} not held", r.page_id))?;
+        let out = shapes::selection::transform_selection(&p.page_for(all), &r.stroke_ids, &r.latex_ids, &r.text_ids, &r.image_ids, r.bounds, r.dx, r.dy, r.fx, r.rot, Some(r.fy));
+        let changed: HashSet<&str> = r.stroke_ids.iter().chain(&r.latex_ids).chain(&r.text_ids).chain(&r.image_ids).map(String::as_str).collect();
+        let strokes = {
+            let by_id: HashMap<String, &K<DocStroke>> = p.strokes.iter().map(|k| (k.stroke().id, k)).collect();
+            out.strokes
+                .iter()
+                .map(|x| match by_id.get(&x.id) {
+                    Some(k) if !changed.contains(x.id.as_str()) => json!([k.v, k.fields]),
+                    _ => json!({ "s": x }),
+                })
+                .collect::<Vec<_>>()
+        };
+        let text = out.text_blocks.clone().unwrap_or_default();
+        let image = out.image_blocks.clone().unwrap_or_default();
+        Ok((
+            json!({
+                "strokes": strokes,
+                "latexBlocks": answer_list(&p.latex, &out.latex_blocks, &changed),
+                "textBlocks": answer_list(&p.text, &text, &changed),
+                "imageBlocks": answer_list(&p.image, &image, &changed),
+            })
+            .to_string(),
+            Vec::new(),
+        ))
+    })
+}
+
 /// The fields of two strokes (as JSON) that differ, points by their first differing index.
 fn field_diff(a: &serde_json::Value, b: &serde_json::Value) -> serde_json::Value {
     let (ao, bo) = (a.as_object().cloned().unwrap_or_default(), b.as_object().cloned().unwrap_or_default());
@@ -1732,6 +1780,26 @@ mod tests {
         let check = |dx: f64| call(|m, _| document_transform_check(m), json!({ "pageId": "p", "strokeIds": ["a"], "bounds": { "x": 10, "y": 10, "width": 45, "height": 0 }, "dx": dx, "dy": 5, "fx": 1, "fy": 1, "rot": 0 }), &[]);
         assert_eq!(check(10.0)["same"], json!(true), "{}", check(10.0));
         assert_eq!(check(12.0)["same"], json!(false));
+    }
+
+    /// A selection's move done by Rust before the page commits it: the selected stroke made anew,
+    /// moved; the others by their keys.
+    #[test]
+    fn a_selection_transform_is_answered_with_the_moved_items_whole_and_the_rest_by_key() {
+        let _l = lock();
+        abc();
+        let (keys, a) = with_doc(|d| (d.pages["p"].strokes.iter().map(|k| k.v).collect::<Vec<u64>>(), d.pages["p"].strokes[0].stroke()));
+        let r = call(|m, _| document_transform(m), json!({ "pageId": "p", "strokeIds": ["a"], "bounds": { "x": 10, "y": 10, "width": 45, "height": 0 }, "dx": 10, "dy": 5, "fx": 1, "fy": 1, "rot": 0 }), &[]);
+        let got = r["strokes"].as_array().unwrap();
+        assert_eq!(got.len(), 3, "{r}");
+        assert_eq!((got[1].clone(), got[2].clone()), (json!([keys[1], null]), json!([keys[2], null])));
+        assert_eq!(got[0]["s"]["id"], json!("a"));
+        let pts = got[0]["s"]["points"].as_array().unwrap();
+        assert_eq!(pts.len(), a.points.len());
+        for (p, q) in pts.iter().zip(&a.points) {
+            assert!((p["x"].as_f64().unwrap() - q.x - 10.0).abs() < 1e-9 && (p["y"].as_f64().unwrap() - q.y - 5.0).abs() < 1e-9, "{p} {q:?}");
+        }
+        assert_eq!((r["latexBlocks"].clone(), r["textBlocks"].clone(), r["imageBlocks"].clone()), (json!([]), json!([]), json!([])));
     }
 
     #[test]

@@ -27,7 +27,7 @@ import { prewarmTools } from '../editor/prewarm';
 import { ShapeHandle, SnapAdjust, adjustSnappedShape, dragHandle, shapeHandles } from '../editor/shapeEdit';
 import { XY } from '../ink/spline';
 import { haptic } from '../platform';
-import { cameraFeed, canvasFellBack, canvasHealth, deskRgba, documentErase, documentEraseCheck, documentDrawCheck, documentSelect, documentSnapCheck, documentTransformCheck, documentStart, documentStop, fallBackFromNativeCanvas, forgetImage, imageKey, mirrorLaser, rustCanvasImageStatus, rustGetCanvasStats, rustSetCanvasFrame, rustSetCanvasOverlay, rustSetCanvasScene, rustSetCanvasSelection } from '../services/rustCore';
+import { cameraFeed, canvasFellBack, canvasHealth, deskRgba, documentErase, documentEraseCheck, documentDrawCheck, documentSelect, documentSnapCheck, documentTransform, documentTransformCheck, documentStart, documentStop, fallBackFromNativeCanvas, forgetImage, imageKey, mirrorLaser, rustCanvasImageStatus, rustGetCanvasStats, rustSetCanvasFrame, rustSetCanvasOverlay, rustSetCanvasScene, rustSetCanvasSelection } from '../services/rustCore';
 import { useCanvasPageStream, useSheetWindow } from '../services/canvasPages';
 import { GestureBus } from '../editor/gestures';
 import {
@@ -3333,8 +3333,14 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
     const moved = Math.abs(t.dx) > 0.01 || Math.abs(t.dy) > 0.01 || Math.abs(t.fx - 1) > 1e-4 || Math.abs(t.fy - 1) > 1e-4 || Math.abs(t.rot) > 1e-3;
     if (moved && !cancelled) {
       const next = transformSelection(pageRef.current, t.sel, t.dx, t.dy, t.fx, t.rot, t.fy);
-      editor.commitPage(page.id, (p) => transformSelection(p, t.sel, t.dx, t.dy, t.fx, t.rot, t.fy));
-      documentTransformCheck(page.id, t.sel, t);
+      // The transform as Rust makes it, committed in place of the page's when it is the same (S2 step 5).
+      const pid = page.id;
+      editor.commitPage(
+        pid,
+        (p) => transformSelection(p, t.sel, t.dx, t.dy, t.fx, t.rot, t.fy),
+        (own, before) => documentTransform(pid, t.sel, t, own, before),
+        () => documentTransformCheck(pid, t.sel, t)
+      );
       // Rotated or stretched unevenly (text wraps again, formulas keep their shape): measured anew.
       const b = t.rot || Math.abs(t.fx - t.fy) > 1e-4 ? computeBounds(next, t.sel) : null;
       const o = t.sel.bounds;

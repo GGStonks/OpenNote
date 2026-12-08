@@ -29,9 +29,12 @@ export type PageUpdater = (page: NotePage) => NotePage;
  */
 export type GestureAnswer = (own: NoteDocument) => Promise<NoteDocument | null> | undefined;
 
+/** Asked as a change commits, with the document after it as the editor made it and before it: as GestureAnswer. */
+export type CommitAnswer = (own: NoteDocument, before: NoteDocument) => Promise<NoteDocument | null> | undefined;
+
 /** The page-level operations; a stable object, so memoised pages do not re-render on every edit. */
 export interface PageOps {
-  commitPage: (pageId: string, updater: PageUpdater) => void;
+  commitPage: (pageId: string, updater: PageUpdater, answer?: CommitAnswer, after?: () => void) => void;
   beginGesture: () => void;
   previewPage: (pageId: string, updater: PageUpdater) => void;
   endGesture: (answer?: GestureAnswer, after?: () => void) => void;
@@ -53,7 +56,7 @@ export interface NoteEditor {
   canRedo: boolean;
   /** One undoable change. */
   commit: (updater: (d: NoteDocument) => NoteDocument) => void;
-  commitPage: (pageId: string, updater: PageUpdater) => void;
+  commitPage: (pageId: string, updater: PageUpdater, answer?: CommitAnswer, after?: () => void) => void;
   /** Start of a continuous gesture (drag, erase, scale); changes until endGesture are one undo step. */
   beginGesture: () => void;
   previewPage: (pageId: string, updater: PageUpdater) => void;
@@ -184,21 +187,41 @@ export function useNoteEditor(initial: NoteDocument, onSaved: (d: NoteDocument) 
   };
 
   const commit = useCallback(
-    (updater: (d: NoteDocument) => NoteDocument) => whenFree(() => {
+    (updater: (d: NoteDocument) => NoteDocument, answer?: CommitAnswer, after?: () => void) => whenFree(() => {
       const prev = docRef.current;
       const next = updater(prev);
       if (next === prev) return;
       if (!gestureBase.current) pushUndo(prev);
       changeKind.current = gestureBase.current ? 'gesture' : 'commit';
       setDoc(next);
-      // Rust's copy of the note and its history follow every change (services/rustCore.ts).
-      documentMirror('commit', next);
-      scheduleSave();
+      // The change as Rust made it, when it is the editor's own (a selection's transform:
+      // services/rustCore.ts documentTransform): shown at once as the editor made it, then Rust's
+      // in its place; Rust's copy hears of it, and changes made meanwhile run, once it answered.
+      const pending = answer?.(next, prev);
+      const done = (d: NoteDocument) => {
+        if (d !== docRef.current) setDoc(d);
+        // Rust's copy of the note and its history follow every change (services/rustCore.ts).
+        documentMirror('commit', d);
+        scheduleSave();
+        after?.();
+      };
+      if (!pending) return done(next);
+      awaiting.current = true;
+      void pending
+        .catch(() => null)
+        .then((got) => {
+          awaiting.current = false;
+          done(got && docRef.current === next ? got : docRef.current);
+          drain();
+        });
     }),
-    [scheduleSave, setDoc, whenFree]
+    [drain, scheduleSave, setDoc, whenFree]
   );
 
-  const commitPage = useCallback((pageId: string, updater: PageUpdater) => commit((d) => mapPage(d, pageId, updater)), [commit]);
+  const commitPage = useCallback(
+    (pageId: string, updater: PageUpdater, answer?: CommitAnswer, after?: () => void) => commit((d) => mapPage(d, pageId, updater), answer, after),
+    [commit]
+  );
 
   const beginGesture = useCallback(() => whenFree(() => {
     if (gestureBase.current) return;

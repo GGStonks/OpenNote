@@ -657,7 +657,7 @@ export function documentEraseCheck(pageId: string, mode: string, radius: number,
  * Eraser gestures done by Rust (docs/native-editor.md S2 step 3): `same` answers applied, `differ`
  * not (the page's own kept, `last` why), `late` not in time; `ms` the longest wait.
  */
-export const docEraseExact = { same: 0, differ: 0, last: '', late: 0, ms: 0 };
+export const docEraseExact: AnswerCount = { same: 0, differ: 0, last: '', late: 0, ms: 0 };
 if (typeof window !== 'undefined') (window as unknown as { __opennoteDocErase?: unknown }).__opennoteDocErase = docEraseExact;
 
 /** Two JSON-like values alike, numbers within `tol`, absent and null fields alike. */
@@ -677,6 +677,107 @@ function withoutNulls<T>(v: T): T {
   return Object.fromEntries(Object.entries(v).filter(([, x]) => x != null).map(([k, x]) => [k, withoutNulls(x)])) as T;
 }
 
+/** One item of a list as Rust answers it: the page's object by key (and fields set since), or one made anew. */
+type Answered = [number, Record<string, unknown> | null] | { s: Record<string, unknown> };
+
+/**
+ * A list as Rust answered it, when it is the page's own (`mine`): the items Rust left as they were
+ * are the page's same objects, those it made anew alike within 1e-6 (their ids the page's); a
+ * message where they are not. The new items are Rust's.
+ */
+function answerList<T extends Listed>(got: readonly Answered[], mine: readonly T[], byKey: Map<number, object>, what: string): T[] | string {
+  if (got.length !== mine.length) return `${what}: ${got.length} against ${mine.length}`;
+  const out: T[] = [];
+  for (let i = 0; i < got.length; i++) {
+    const m = mine[i], g = got[i];
+    if (Array.isArray(g)) {
+      const o = byKey.get(g[0]) as T | undefined;
+      if (!o) return `${what}: no object for key ${g[0]}`;
+      const kept = g[1] && !holds(o, g[1]) ? ({ ...o, ...g[1] } as T) : o;
+      if (kept !== m && !sameValue(kept, m)) return `${what}[${i}] ${m.id}: kept ${kept.id}`;
+      out.push(m);
+    } else {
+      const made = withoutNulls({ ...g.s, id: m.id }) as unknown as T;
+      if (!closeValue(made, m, 1e-6)) return `${what}[${i}] ${m.id}: made anew`;
+      out.push(made);
+    }
+  }
+  return out;
+}
+
+/** Counts of a tool's results asked of Rust: applied, not the page's, not in time; the longest wait. */
+type AnswerCount = { same: number; differ: number; last: string; late: number; ms: number };
+
+/**
+ * Asks Rust for a tool's result (`work`, in turn with the copy's other calls): resolves with it, or
+ * null when it is not the page's own, fails or takes over `HISTORY_WAIT_MS` (the page's own then).
+ * A failed question leaves Rust's copy as it was (docQueue would count it out of step).
+ */
+function docAnswer(count: AnswerCount, work: () => Promise<NoteDocument | null>, t0: number): Promise<NoteDocument | null> {
+  let result: NoteDocument | null = null;
+  const answer = docQueue(async () => {
+    try {
+      result = await work();
+    } catch (e) {
+      count.differ++;
+      count.last = e instanceof Error ? e.message : String(e);
+    }
+  }).then(() => result);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<null>((r) => {
+    timer = setTimeout(() => {
+      count.late++;
+      r(null);
+    }, HISTORY_WAIT_MS);
+  });
+  return Promise.race([answer.then((d) => {
+    clearTimeout(timer);
+    count.ms = Math.max(count.ms, Math.round(performance.now() - t0));
+    return d;
+  }), late]);
+}
+
+/** Selection transforms done by Rust (S2 step 5), counted as docEraseExact. */
+export const docTransformExact: AnswerCount = { same: 0, differ: 0, last: '', late: 0, ms: 0 };
+if (typeof window !== 'undefined') (window as unknown as { __opennoteDocTransform?: unknown }).__opennoteDocTransform = docTransformExact;
+
+/**
+ * A selection's move, resize, stretch or turn about to commit (useNoteEditor `commitPage`'s
+ * answer): Rust does it on its copy of the page (crates/native `documentTransform`, crates/shapes
+ * `transform_selection`) and answers with the page's four lists, the selected items made anew.
+ * When that is the page's own result (`own`, the note with the editor's), resolves with the note
+ * holding Rust's items, which the editor commits in place of its own; else null. Undefined where
+ * Rust does not hold the page and the whole note.
+ */
+export function documentTransform(pageId: string, sel: { strokeIds: string[]; latexIds: string[]; textIds: string[]; imageIds: string[]; bounds: { x: number; y: number; width: number; height: number } }, t: { dx: number; dy: number; fx: number; fy: number; rot: number }, own: NoteDocument, before: NoteDocument): Promise<NoteDocument | null> | undefined {
+  const page = own.pages.find((p) => p.id === pageId);
+  if (!docOn || !docNote || !page || !docHeld.has(pageId)) return undefined;
+  const t0 = performance.now();
+  const req = { pageId, strokeIds: sel.strokeIds, latexIds: sel.latexIds, textIds: sel.textIds, imageIds: sel.imageIds, bounds: sel.bounds, dx: t.dx, dy: t.dy, fx: t.fx, fy: t.fy, rot: t.rot };
+  docFlush();
+  return docAnswer(docTransformExact, async () => {
+    const { meta } = await rustCall('documentTransform', req);
+    const fail = (why: string) => {
+      docTransformExact.differ++;
+      docTransformExact.last = why;
+      crashLog.event('doc-transform', { applied: false, why: why.slice(0, 300) });
+      return null;
+    };
+    const byKey = keysOf(before, own);
+    let next: NotePage = page;
+    for (const k of ['strokes', 'latexBlocks', 'textBlocks', 'imageBlocks'] as const) {
+      const got = meta[k] as Answered[] | undefined;
+      if (!Array.isArray(got)) return fail(`${k}: ${String(meta.error ?? 'no answer')}`);
+      const list = answerList<Listed>(got, (page[k] ?? []) as Listed[], byKey, k);
+      if (typeof list === 'string') return fail(list);
+      // A list the page does not keep (no blocks of a kind) stays absent.
+      if (page[k] !== undefined || list.length) next = { ...next, [k]: list };
+    }
+    docTransformExact.same++;
+    return { ...own, pages: own.pages.map((p) => (p === page ? next : p)) };
+  }, t0);
+}
+
 /**
  * An eraser gesture ending (useNoteEditor `endGesture`'s answer): Rust does it on the page as it
  * was before it (crates/native `documentErase`, crates/ink) and answers with the page's strokes:
@@ -692,10 +793,9 @@ export function documentErase(pageId: string, mode: string, radius: number, at: 
   const req = { pageId, mode, radius, at: at.map((call) => call.map((q) => [q.x, q.y])) };
   // The gesture's last preview reaches Rust's copy first (previews are sent at most every 120 ms).
   docFlush();
-  let result: NoteDocument | null = null;
   const work = async (): Promise<NoteDocument | null> => {
     const { meta } = await rustCall('documentErase', req);
-    const got = meta.strokes as ([number, Record<string, unknown> | null] | { s: Stroke })[] | undefined;
+    const got = meta.strokes as Answered[] | undefined;
     const fail = (why: string) => {
       docEraseExact.differ++;
       docEraseExact.last = why;
@@ -703,47 +803,12 @@ export function documentErase(pageId: string, mode: string, radius: number, at: 
       return null;
     };
     if (!Array.isArray(got)) return fail(String(meta.error ?? 'no answer'));
-    if (got.length !== page.strokes.length) return fail(`strokes: ${got.length} against ${page.strokes.length}`);
-    const byKey = keysOf(own, docNote ?? own);
-    const strokes: Stroke[] = [];
-    for (let i = 0; i < got.length; i++) {
-      const mine = page.strokes[i], g = got[i];
-      if (Array.isArray(g)) {
-        const o = byKey.get(g[0]) as Stroke | undefined;
-        if (!o) return fail(`no object for key ${g[0]}`);
-        const kept = g[1] && !holds(o, g[1]) ? ({ ...o, ...g[1] } as Stroke) : o;
-        if (kept !== mine && !sameValue(kept, mine)) return fail(`strokes[${i}] ${mine.id}: kept ${kept.id}`);
-        strokes.push(mine);
-      } else {
-        const piece = withoutNulls({ ...g.s, id: mine.id }) as Stroke;
-        if (!closeValue(piece, mine, 1e-6)) return fail(`strokes[${i}] ${mine.id}: piece`);
-        strokes.push(piece);
-      }
-    }
+    const strokes = answerList(got, page.strokes, keysOf(own, docNote ?? own), 'strokes');
+    if (typeof strokes === 'string') return fail(strokes);
     docEraseExact.same++;
     return { ...own, pages: own.pages.map((p) => (p === page ? { ...p, strokes } : p)) };
   };
-  // A failed question leaves Rust's copy as it was (docQueue would count it out of step).
-  const answer = docQueue(async () => {
-    try {
-      result = await work();
-    } catch (e) {
-      docEraseExact.differ++;
-      docEraseExact.last = e instanceof Error ? e.message : String(e);
-    }
-  }).then(() => result);
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const late = new Promise<null>((r) => {
-    timer = setTimeout(() => {
-      docEraseExact.late++;
-      r(null);
-    }, HISTORY_WAIT_MS);
-  });
-  return Promise.race([answer.then((d) => {
-    clearTimeout(timer);
-    docEraseExact.ms = Math.max(docEraseExact.ms, Math.round(performance.now() - t0));
-    return d;
-  }), late]);
+  return docAnswer(docEraseExact, work, t0);
 }
 
 /**
