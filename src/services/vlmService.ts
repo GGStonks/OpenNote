@@ -60,6 +60,7 @@ const PROMPTS: Record<ConversionMode, string> = {
     '- Inline math as $...$; displayed equations as \\[ ... \\] or \\begin{aligned} ... \\end{aligned}.',
     '- Represent tables with \\begin{tabular}{...} ... \\end{tabular} (and \\toprule/\\midrule/\\bottomrule if appropriate).',
     '- If there is a clear geometric diagram or plot, represent it concisely with \\begin{tikzpicture} ... \\end{tikzpicture}.',
+    '- For coloured annotations use \\textcolor[HTML]{RRGGBB}{...} (never bare #RRGGBB), and keep all braces and $ delimiters balanced.',
     '- Output ONLY the LaTeX body for this page: NO \\documentclass, NO \\usepackage, NO \\begin{document}/\\end{document}, NO markdown fences, NO commentary.',
   ].join('\n'),
 };

@@ -10,7 +10,7 @@ import { AppSettings } from '../settings';
 import { NoteDocument, NotePage, Stroke } from '../types';
 import { colorHint, enforceColors, inkColors, InkColorInfo } from './inkColors';
 import { colorByInk } from './colorByInk';
-import { latexForDocument } from './latexRender';
+import { latexForDocument, xcolorHtml } from './latexRender';
 import { drawPdfRegion, openPdfBytes, pageSize, pdfFit } from './pdf';
 import { drawInkForVlm, drawTextBlocksForVlm } from './rasterize';
 import { prepareTikz } from './tikzEngine';
@@ -35,8 +35,13 @@ export interface PdfLatexResult {
 
 /** Wraps ordered per-page LaTeX body strings into one compilable `.tex` article. */
 export function wrapLatexDocument(title: string, pages: readonly { pageNo: number; body: string }[]): string {
-  const joined = pages.map((p) => p.body).join('\n');
+  const fixedPages = pages.map((p) => ({
+    pageNo: p.pageNo,
+    body: xcolorHtml(p.body).replace(/\\hfill(?!l)([A-Za-z])/g, '\\hfill $1'),
+  }));
+  const joined = fixedPages.map((p) => p.body).join('\n');
   const pkgs = new Set<string>(['amsmath', 'amssymb', 'amsfonts', 'amsthm', 'booktabs', 'graphicx', 'xcolor', 'tikz']);
+  if (/\\cancel(?:to)?\b/.test(joined)) pkgs.add('cancel');
   if (/\\begin\{axis\}|\\addplot\b/.test(joined)) pkgs.add('pgfplots');
 
   const libs = new Set<string>(['arrows.meta']);
@@ -52,6 +57,7 @@ export function wrapLatexDocument(title: string, pages: readonly { pageNo: numbe
     '\\usepackage[utf8]{inputenc}',
     '\\usepackage[margin=2.2cm]{geometry}',
     `\\usepackage{${[...pkgs].join(',')}}`,
+    /\\sout\b/.test(joined) ? '\\usepackage[normalem]{ulem}' : null,
     pkgs.has('pgfplots') ? '\\pgfplotsset{compat=1.18}' : null,
     `\\usetikzlibrary{${[...libs].join(',')}}`,
     '',
@@ -62,7 +68,7 @@ export function wrapLatexDocument(title: string, pages: readonly { pageNo: numbe
     '',
   ].filter((l): l is string => l !== null);
 
-  const body = pages
+  const body = fixedPages
     .map((p) => `% ----- Page ${p.pageNo} -----\n${p.body.trim()}`)
     .join('\n\n\\newpage\n\n');
 

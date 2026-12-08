@@ -379,6 +379,27 @@ this public repo: never add anything here about how keys are generated, stored, 
 metered, or about the server's internals. Every request the app sends to the server must use
 `serverHeaders(settings)` (`src/services/serverAuth.ts`).
 
+Whole documents to LaTeX (`src/services/pdfToLatex.ts`, 3.1.1): an open note (Export sheet) or a
+PDF picked in the library is sent page by page through `convertImage` (vlmService, so through
+`serverHeaders`) and the pages' bodies are joined by `wrapLatexDocument` into one `.tex` (packages
+found from the body, KaTeX's `\textcolor{#RRGGBB}` written as xcolor's `[HTML]{RRGGBB}`:
+latexRender `xcolorHtml`). `npm run test:latex` (`bench/runTs.mjs` bundles a test that reaches
+browser modules for Node).
+
+## Web updates (OTA, iOS)
+
+Since 3.1.1 the iOS app can take a release's web bundle without a new IPA (`autoInstallOta`, on by
+default): the release carries `OpenNote-web.zip` and `opennote-ota.json` (`npm run build:ota --
+--min-native X.Y.Z`, scripts/build-web-ota.mjs; not part of OpenNote_release.sh), updater.ts
+downloads it, the shell checks its SHA-256 against the manifest and unpacks it
+(crates/native/src/ota_service.rs: no path outside the folder, 128 MiB at most) and starts from it
+next launch. A bundle is used only while it is newer than the installed app and that app is at
+least `minNative` (a newer IPA drops it); a launch that never reaches the page's
+`confirmOtaBoot` (UpdatePrompt, at mount) rolls back to the app's own bundle on the next one.
+`minNative` is the oldest app whose shell and Rust library the page works with: a page calling a
+library method or shell command an older app lacks must not go to it. 3.1.1's manifest had
+`minNative` 3.1.1 = its version, so no app ever took it; the script now refuses that.
+
 ## PDF and Notability import
 
 "Import file…" (hold the library's + button; the file input has no `accept` list: Android and iOS

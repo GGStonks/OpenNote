@@ -272,10 +272,14 @@ export function renderLatexContent(src: string): MathRenderResult {
   return { html: `<div class="on-text">${blocks.join('')}</div>`, error: firstError };
 }
 
+/** Rewrites KaTeX `#RRGGBB` color syntax into standard LaTeX `xcolor` `[HTML]{RRGGBB}` form. */
+export function xcolorHtml(src: string): string {
+  return src.replace(/\\(textcolor|color)\{#([0-9A-Fa-f]{6})\}/g, '\\$1[HTML]{$2}');
+}
+
 /** For .tex / .md export: returns content suitable for a LaTeX document body. */
 export function latexForDocument(src: string): string {
-  // KaTeX's \textcolor{#RRGGBB} is written for xcolor as \textcolor[HTML]{RRGGBB}.
-  const cleaned = cleanModelOutput(src).replace(/\\(textcolor|color)\{#([0-9A-Fa-f]{6})\}/g, '\\$1[HTML]{$2}');
+  const cleaned = xcolorHtml(cleanModelOutput(src));
   const segments = segmentLatex(cleaned);
   if (!segments.some((s) => s.kind !== 'text') && looksLikeBareMath(cleaned)) return `\\[\n${cleaned}\n\\]`;
   return cleaned;

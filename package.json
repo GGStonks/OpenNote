@@ -19,6 +19,7 @@
     "test:storage": "esbuild bench/storageRoundtrip.ts --bundle --platform=node --format=esm --log-level=error --outfile=node_modules/.cache/storage-roundtrip.mjs && node node_modules/.cache/storage-roundtrip.mjs",
     "bench:ui": "vite build --minify false && node bench/ui.mjs",
     "bench:hooks": "esbuild bench/endHooks.ts --bundle --platform=node --format=esm --log-level=error --outfile=node_modules/.cache/end-hooks.mjs && node node_modules/.cache/end-hooks.mjs",
+    "test:latex": "node bench/runTs.mjs bench/pdfToLatexTest.ts",
     "test:rust": "cargo test --workspace",
     "bench:canvas": "node bench/canvasCompare.mjs",
     "bench:rustref": "esbuild bench/rustRef.ts --bundle --platform=node --format=esm --log-level=error --loader:.woff2=empty --loader:.woff=empty --loader:.ttf=empty --outfile=node_modules/.cache/rust-ref.mjs && node node_modules/.cache/rust-ref.mjs",

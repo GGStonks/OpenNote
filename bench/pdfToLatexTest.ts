@@ -26,14 +26,19 @@ assert.ok(norm.includes('\\begin{tikzpicture}'), 'should preserve tikz environme
 
 // 2. wrapLatexDocument produces one compilable document with all page markers and escaped title
 const tex = wrapLatexDocument('Exam #1 & Solutions_2026', [
-  { pageNo: 1, body: norm },
+  { pageNo: 1, body: `${norm}\n\\textcolor{#D93025}{red note} \\cancel{term}\n\\hfillCorollary \\hfilll` },
   { pageNo: 2, body: '\\begin{axis}\\addplot {x^2};\\end{axis}' },
 ]);
 
 assert.ok(tex.startsWith('\\documentclass[11pt]{article}'));
 assert.ok(tex.includes('\\usepackage{'));
+assert.ok(tex.includes('cancel'), 'should detect cancel package');
 assert.ok(tex.includes('pgfplots'), 'should detect pgfplots from axis environment');
 assert.ok(tex.includes('\\pgfplotsset{compat=1.18}'));
+assert.ok(tex.includes('\\textcolor[HTML]{D93025}{red note}'), 'should rewrite #RRGGBB to [HTML]{RRGGBB}');
+assert.ok(!tex.includes('\\textcolor{#D93025}'), 'should leave no bare #RRGGBB xcolor args');
+assert.ok(tex.includes('\\hfill Corollary'), 'should insert space after \\hfill before text');
+assert.ok(tex.includes('\\hfilll'), 'should leave \\hfilll whole');
 assert.ok(tex.includes('\\title{Exam \\#1 \\& Solutions\\_2026}'));
 assert.ok(tex.includes('% ----- Page 1 -----'));
 assert.ok(tex.includes('% ----- Page 2 -----'));

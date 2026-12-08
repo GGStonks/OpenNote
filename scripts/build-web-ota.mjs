@@ -31,6 +31,19 @@ const pkg = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'));
 const version = (arg('version', pkg.version) || pkg.version).replace(/^v/i, '');
 const minNative = (arg('min-native', process.env.MIN_NATIVE || version) || version).replace(/^v/i, '');
 
+// The shell installs a bundle only when it is newer than the installed app and that app is at
+// least minNative (ota_service.rs resolve_boot_root): minNative equal to the version is never used.
+const cmp = (a, b) => {
+  const x = a.split('.').map(Number), y = b.split('.').map(Number);
+  for (let i = 0; i < 3; i++) if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) - (y[i] || 0);
+  return 0;
+};
+if (cmp(minNative, version) >= 0) {
+  console.error(`ota: --min-native ${minNative} is not below v${version}: no installed app would take this bundle.`);
+  console.error('     Give the oldest app version whose shell and Rust library this page works with.');
+  process.exit(1);
+}
+
 const releaseDir = join(ROOT, 'releases', `v${version}`);
 const outDir = arg('out', existsSync(releaseDir) ? releaseDir : join(ROOT, 'releases', `v${version}`));
 mkdirSync(outDir, { recursive: true });
