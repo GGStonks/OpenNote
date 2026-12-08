@@ -457,6 +457,38 @@ fn is_svg(bytes: &[u8]) -> bool {
         || ((t.starts_with("<?xml") || t.starts_with("<!--")) && text.contains("<svg"))
 }
 
+const RAW_RGBA_MAGIC: &[u8; 8] = b"ONRGBA01";
+const RAW_RGBA_HEADER: usize = 17;
+const RAW_FLAG_PREMUL: u8 = 1;
+const RAW_FLAG_OPAQUE: u8 = 2;
+
+fn parse_raw_rgba(bytes: &[u8]) -> Option<Result<(u32, u32, u8, &[u8]), String>> {
+    if !bytes.starts_with(RAW_RGBA_MAGIC) {
+        return None;
+    }
+    if bytes.len() < RAW_RGBA_HEADER {
+        return Some(Err("raw rgba: truncated header".into()));
+    }
+    let w = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+    let h = u32::from_le_bytes(bytes[12..16].try_into().unwrap());
+    let flags = bytes[16];
+    if w == 0 || h == 0 {
+        return Some(Err("a picture of no pixels".into()));
+    }
+    let pixel_bytes = (w as u64).saturating_mul(h as u64).saturating_mul(4);
+    if pixel_bytes > MAX_DECODE_BYTES {
+        return Some(Err(format!("raw rgba {w}x{h} exceeds decode limit")));
+    }
+    let payload = &bytes[RAW_RGBA_HEADER..];
+    if payload.len() as u64 != pixel_bytes {
+        return Some(Err(format!(
+            "raw rgba {w}x{h}: expected {pixel_bytes} bytes, got {}",
+            payload.len()
+        )));
+    }
+    Some(Ok((w, h, flags, payload)))
+}
+
 fn svg_tree(bytes: &[u8]) -> Result<resvg::usvg::Tree, String> {
     resvg::usvg::Tree::from_data(bytes, &resvg::usvg::Options::default())
         .map_err(|e| format!("svg: {e}"))
@@ -464,6 +496,10 @@ fn svg_tree(bytes: &[u8]) -> Result<resvg::usvg::Tree, String> {
 
 /// The file's kind and size, from its header (an SVG is parsed: they are small).
 fn probe(bytes: &[u8]) -> Result<(Kind, u32, u32), String> {
+    if let Some(raw) = parse_raw_rgba(bytes) {
+        let (w, h, _, _) = raw?;
+        return Ok((Kind::Raster, w, h));
+    }
     if is_svg(bytes) {
         let t = svg_tree(bytes)?;
         let s = t.size();
@@ -587,6 +623,20 @@ fn render_svg(bytes: &[u8], size: Size) -> Result<Level, String> {
 }
 
 fn decode_raster(bytes: &[u8], size: Size) -> Result<Level, String> {
+    if let Some(raw) = parse_raw_rgba(bytes) {
+        let (w, h, flags, pixels) = raw?;
+        let (dw, dh) = (size.w.clamp(1, w), size.h.clamp(1, h));
+        let needs_premul = (flags & (RAW_FLAG_PREMUL | RAW_FLAG_OPAQUE)) == 0;
+        let stride = w as usize * 4;
+        let rgba = area_resize(w, h, dw, dh, |y, out| {
+            let o = y as usize * stride;
+            out.copy_from_slice(&pixels[o..o + stride]);
+            if needs_premul {
+                premultiply(out);
+            }
+        });
+        return Ok(Level { w: dw, h: dh, rgba });
+    }
     let mut dec = raster_decoder(bytes)?;
     let o = image::ImageDecoder::orientation(&mut dec)
         .unwrap_or(image::metadata::Orientation::NoTransforms);

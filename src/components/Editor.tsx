@@ -252,7 +252,7 @@ export const Editor: React.FC<EditorProps> = ({ note, settings, setSettings, onS
   const surface = doc.pages[0];
   const pageCount = doc.sheets.length;
   /** The surface's size and its pages (surface px); a new object only when the pages change. */
-  const sl = useMemo(() => surfaceLayout(doc), [doc.sheets, doc.paperStyle, doc.paperColor, doc.pageSize, doc.orientation]); // eslint-disable-line react-hooks/exhaustive-deps
+  const sl = useMemo(() => surfaceLayout(doc), [doc.sheets, doc.paperStyle, doc.paperColor, doc.patternColor, doc.pageSize, doc.orientation]); // eslint-disable-line react-hooks/exhaustive-deps
   /** In the zoomed content: the surface sits at (PAD, PAD); room below it for the pull hint. */
   const layout = useMemo(() => ({ contentWidth: sl.width + PAD * 2, bottom: PAD + sl.height, totalHeight: PAD + sl.height + PAD + TAIL }), [sl]);
   const slRef = useRef(sl);

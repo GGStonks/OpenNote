@@ -24,7 +24,7 @@
 //! the run (Mali drivers).
 
 use crate::{clock_ms, f64s};
-use canvas::host::{CanvasHost, FrameSpec, PagePlacement};
+use canvas::host::{CanvasHost, DragTransform, FrameSpec, PagePlacement};
 use canvas::{ImageItem, Library, OpsLayer, Scene};
 use model::Stroke;
 use serde::Deserialize;
@@ -55,6 +55,12 @@ fn held_bytes(s: &Scene) -> u64 {
     s.cpu_bytes() + s.caps.len() as u64 * 48 + s.flat.len() as u64 * 16
 }
 
+struct SelectionState {
+    glow: Arc<Scene>,
+    drag_scene: Arc<Scene>,
+    drag: Option<DragTransform>,
+}
+
 #[derive(Default)]
 struct Page {
     /// Each page id's scene as last sent (kept for a host made later), within the memory budget:
@@ -81,6 +87,13 @@ struct Page {
     /// at the camera's surface on each tick (ADR-008).
     frame: Option<FrameSpec>,
     frame_changed: bool,
+    /// Current selection glow + floating drag scenes and transform.
+    selection: Option<SelectionState>,
+    selection_scenes_changed: bool,
+    selection_drag_changed: bool,
+    /// Current procedural HUD vector overlay (laser, lasso, snap guides, reshaped stroke).
+    overlay: Option<Arc<Scene>>,
+    overlay_changed: bool,
 }
 
 static PAGE: Mutex<Option<Page>> = Mutex::new(None);
@@ -148,7 +161,16 @@ pub fn cast_document(last: Option<&mut u64>) -> Option<Vec<u8>> {
     for (at, paper, scene, id) in &picked {
         id.hash(&mut h);
         at.map(f64::to_bits).hash(&mut h);
-        format!("{paper:?}").hash(&mut h);
+        paper.is_some().hash(&mut h);
+        if let Some(pp) = paper {
+            pp.style.hash(&mut h);
+            pp.dark.hash(&mut h);
+            pp.width.to_bits().hash(&mut h);
+            pp.height.to_bits().hash(&mut h);
+            pp.origin.map(f32::to_bits).hash(&mut h);
+            pp.base.map(f32::to_bits).hash(&mut h);
+            pp.pattern.map(|p| p.map(f32::to_bits)).hash(&mut h);
+        }
         scene.as_ref().map(|s| Arc::as_ptr(s) as usize).hash(&mut h);
     }
     let key = h.finish();
@@ -327,14 +349,33 @@ pub fn put_frame(frame: FrameSpec) {
 type SceneUpdates = Vec<(String, Option<Arc<Scene>>)>;
 type PageFrame = FrameSpec;
 
+struct ExtraChanges {
+    underlay: Option<Option<Arc<Scene>>>,
+    drag_layer: Option<(Option<Arc<Scene>>, Option<DragTransform>)>,
+    drag_tf: Option<Option<DragTransform>>,
+    overlay: Option<Option<Arc<Scene>>>,
+}
+
 /// What the draw must give its host: everything for a new host, else what changed (and the
 /// surface alone when only it moved).
-fn take_changes(all: bool) -> (SceneUpdates, Option<PageFrame>, Option<[f64; 3]>) {
+fn take_changes(all: bool) -> (SceneUpdates, Option<PageFrame>, Option<[f64; 3]>, ExtraChanges) {
     with_page(|p| {
         let frame_changed = std::mem::take(&mut p.frame_changed);
+        let sel_scenes_changed = std::mem::take(&mut p.selection_scenes_changed);
+        let sel_drag_changed = std::mem::take(&mut p.selection_drag_changed);
+        let overlay_changed = std::mem::take(&mut p.overlay_changed);
         let surface = p.surface.take();
         if all {
             p.changed.clear();
+            let extra = ExtraChanges {
+                underlay: Some(p.selection.as_ref().map(|s| s.glow.clone())),
+                drag_layer: Some((
+                    p.selection.as_ref().map(|s| s.drag_scene.clone()),
+                    p.selection.as_ref().and_then(|s| s.drag),
+                )),
+                drag_tf: None,
+                overlay: Some(p.overlay.clone()),
+            };
             (
                 p.scenes
                     .iter()
@@ -342,6 +383,7 @@ fn take_changes(all: bool) -> (SceneUpdates, Option<PageFrame>, Option<[f64; 3]>
                     .collect(),
                 p.frame.clone(),
                 None,
+                extra,
             )
         } else {
             let ids: Vec<String> = p.changed.drain().collect();
@@ -353,7 +395,20 @@ fn take_changes(all: bool) -> (SceneUpdates, Option<PageFrame>, Option<[f64; 3]>
                 })
                 .collect();
             let frame = if frame_changed { p.frame.clone() } else { None };
-            (updates, frame, if frame_changed { None } else { surface })
+            let extra = ExtraChanges {
+                underlay: sel_scenes_changed
+                    .then(|| p.selection.as_ref().map(|s| s.glow.clone())),
+                drag_layer: sel_scenes_changed.then(|| {
+                    (
+                        p.selection.as_ref().map(|s| s.drag_scene.clone()),
+                        p.selection.as_ref().and_then(|s| s.drag),
+                    )
+                }),
+                drag_tf: (!sel_scenes_changed && sel_drag_changed)
+                    .then(|| p.selection.as_ref().and_then(|s| s.drag)),
+                overlay: overlay_changed.then(|| p.overlay.clone()),
+            };
+            (updates, frame, if frame_changed { None } else { surface }, extra)
         }
     })
 }
@@ -989,7 +1044,7 @@ fn draw_locked(present_ms: f64) -> bool {
         slot.wait = 0;
         return false;
     }
-    let (updates, frame, moved) = take_changes(fresh);
+    let (updates, frame, moved, extra) = take_changes(fresh);
     let t_up = clock_ms();
     for (id, scene) in updates {
         match scene {
@@ -998,6 +1053,17 @@ fn draw_locked(present_ms: f64) -> bool {
             }
             None => host.remove_scene(&id),
         }
+    }
+    if let Some(u) = extra.underlay {
+        host.set_underlay(u.as_deref());
+    }
+    if let Some((d_sc, d_tf)) = extra.drag_layer {
+        host.set_drag_layer(d_sc.as_deref(), d_tf);
+    } else if let Some(d_tf) = extra.drag_tf {
+        host.set_drag_transform(d_tf);
+    }
+    if let Some(o) = extra.overlay {
+        host.set_overlay(o.as_deref());
     }
     if let Some(f) = frame {
         host.set_frame(f);
@@ -1127,7 +1193,7 @@ fn draw_locked(present_ms: f64) -> bool {
 /// rs.22-25 rebuilt every stroke of the note at each lift (140-200 ms on the iPad for a
 /// 6,000-stroke note, the stroke missing from the screen meanwhile). Used by the bridge alone.
 type StrokeOps = Arc<Vec<renderer::builder::RenderOp>>;
-type PageOps = Vec<(u64, StrokeOps)>;
+type PageOps = Arc<Vec<(u64, StrokeOps)>>;
 static SCENE_OPS: Mutex<Option<HashMap<String, PageOps>>> = Mutex::new(None);
 
 /// One of the page's z-layers as `canvasSceneBin` sends them (rustCore.ts `setCanvasScene`): the
@@ -1282,7 +1348,7 @@ pub fn canvas_scene_bin(meta: &str, data: &[u8]) -> Result<(String, Vec<u8>), St
         let mut ops = lock(&SCENE_OPS);
         let map = ops.get_or_insert_with(Default::default);
         if r.keep {
-            map.insert(r.page.clone(), Vec::new());
+            map.insert(r.page.clone(), Arc::new(Vec::new()));
         } else {
             map.remove(&r.page);
         }
@@ -1292,17 +1358,51 @@ pub fn canvas_scene_bin(meta: &str, data: &[u8]) -> Result<(String, Vec<u8>), St
         let attached = attached();
         return Ok((json!({ "ok": attached, "capsules": 0, "attached": attached, "strokes": 0, "built": 0, "dropped": [] }).to_string(), Vec::new()));
     }
-    let held: HashMap<u64, StrokeOps> = lock(&SCENE_OPS)
-        .get_or_insert_with(Default::default)
-        .get(&r.page)
-        .map(|v| v.iter().cloned().collect())
-        .unwrap_or_default();
-    let missing: Vec<u64> = r
-        .strokes
-        .iter()
-        .filter(|h| h.s.is_none() && !held.contains_key(&h.k))
-        .map(|h| h.k)
-        .collect();
+    // Clone only the single Arc under lock; resolve unchanged strokes via sequential cursor
+    // (append/erase) and build a fallback HashMap index only if keys appear out of order.
+    let held: PageOps = lock(&SCENE_OPS)
+        .as_ref()
+        .and_then(|m| m.get(&r.page).cloned())
+        .unwrap_or_else(|| Arc::new(Vec::new()));
+    let mut cursor = 0usize;
+    let mut by_key: Option<HashMap<u64, usize>> = None;
+    let mut lookup = |k: u64| -> Option<&StrokeOps> {
+        while cursor < held.len() {
+            if held[cursor].0 == k {
+                let op = &held[cursor].1;
+                cursor += 1;
+                return Some(op);
+            }
+            if held[cursor..]
+                .iter()
+                .take(8)
+                .position(|(hk, _)| *hk == k)
+                .is_some()
+            {
+                cursor += 1;
+                continue;
+            }
+            break;
+        }
+        let map = by_key.get_or_insert_with(|| {
+            held.iter()
+                .enumerate()
+                .map(|(i, (hk, _))| (*hk, i))
+                .collect()
+        });
+        map.get(&k).map(|&i| &held[i].1)
+    };
+    let mut resolved: Vec<Option<StrokeOps>> = Vec::with_capacity(r.strokes.len());
+    let mut missing: Vec<u64> = Vec::new();
+    for h in &r.strokes {
+        if h.s.is_some() {
+            resolved.push(None);
+        } else if let Some(op) = lookup(h.k) {
+            resolved.push(Some(op.clone()));
+        } else {
+            missing.push(h.k);
+        }
+    }
     if !missing.is_empty() {
         return Ok((
             json!({ "ok": false, "missing": missing }).to_string(),
@@ -1312,33 +1412,31 @@ pub fn canvas_scene_bin(meta: &str, data: &[u8]) -> Result<(String, Vec<u8>), St
     // The new strokes' ops, built on the bridge's thread, no lock held.
     let mut at = 0;
     let mut built = 0;
-    let ops: PageOps = r
-        .strokes
-        .into_iter()
-        .map(|h| {
-            let o = match h.s {
-                Some(mut st) => {
-                    st.points = vals[at * 4..(at + h.n) * 4]
-                        .as_chunks::<4>()
-                        .0
-                        .iter()
-                        .map(|c| model::Point {
-                            x: c[0],
-                            y: c[1],
-                            pressure: c[2],
-                            t: if c[3].is_nan() { None } else { Some(c[3]) },
-                            ..Default::default()
-                        })
-                        .collect();
-                    at += h.n;
-                    built += 1;
-                    Arc::new(renderer::builder::build_stroke_ops(&st))
-                }
-                None => held[&h.k].clone(),
-            };
-            (h.k, o)
-        })
-        .collect();
+    let mut ops_vec: Vec<(u64, StrokeOps)> = Vec::with_capacity(r.strokes.len());
+    for (h, cached) in r.strokes.into_iter().zip(resolved) {
+        let o = match h.s {
+            Some(mut st) => {
+                st.points = vals[at * 4..(at + h.n) * 4]
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|c| model::Point {
+                        x: c[0],
+                        y: c[1],
+                        pressure: c[2],
+                        t: if c[3].is_nan() { None } else { Some(c[3]) },
+                        ..Default::default()
+                    })
+                    .collect();
+                at += h.n;
+                built += 1;
+                Arc::new(renderer::builder::build_stroke_ops(&st))
+            }
+            None => cached.expect("missing checked above"),
+        };
+        ops_vec.push((h.k, o));
+    }
+    let ops: PageOps = Arc::new(ops_vec);
     let scene = scene_of(&ops, r.z.as_deref())?;
     let strokes = ops.len();
     // Pictures whose file the canvas does not hold: the page sends them (`canvasImage`); the scene
@@ -1597,6 +1695,199 @@ pub fn canvas_render(meta: &str) -> Result<(String, Vec<u8>), String> {
     Ok((reply_meta.to_string(), px))
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DragReq {
+    bounds: [f32; 4],
+    #[serde(default)]
+    dx: f32,
+    #[serde(default)]
+    dy: f32,
+    #[serde(default = "one_f32")]
+    fx: f32,
+    #[serde(default = "one_f32")]
+    fy: f32,
+    #[serde(default)]
+    rot: f32,
+}
+
+fn one_f32() -> f32 {
+    1.0
+}
+
+impl DragReq {
+    fn to_transform(&self) -> Option<DragTransform> {
+        let ok = self.bounds.iter().all(|v| v.is_finite())
+            && self.dx.is_finite()
+            && self.dy.is_finite()
+            && self.fx.is_finite()
+            && self.fy.is_finite()
+            && self.rot.is_finite()
+            && self.bounds[2] > 0.0
+            && self.bounds[3] > 0.0
+            && self.fx.abs() > 1e-4
+            && self.fy.abs() > 1e-4;
+        ok.then_some(DragTransform {
+            bounds: self.bounds,
+            dx: self.dx,
+            dy: self.dy,
+            fx: self.fx,
+            fy: self.fy,
+            rot: self.rot,
+        })
+    }
+}
+
+/// `canvasSelection`: drives hardware-accelerated selection glow (idle underlay) and floating
+/// dragged strokes (`DragTransform`, 120 Hz zero-upload transform updates) directly in Rust.
+pub fn canvas_selection(meta: &str) -> Result<(String, Vec<u8>), String> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Req {
+        #[serde(default)]
+        clear: bool,
+        #[serde(default)]
+        update_drag_only: bool,
+        #[serde(default)]
+        page_id: String,
+        #[serde(default)]
+        stroke_ids: Vec<String>,
+        #[serde(default)]
+        drag: Option<DragReq>,
+        #[serde(default)]
+        glow_color: Option<String>,
+        #[serde(default)]
+        glow_radius: Option<f64>,
+        #[serde(default)]
+        glow_alpha: Option<f32>,
+        #[serde(default)]
+        strokes: Option<Vec<Stroke>>,
+    }
+    let r: Req = serde_json::from_str(meta).map_err(|e| format!("canvasSelection request: {e}"))?;
+    if r.clear || (r.stroke_ids.is_empty() && !r.update_drag_only) {
+        with_page(|p| {
+            if p.selection.take().is_some() {
+                p.selection_scenes_changed = true;
+            }
+        });
+        return Ok((json!({ "ok": attached(), "cleared": true }).to_string(), Vec::new()));
+    }
+    let drag = r.drag.as_ref().and_then(DragReq::to_transform);
+    if r.update_drag_only {
+        let updated = with_page(|p| {
+            let Some(sel) = p.selection.as_mut() else {
+                return false;
+            };
+            if sel.drag != drag {
+                sel.drag = drag;
+                p.selection_drag_changed = true;
+            }
+            true
+        });
+        return Ok((json!({ "ok": attached(), "updated": updated }).to_string(), Vec::new()));
+    }
+    let strokes = crate::document_service::strokes_by_ids(&r.page_id, &r.stroke_ids)
+        .filter(|list| list.len() == r.stroke_ids.len())
+        .or(r.strokes)
+        .unwrap_or_default();
+    if strokes.is_empty() {
+        with_page(|p| {
+            if p.selection.take().is_some() {
+                p.selection_scenes_changed = true;
+            }
+        });
+        return Ok((json!({ "ok": attached(), "strokes": 0 }).to_string(), Vec::new()));
+    }
+    let glow_hex = r.glow_color.as_deref().unwrap_or("#2563EB");
+    let glow_alpha = r.glow_alpha.unwrap_or(0.9).clamp(0.0, 1.0);
+    let glow_radius = r.glow_radius.unwrap_or(7.0).clamp(0.5, 48.0);
+    let glow_rgba = renderer::color::Rgba::parse(glow_hex, glow_alpha);
+    let non_hl: Vec<Stroke> = strokes
+        .iter()
+        .filter(|s| s.tool != "highlighter")
+        .cloned()
+        .collect();
+    let glow_ops = renderer::builder::build_glow_ops(&non_hl, glow_radius, glow_rgba);
+    let glow_refs: Vec<&[renderer::builder::RenderOp]> = (!glow_ops.is_empty())
+        .then_some(glow_ops.as_slice())
+        .into_iter()
+        .collect();
+    let glow_scene = Arc::new(Scene::from_layers(&[OpsLayer::Ink(glow_refs)]));
+
+    let stroke_ops: Vec<Vec<renderer::builder::RenderOp>> = strokes
+        .iter()
+        .map(renderer::builder::build_stroke_ops)
+        .collect();
+    let mut drag_refs: Vec<&[renderer::builder::RenderOp]> =
+        Vec::with_capacity(stroke_ops.len() + usize::from(!glow_ops.is_empty()));
+    if !glow_ops.is_empty() {
+        drag_refs.push(&glow_ops);
+    }
+    for op in &stroke_ops {
+        drag_refs.push(op.as_slice());
+    }
+    let drag_scene = Arc::new(Scene::from_layers(&[OpsLayer::Ink(drag_refs)]));
+    let glow_caps = glow_scene.caps.len();
+    let drag_caps = drag_scene.caps.len();
+    with_page(|p| {
+        p.selection = Some(SelectionState {
+            glow: glow_scene,
+            drag_scene,
+            drag,
+        });
+        p.selection_scenes_changed = true;
+        p.selection_drag_changed = false;
+    });
+    Ok((
+        json!({
+            "ok": attached(),
+            "strokes": strokes.len(),
+            "glowCaps": glow_caps,
+            "dragCaps": drag_caps,
+        })
+        .to_string(),
+        Vec::new(),
+    ))
+}
+
+/// `canvasOverlay`: updates the GPU procedural vector HUD overlay (lasso marquee, snap dots,
+/// guide lines, laser trail + glow, or live reshaped stroke).
+pub fn canvas_overlay(meta: &str) -> Result<(String, Vec<u8>), String> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Req {
+        #[serde(default)]
+        clear: bool,
+        #[serde(flatten)]
+        spec: canvas::OverlaySpec,
+        #[serde(default)]
+        shape: Option<Stroke>,
+    }
+    let r: Req = serde_json::from_str(meta).map_err(|e| format!("canvasOverlay request: {e}"))?;
+    if r.clear || (r.spec.is_empty() && r.shape.is_none()) {
+        with_page(|p| {
+            if p.overlay.take().is_some() {
+                p.overlay_changed = true;
+            }
+        });
+        return Ok((json!({ "ok": attached(), "cleared": true }).to_string(), Vec::new()));
+    }
+    let mut scene = Scene::default();
+    if let Some(shape) = r.shape.as_ref() {
+        let ops = renderer::builder::build_stroke_ops(shape);
+        scene.extend(Scene::from_layers(&[OpsLayer::Ink(vec![ops.as_slice()])]));
+    }
+    scene.extend(r.spec.build_scene());
+    let caps = scene.caps.len();
+    let ops = scene.ops.len();
+    let arc = Arc::new(scene);
+    with_page(|p| {
+        p.overlay = Some(arc);
+        p.overlay_changed = true;
+    });
+    Ok((json!({ "ok": attached(), "capsules": caps, "ops": ops }).to_string(), Vec::new()))
+}
+
 // ------------------------------------------------------------------------------------------------
 // The shells' C ABI (iOS; the JNI functions of lib.rs call the same).
 
@@ -1645,7 +1936,8 @@ pub extern "C" fn opennote_canvas_draw_active() -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::mali_before_valhall;
+    use super::{canvas_overlay, canvas_selection, mali_before_valhall, with_page};
+    use serde_json::Value;
 
     #[test]
     fn midgard_and_bifrost_malis_draw_on_gles() {
@@ -1658,5 +1950,52 @@ mod tests {
         ] {
             assert!(!mali_before_valhall(name), "{name}");
         }
+    }
+
+    #[test]
+    fn canvas_selection_and_overlay_round_trip_cleanly() {
+        let _ = canvas_selection(r#"{"clear":true}"#).unwrap();
+        let _ = canvas_overlay(r#"{"clear":true}"#).unwrap();
+
+        let sel_json = r##"{
+            "pageId": "p1",
+            "strokeIds": ["s1"],
+            "strokes": [{
+                "id": "s1",
+                "tool": "pen",
+                "color": "#111827",
+                "width": 3.0,
+                "opacity": 1.0,
+                "points": [
+                    {"x": 10.0, "y": 20.0, "pressure": 0.5, "t": 0.0},
+                    {"x": 80.0, "y": 20.0, "pressure": 0.5, "t": 16.0}
+                ]
+            }]
+        }"##;
+        let (reply, _) = canvas_selection(sel_json).unwrap();
+        let v: Value = serde_json::from_str(&reply).unwrap();
+        assert_eq!(v["strokes"], 1);
+        assert!(v["glowCaps"].as_u64().unwrap_or(0) > 0);
+        assert!(v["dragCaps"].as_u64().unwrap_or(0) > 0);
+
+        let drag_json = r#"{"updateDragOnly":true,"drag":{"bounds":[8,18,74,4],"dx":12,"dy":18,"fx":1,"fy":1,"rot":15}}"#;
+        let (drag_reply, _) = canvas_selection(drag_json).unwrap();
+        let dv: Value = serde_json::from_str(&drag_reply).unwrap();
+        assert_eq!(dv["updated"], true);
+        let (has_sel, scenes_changed, drag_changed) = with_page(|p| {
+            (p.selection.is_some(), p.selection_scenes_changed, p.selection_drag_changed)
+        });
+        assert!(has_sel && scenes_changed && drag_changed);
+
+        let ov_json = r##"{
+            "laser": { "points": [[10, 10], [50, 50]], "down": true, "k": 1.0 },
+            "snapDots": [{ "x": 50, "y": 50, "k": 1.0, "locked": true }]
+        }"##;
+        let (ov_reply, _) = canvas_overlay(ov_json).unwrap();
+        let ov: Value = serde_json::from_str(&ov_reply).unwrap();
+        assert!(ov["capsules"].as_u64().unwrap_or(0) >= 3);
+
+        let _ = canvas_selection(r#"{"clear":true}"#).unwrap();
+        let _ = canvas_overlay(r#"{"clear":true}"#).unwrap();
     }
 }

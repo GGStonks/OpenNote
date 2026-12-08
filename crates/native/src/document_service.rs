@@ -1014,6 +1014,24 @@ pub fn text_block(page: &str, id: &str) -> Option<TextBlock> {
     with_doc(|d| d.pages.get(page)?.text.iter().find(|t| t.id == id).map(|t| t.item.clone()))
 }
 
+/// Strokes on `page` matching `ids`, in the page's z-order.
+pub fn strokes_by_ids(page: &str, ids: &[String]) -> Option<Vec<Stroke>> {
+    if ids.is_empty() {
+        return Some(Vec::new());
+    }
+    let want: HashSet<&str> = ids.iter().map(String::as_str).collect();
+    with_doc(|d| {
+        let p = d.pages.get(page)?;
+        Some(
+            p.strokes
+                .iter()
+                .filter(|s| want.contains(s.id()))
+                .map(|s| s.stroke())
+                .collect(),
+        )
+    })
+}
+
 /// The eraser gesture to redo (`documentEraseCheck`): its tool's mode (`partial`: the precision
 /// eraser; else whole strokes), its radius (page px) and the places it erased at, in order (each
 /// of the page's `eraseAlong` calls one list).

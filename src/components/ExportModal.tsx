@@ -7,7 +7,7 @@ import { latexForDocument, renderLatexContent, escapeHtml } from '../services/la
 import { layerSvg, svgHead } from '../services/svgExport';
 import { prepareTikz, renderTikzPreview } from '../services/tikzEngine';
 import { convertStrokesToTikz } from '../services/shapeRecognition';
-import { paperHex, paperIsDark } from './CanvasPage';
+import { paperHex, paperIsDark, paperSvg } from './CanvasPage';
 import { textHeight } from '../editor/selection';
 import { ExportMode, canMakePdf, exportFile, exportOffersBoth } from '../platform';
 import { textCssString } from '../editor/textStyle';
@@ -157,7 +157,8 @@ async function buildSvg(doc: NoteDocument): Promise<string> {
     top += setup.height + gap;
     const paper = paperHex(setup.paperColor);
     const ink = paperIsDark(setup.paperColor) ? '#F3F4F6' : '#111827';
-    out += `<g id="page-${i + 1}"${setup.width < W ? ` transform="translate(${(W - setup.width) / 2} 0)"` : ''}>\n<rect x="0" y="${dy}" width="${setup.width}" height="${setup.height}" fill="${paper}"/>\n`;
+    const bgSvg = paperSvg(setup.paperStyle, setup.paperColor, { x: setup.left, y: setup.top }, setup.width, setup.height, dy, setup.patternColor);
+    out += `<g id="page-${i + 1}"${setup.width < W ? ` transform="translate(${(W - setup.width) / 2} 0)"` : ''}>\n${bgSvg}\n`;
     const pdf = pdfImages.get(setup.id);
     if (pdf) out += `<image href="${pdf}" xlink:href="${pdf}" x="0" y="${dy}" width="${setup.width}" height="${setup.height}"/>\n`;
     // In stacking order (editor/zorder.ts), as on screen.

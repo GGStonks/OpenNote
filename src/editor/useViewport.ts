@@ -908,7 +908,15 @@ export function useViewport({ contentWidth, fingersNavigate: fingersNavigateProp
       if (wasOut) outer.style.transition = 'none';
       return true;
     };
-    cameraFeed.onPush = placeAtRest;
+    const schedule = () => {
+      if (!alive || raf) return;
+      raf = requestAnimationFrame(frame);
+    };
+    const onPush = () => {
+      schedule();
+      placeAtRest();
+    };
+    cameraFeed.onPush = onPush;
     placeRust.current = () => {
       const el = scrollRef.current, outer = outerRef.current, r = cameraFeed.latest;
       if (el && outer && r?.owned) apply(r.camera, el, outer);
@@ -1076,27 +1084,58 @@ export function useViewport({ contentWidth, fingersNavigate: fingersNavigateProp
     };
 
     const frame = () => {
+      raf = 0;
       if (!alive) return;
-      raf = requestAnimationFrame(frame);
       const el = scrollRef.current, outer = outerRef.current;
-      if (!el || !outer || !el.clientWidth) return;
+      if (!el || !outer || !el.clientWidth) {
+        if (!shellPushesCamera()) schedule();
+        return;
+      }
       sendLayout(el, outer);
-      if (!shellPushesCamera() && !polling) {
-        polling = true;
-        void rustViewportCamera().finally(() => {
-          polling = false;
-        });
+      if (!shellPushesCamera()) {
+        if (!polling) {
+          polling = true;
+          void rustViewportCamera().finally(() => {
+            polling = false;
+          });
+        }
+        schedule();
       }
       const r = cameraFeed.latest;
-      if (r?.owned) apply(r.camera, el, outer);
+      if (r?.owned) {
+        apply(r.camera, el, outer);
+        if (shellPushesCamera() && (r.camera.gesture || r.camera.moving || out)) schedule();
+      }
     };
-    raf = requestAnimationFrame(frame);
+    const onLayoutWake = () => {
+      if (shellPushesCamera()) schedule();
+    };
+    el0?.addEventListener('scroll', onLayoutWake, { passive: true });
+    window.addEventListener('resize', onLayoutWake);
+    window.visualViewport?.addEventListener('resize', onLayoutWake);
+    window.visualViewport?.addEventListener('scroll', onLayoutWake);
+    window.addEventListener('pointerup', onLayoutWake, { capture: true, passive: true });
+    window.addEventListener('keydown', onLayoutWake, { passive: true });
+    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(onLayoutWake) : null;
+    if (ro && el0) ro.observe(el0);
+    if (ro && outerRef.current) ro.observe(outerRef.current);
+    const mo = typeof MutationObserver !== 'undefined' ? new MutationObserver(onLayoutWake) : null;
+    mo?.observe(document.body, { childList: true, subtree: true });
+    schedule();
     return () => {
       alive = false;
-      cancelAnimationFrame(raf);
+      if (raf) cancelAnimationFrame(raf);
+      el0?.removeEventListener('scroll', onLayoutWake);
+      window.removeEventListener('resize', onLayoutWake);
+      window.visualViewport?.removeEventListener('resize', onLayoutWake);
+      window.visualViewport?.removeEventListener('scroll', onLayoutWake);
+      window.removeEventListener('pointerup', onLayoutWake, { capture: true });
+      window.removeEventListener('keydown', onLayoutWake);
+      ro?.disconnect();
+      mo?.disconnect();
       el0?.removeEventListener('scroll', onScroll);
       el0?.removeEventListener('pointerdown', onDownWhileOut, { capture: true });
-      if (cameraFeed.onPush === placeAtRest) cameraFeed.onPush = null;
+      if (cameraFeed.onPush === onPush) cameraFeed.onPush = null;
       placeRust.current = null;
       onRustGesture(null);
       if (rustLive.current && lastLayout) void rustViewportLayout({ ...lastLayout, owned: false });

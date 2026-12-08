@@ -191,7 +191,7 @@ impl Pictures {
             let b: u64 = d.levels.iter().map(|l| (l.w * l.h * 4) as u64).sum();
             self.upload(device, queue, d);
             uploaded_bytes += b;
-            if uploaded_bytes >= 2 * MIB || !self.pending.is_empty() {
+            if uploaded_bytes >= 2 * MIB {
                 break;
             }
         }

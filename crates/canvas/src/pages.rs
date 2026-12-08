@@ -95,6 +95,7 @@ pub struct PageStore {
     /// Counts the changes of `near` and `missing`.
     near_gen: u64,
     visible: HashSet<String>,
+    vis_scratch: HashSet<String>,
     waiting: HashMap<String, Instant>,
     waits: VecDeque<f32>,
     unfilled: u64,
@@ -104,10 +105,12 @@ pub struct PageStore {
     /// The view's centre (surface px) and when, for the motion's speed (px per ms, smoothed).
     last_view: Option<(Instant, f32, f32)>,
     speed: (f32, f32),
-    scratch: Vec<usize>,
     found_scratch: Vec<usize>,
-    near_ids_scratch: Vec<(f32, String)>,
-    vis_missing_scratch: Vec<String>,
+    near_ids_scratch: Vec<(f32, usize)>,
+    near_unique_scratch: Vec<usize>,
+    vis_missing_scratch: Vec<usize>,
+    missing_scratch: Vec<usize>,
+    evict_scratch: Vec<(bool, u64, String)>,
 }
 
 impl Default for PageStore {
@@ -126,6 +129,7 @@ impl Default for PageStore {
             missing: Vec::new(),
             near_gen: 0,
             visible: HashSet::new(),
+            vis_scratch: HashSet::new(),
             waiting: HashMap::new(),
             waits: VecDeque::new(),
             unfilled: 0,
@@ -134,10 +138,12 @@ impl Default for PageStore {
             visible_missing: 0,
             last_view: None,
             speed: (0.0, 0.0),
-            scratch: Vec::new(),
             found_scratch: Vec::new(),
             near_ids_scratch: Vec::new(),
+            near_unique_scratch: Vec::new(),
             vis_missing_scratch: Vec::new(),
+            missing_scratch: Vec::new(),
+            evict_scratch: Vec::new(),
         }
     }
 }
@@ -412,8 +418,9 @@ impl PageStore {
     ) {
         if let Some(view) = Self::view_of(surface, size) {
             self.tick += 1;
+            self.vis_missing_scratch.clear();
             let vis = std::mem::take(&mut self.visible);
-            self.near_pass(canvas, frame, view, &vis, false);
+            self.near_pass(canvas, frame, view, &vis, false, false);
             self.visible = vis;
             self.evict();
         }
@@ -429,11 +436,26 @@ impl PageStore {
         surface: Option<[f64; 3]>,
         size: (u32, u32),
     ) -> Vec<usize> {
+        let mut out = Vec::new();
+        self.plan_into(canvas, frame, surface, size, &mut out);
+        out
+    }
+
+    /// Reuses `order` to plan the frame's visible placements with minimal per-frame allocations.
+    pub fn plan_into(
+        &mut self,
+        canvas: &GpuCanvas,
+        frame: &FrameSpec,
+        surface: Option<[f64; 3]>,
+        size: (u32, u32),
+        order: &mut Vec<usize>,
+    ) {
+        order.clear();
         self.tick += 1;
         let tick = self.tick;
         let Some(view) = Self::view_of(surface, size) else {
             // The page's own transforms (no surface): everything, as given.
-            let order: Vec<usize> = (0..frame.pages.len()).collect();
+            order.extend(0..frame.pages.len());
             let mut caps = 0;
             for p in &frame.pages {
                 if self.upload(canvas, &p.page) {
@@ -448,11 +470,9 @@ impl PageStore {
             self.drawn_caps = caps;
             self.visible_missing = 0;
             self.evict();
-            return order;
+            return;
         };
-        let mut order = std::mem::take(&mut self.scratch);
-        order.clear();
-        self.index.tree.query(&view, &mut order);
+        self.index.tree.query(&view, order);
         if !self.index.free.is_empty() {
             order.extend(self.index.free.iter().copied());
             order.sort_unstable();
@@ -460,11 +480,12 @@ impl PageStore {
         // In view: uploaded now; what is not here yet waits (its paper is drawn).
         let now = Instant::now();
         let uploads_before = self.uploads;
-        let mut visible: HashSet<String> = HashSet::with_capacity(order.len());
+        let mut visible = std::mem::take(&mut self.vis_scratch);
+        visible.clear();
         let mut caps = 0;
         let mut vis_missing = std::mem::take(&mut self.vis_missing_scratch);
         vis_missing.clear();
-        for &i in &order {
+        for &i in order.iter() {
             let id = &frame.pages[i].page;
             if id.is_empty() {
                 continue;
@@ -477,7 +498,9 @@ impl PageStore {
                     h.seen = tick;
                     h.used = tick;
                     caps += h.caps;
-                    visible.insert(id.clone());
+                    if !visible.contains(id) {
+                        visible.insert(id.clone());
+                    }
                 }
                 continue;
             }
@@ -495,42 +518,32 @@ impl PageStore {
                     self.wait_done(now.duration_since(t0));
                 }
             } else {
-                self.waiting.entry(id.clone()).or_insert(now);
-                vis_missing.push(id.clone());
+                if !self.waiting.contains_key(id) {
+                    self.waiting.insert(id.clone(), now);
+                }
+                vis_missing.push(i);
             }
-            visible.insert(id.clone());
+            if !visible.contains(id) {
+                visible.insert(id.clone());
+            }
         }
         for id in self.visible.difference(&visible) {
             if self.waiting.remove(id).is_some() {
                 self.unfilled += 1;
             }
         }
-        self.visible = visible;
+        self.vis_scratch = std::mem::replace(&mut self.visible, visible);
         self.drawn = order.len();
         self.drawn_caps = caps;
         self.visible_missing = vis_missing.len();
+        self.vis_missing_scratch = vis_missing;
         let uploaded_in_view = self.uploads > uploads_before;
         let elapsed = now.elapsed();
         let skip_prefetch = uploaded_in_view || elapsed.as_micros() > 1500;
         let vis = std::mem::take(&mut self.visible);
-        self.near_pass(canvas, frame, view, &vis, skip_prefetch);
+        self.near_pass(canvas, frame, view, &vis, skip_prefetch, true);
         self.visible = vis;
-        // Those in view are asked for first.
-        let mut missing = vis_missing.clone();
-        for id in &self.missing {
-            if !missing.contains(id) {
-                missing.push(id.clone());
-            }
-        }
-        if missing != self.missing {
-            self.missing = missing;
-            self.near_gen += 1;
-        }
-        self.vis_missing_scratch = vis_missing;
         self.evict();
-        let out = order.clone();
-        self.scratch = order;
-        out
     }
 
     fn wait_done(&mut self, d: std::time::Duration) {
@@ -549,6 +562,7 @@ impl PageStore {
         view: Rect,
         visible: &HashSet<String>,
         skip_prefetch: bool,
+        include_vis_missing: bool,
     ) {
         let near = self.near_of(view);
         let tick = self.tick;
@@ -578,17 +592,34 @@ impl PageStore {
             } else {
                 0.0
             };
-            ids.push((dx.hypot(dy), id.clone()));
+            ids.push((dx.hypot(dy), i));
         }
         ids.sort_by(|a, b| a.0.total_cmp(&b.0));
-        ids.dedup_by(|a, b| a.1 == b.1);
+        let mut near_unique = std::mem::take(&mut self.near_unique_scratch);
+        near_unique.clear();
+        for &(_, i) in &ids {
+            let id = &frame.pages[i].page;
+            if !near_unique.iter().any(|&p| frame.pages[p].page == *id) {
+                near_unique.push(i);
+            }
+        }
         let mut budget = if skip_prefetch {
             0
         } else {
             PREFETCH_BYTES_PER_FRAME
         };
-        let mut missing = Vec::new();
-        for (_, id) in &ids {
+        let mut missing_idx = std::mem::take(&mut self.missing_scratch);
+        missing_idx.clear();
+        if include_vis_missing {
+            for &i in &self.vis_missing_scratch {
+                let id = &frame.pages[i].page;
+                if !missing_idx.iter().any(|&p| frame.pages[p].page == *id) {
+                    missing_idx.push(i);
+                }
+            }
+        }
+        for &i in &near_unique {
+            let id = &frame.pages[i].page;
             match self.scenes.get_mut(id) {
                 Some(h) => {
                     h.used = tick;
@@ -601,18 +632,39 @@ impl PageStore {
                         self.upload(canvas, id);
                     }
                 }
-                None => missing.push(id.clone()),
+                None => {
+                    if !missing_idx.iter().any(|&p| frame.pages[p].page == *id) {
+                        missing_idx.push(i);
+                    }
+                }
             }
         }
-        let near: Vec<String> = ids.iter().map(|(_, id)| id.clone()).collect();
-        if near != self.near {
-            self.near = near;
+        let near_changed = self.near.len() != near_unique.len()
+            || self
+                .near
+                .iter()
+                .zip(&near_unique)
+                .any(|(a, &i)| a != &frame.pages[i].page);
+        if near_changed {
+            self.near.clear();
+            self.near
+                .extend(near_unique.iter().map(|&i| frame.pages[i].page.clone()));
             self.near_gen += 1;
         }
-        if missing != self.missing {
-            self.missing = missing;
+        let missing_changed = self.missing.len() != missing_idx.len()
+            || self
+                .missing
+                .iter()
+                .zip(&missing_idx)
+                .any(|(a, &i)| a != &frame.pages[i].page);
+        if missing_changed {
+            self.missing.clear();
+            self.missing
+                .extend(missing_idx.iter().map(|&i| frame.pages[i].page.clone()));
             self.near_gen += 1;
         }
+        self.near_unique_scratch = near_unique;
+        self.missing_scratch = missing_idx;
         self.found_scratch = found;
         self.near_ids_scratch = ids;
     }
@@ -626,21 +678,22 @@ impl PageStore {
             return;
         }
         let tick = self.tick;
-        let mut cands: Vec<(bool, u64, String)> = self
-            .resident
-            .iter()
-            .filter(|id| !self.visible.contains(*id))
-            .filter_map(|id| {
-                let h = self.scenes.get(id)?;
-                Some((h.used >= tick, h.used.max(h.seen), id.clone()))
-            })
-            .collect();
+        let mut cands = std::mem::take(&mut self.evict_scratch);
+        cands.clear();
+        for id in &self.resident {
+            if self.visible.contains(id) {
+                continue;
+            }
+            if let Some(h) = self.scenes.get(id) {
+                cands.push((h.used >= tick, h.used.max(h.seen), id.clone()));
+            }
+        }
         cands.sort();
-        for (_, _, id) in cands {
+        for (_, _, id) in &cands {
             if self.gpu_bytes <= self.budget {
                 break;
             }
-            if let Some(h) = self.scenes.get_mut(&id) {
+            if let Some(h) = self.scenes.get_mut(id) {
                 if h.gpu.take().is_some() {
                     self.gpu_bytes = self.gpu_bytes.saturating_sub(h.gpu_bytes);
                     h.gpu_bytes = 0;
@@ -648,8 +701,10 @@ impl PageStore {
                     self.evictions += 1;
                 }
             }
-            self.resident.remove(&id);
+            self.resident.remove(id);
         }
+        cands.clear();
+        self.evict_scratch = cands;
     }
 
     /// Scene ids near the view the last frame (the view's first).

@@ -3,8 +3,8 @@
 //! sends is drawn as sent, and what the page sends that cannot be drawn is left out without a
 //! panic, the device's errors recorded instead.
 
-use canvas::host::{CanvasHost, FrameSpec, PagePlacement};
-use canvas::{Paper, Transform};
+use canvas::host::{CanvasHost, DragTransform, FrameSpec, PagePlacement};
+use canvas::{ImageItem, OpsLayer, OverlaySpec, Paper, Scene, Transform};
 use model::{Point, Stroke};
 use renderer::color::Rgba;
 
@@ -325,4 +325,230 @@ fn a_paced_host_draws_again_once_the_gpu_is_done() {
         std::thread::sleep(std::time::Duration::from_millis(8));
     }
     assert!(late <= 3, "a light frame was still on the GPU a tick later {late} times");
+}
+
+#[test]
+fn chunked_dense_ink_and_cross_page_batch_render_exact_pixels() {
+    // 300 strokes (> 256 capsules, split into spatial CapChunks) across y=20..6600,
+    // plus a second adjacent sheet drawn side-by-side to exercise cross-page coverage batching.
+    let (mut host, _) = CanvasHost::offscreen(400, 400).expect("GPU host");
+    let mut strokes = Vec::with_capacity(300);
+    for i in 0..300 {
+        strokes.push(line(
+            &format!("c{i}"),
+            10.0,
+            20.0 + i as f64 * 22.0,
+            90.0,
+            4.0,
+        ));
+    }
+    let scene = canvas::Scene::build(&[&strokes]);
+    assert!(scene.caps.len() > 256, "expected chunked Op::See run, got {}", scene.caps.len());
+    let right_strokes = vec![line("r0", 20.0, 40.0, 70.0, 4.0)];
+    host.set_scene("left", &strokes);
+    host.set_scene("right", &right_strokes);
+
+    let paper_l = Paper {
+        width: 100.0,
+        height: 7000.0,
+        style: 0,
+        base: [1.0, 1.0, 1.0, 1.0],
+        dark: false,
+        pattern: None,
+        origin: [0.0, 0.0],
+    };
+    let paper_r = Paper {
+        width: 90.0,
+        height: 2400.0,
+        ..paper_l
+    };
+    // Zoom 2x at y=480: early and late chunks on left are off-screen while middle chunks draw
+    // alongside the adjacent "right" page (screen x=220..400, non-overlapping coverage batch).
+    host.set_frame(FrameSpec {
+        surface: Some([2.0, 0.0, -960.0]),
+        placed: None,
+        clear: Some(Rgba::WHITE),
+        pages: vec![
+            PagePlacement {
+                page: "left".into(),
+                tf: Transform::scale(1.0, 0.0, 0.0),
+                paper: Some(paper_l),
+                at: Some([0.0, 0.0]),
+                bx: Some([0.0, 0.0, 100.0, 7000.0]),
+            },
+            PagePlacement {
+                page: "right".into(),
+                tf: Transform::scale(1.0, 0.0, 0.0),
+                paper: Some(paper_r),
+                at: Some([110.0, 460.0]),
+                bx: Some([0.0, 0.0, 90.0, 2400.0]),
+            },
+        ],
+    });
+    assert!(host.draw().unwrap());
+    assert_eq!(host.errors(), 0, "{:?}", host.last_error());
+    let px = host.pixels();
+    let at = |x: usize, y: usize| -> [u8; 3] {
+        let o = (y * 400 + x) * 4;
+        [px[o], px[o + 1], px[o + 2]]
+    };
+    // Stroke 22 on left is at y = 20 + 22*22 = 504 -> screen y = (504*2 - 960) = 48 px.
+    assert!(at(100, 48)[0] < 60, "chunk in view on left sheet was culled");
+    // Right page's stroke is at y = 460 + 40 = 500 -> screen y = 40 px, x = (110 + 40)*2 = 300 px.
+    assert!(at(300, 40)[0] < 60, "adjacent batched sheet ink missing");
+    assert_eq!(at(100, 12), [255, 255, 255], "gap between strokes should be white");
+}
+
+#[test]
+fn selection_glow_and_drag_transform_render_cleanly_on_gpu() {
+    let (mut host, _) = CanvasHost::offscreen(240, 240).expect("GPU host");
+    let st = line("s0", 40.0, 60.0, 140.0, 4.0);
+    host.set_scene_layers("page", &[&[st.clone()]]);
+    let paper = Paper {
+        width: 240.0,
+        height: 240.0,
+        style: 0,
+        base: [1.0, 1.0, 1.0, 1.0],
+        dark: false,
+        pattern: None,
+        origin: [0.0, 0.0],
+    };
+    host.set_frame(FrameSpec {
+        surface: Some([1.0, 0.0, 0.0]),
+        placed: None,
+        clear: Some(Rgba::WHITE),
+        pages: vec![PagePlacement {
+            page: "page".into(),
+            tf: Transform::scale(1.0, 0.0, 0.0),
+            paper: Some(paper),
+            at: Some([0.0, 0.0]),
+            bx: Some([0.0, 0.0, 240.0, 240.0]),
+        }],
+    });
+
+    // 1. Idle selection glow rendered directly beneath page ink
+    let glow_col = Rgba::parse("#2563EB", 0.9);
+    let glow_ops = renderer::builder::build_glow_ops(std::slice::from_ref(&st), 7.0, glow_col);
+    let glow_scene = Scene::from_layers(&[OpsLayer::Ink(vec![glow_ops.as_slice()])]);
+    host.set_underlay(Some(&glow_scene));
+    assert!(host.draw().unwrap());
+    assert_eq!(host.errors(), 0, "{:?}", host.last_error());
+    let px = host.pixels();
+    let at = |buf: &[u8], x: usize, y: usize| -> [u8; 3] {
+        let o = (y * 240 + x) * 4;
+        [buf[o], buf[o + 1], buf[o + 2]]
+    };
+    // Stroke center is still dark ink; 6 px above stroke shows blue glow halo over white paper
+    assert!(at(&px, 90, 60)[0] < 40, "ink should sit crisp on top of glow");
+    let halo = at(&px, 90, 54);
+    assert!(halo[2] > halo[0] + 15 && halo[0] < 245, "expected blue glow halo, got {halo:?}");
+
+    // 2. Live floating drag transform (moved down by +90 px) with zero buffer rebuild
+    let mut drag_layers = vec![glow_ops];
+    drag_layers.push(renderer::builder::build_stroke_ops(&st));
+    let refs: Vec<&[renderer::builder::RenderOp]> = drag_layers.iter().map(Vec::as_slice).collect();
+    let drag_scene = Scene::from_layers(&[OpsLayer::Ink(refs)]);
+    host.set_scene_layers("page", &[]); // hidden during drag
+    host.set_drag_layer(
+        Some(&drag_scene),
+        Some(DragTransform {
+            bounds: [38.0, 58.0, 104.0, 4.0],
+            dx: 0.0,
+            dy: 90.0,
+            fx: 1.0,
+            fy: 1.0,
+            rot: 0.0,
+        }),
+    );
+    assert!(host.draw().unwrap());
+    let px2 = host.pixels();
+    assert_eq!(at(&px2, 90, 60), [255, 255, 255], "original hidden position must be paper");
+    assert!(at(&px2, 90, 150)[0] < 40, "dragged stroke missing at new y=150");
+    let moved_halo = at(&px2, 90, 144);
+    assert!(moved_halo[2] > moved_halo[0] + 15, "dragged glow halo missing at y=144: {moved_halo:?}");
+}
+
+#[test]
+fn overlay_spec_renders_dashed_lasso_guides_and_glowing_laser() {
+    let (mut host, _) = CanvasHost::offscreen(240, 240).expect("GPU host");
+    let spec = OverlaySpec::parse(
+        r##"{
+            "lasso": { "rect": [20, 20, 100, 80], "k": 1.0 },
+            "guides": [{ "a": [20, 130], "b": [140, 130], "k": 1.0 }],
+            "snapDots": [{ "x": 140, "y": 130, "k": 1.0, "locked": true }],
+            "laser": { "points": [[40, 180], [120, 180]], "down": true, "k": 1.0 }
+        }"##,
+    )
+    .expect("valid OverlaySpec JSON");
+    host.set_overlay(Some(&spec.build_scene()));
+    host.set_frame(FrameSpec {
+        surface: Some([1.0, 0.0, 0.0]),
+        placed: None,
+        clear: Some(Rgba::WHITE),
+        pages: Vec::new(),
+    });
+    assert!(host.draw().unwrap());
+    assert_eq!(host.errors(), 0, "{:?}", host.last_error());
+    let px = host.pixels();
+    let at = |x: usize, y: usize| -> [u8; 3] {
+        let o = (y * 240 + x) * 4;
+        [px[o], px[o + 1], px[o + 2]]
+    };
+    // Interior of lasso has subtle blue fill tint (#3B82F6 @ 0.07 over white -> ~[241, 246, 254])
+    let inside = at(70, 60);
+    assert!(inside[2] >= 250 && inside[0] < 245 && inside[2] > inside[0], "expected subtle blue marquee fill, got {inside:?}");
+    // Laser head at (120, 180) is bright red, with soft red glow halo outside head radius (>7px away)
+    let core = at(120, 180);
+    assert!(core[0] > 200 && core[1] < 100 && core[2] < 100, "laser head core: {core:?}");
+    let halo = at(120, 170);
+    assert!(halo[0] > halo[1] + 20 && halo[2] < 245, "laser analytical halo at +10px: {halo:?}");
+}
+
+#[test]
+fn raw_rgba_pictures_upload_multiple_in_one_frame() {
+    let (mut host, _) = CanvasHost::offscreen(200, 120).expect("GPU host");
+    let make_raw = |w: u32, h: u32, rgba: [u8; 4]| -> Vec<u8> {
+        let mut out = Vec::with_capacity(17 + (w * h * 4) as usize);
+        out.extend_from_slice(b"ONRGBA01");
+        out.extend_from_slice(&w.to_le_bytes());
+        out.extend_from_slice(&h.to_le_bytes());
+        out.push(2); // opaque flag
+        for _ in 0..(w * h) {
+            out.extend_from_slice(&rgba);
+        }
+        out
+    };
+    let lib = host.library().clone();
+    let s1 = lib.insert(101, &make_raw(32, 32, [220, 40, 40, 255])).expect("raw1");
+    let s2 = lib.insert(102, &make_raw(32, 32, [40, 200, 60, 255])).expect("raw2");
+    assert_eq!((s1.width, s1.height), (32, 32));
+    assert_eq!((s2.width, s2.height), (32, 32));
+
+    let scene = Scene::from_layers(&[
+        OpsLayer::Image(ImageItem::new(101, 20.0, 20.0, 40.0, 40.0)),
+        OpsLayer::Image(ImageItem::new(102, 100.0, 20.0, 40.0, 40.0)),
+    ]);
+    host.put_scene("p", &scene);
+    host.set_frame(FrameSpec {
+        surface: Some([1.0, 0.0, 0.0]),
+        placed: None,
+        clear: Some(Rgba::WHITE),
+        pages: vec![PagePlacement {
+            page: "p".into(),
+            tf: Transform::scale(1.0, 0.0, 0.0),
+            paper: None,
+            at: Some([0.0, 0.0]),
+            bx: Some([0.0, 0.0, 200.0, 120.0]),
+        }],
+    });
+    assert!(host.draw_settled(2).unwrap());
+    let px = host.pixels();
+    let at = |x: usize, y: usize| -> [u8; 3] {
+        let o = (y * 200 + x) * 4;
+        [px[o], px[o + 1], px[o + 2]]
+    };
+    let c1 = at(40, 40);
+    let c2 = at(120, 40);
+    assert!(c1[0] > 190 && c1[1] < 80, "first raw RGBA texture: {c1:?}");
+    assert!(c2[1] > 170 && c2[0] < 80, "second raw RGBA texture: {c2:?}");
 }

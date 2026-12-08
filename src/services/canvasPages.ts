@@ -3,6 +3,8 @@ import type { Stroke } from '../types';
 import type { SheetBox } from '../editor/sheets';
 import { strokeOwnY } from '../editor/sheets';
 import { onCanvasDropped, onCanvasMissing, rustForgetCanvasScenes, rustSetCanvasScene } from './rustCore';
+import { tileWork } from '../editor/tileWork';
+import { CONTENT_PLACED } from '../editor/useViewport';
 
 /**
  * The native canvas's pages, streamed (rust/DECISIONS.md ADR-007, docs/rust-native-canvas.md
@@ -307,10 +309,11 @@ export function useCanvasPageStream(o: {
       for (const id of ids) if (!s.inflight.has(id)) s.sent.delete(id);
       pump();
     });
-    // What is near, read from the page's own box each frame (O(log pages + near)).
+    // What is near, measured on demand (scroll, resize, Rust camera move) rather than polling 120 Hz at rest.
     let raf = 0;
+    let restTimer: ReturnType<typeof setTimeout> | null = null;
     const frame = () => {
-      raf = requestAnimationFrame(frame);
+      raf = 0;
       const L = latest.current;
       const el = L.container.current;
       if (!el || !L.surfaceWidth) return;
@@ -325,22 +328,51 @@ export function useCanvasPageStream(o: {
       else if (dt >= 250) s.speed = 0;
       s.lastTop = top;
       s.lastAt = now;
+      if (restTimer) clearTimeout(restTimer);
+      if (Math.abs(s.speed) > 1e-4) {
+        restTimer = setTimeout(() => {
+          restTimer = null;
+          if (!s.alive) return;
+          s.speed = 0;
+          schedule();
+        }, 160);
+      } else restTimer = null;
       const h = bottom - top;
       const ahead = Math.max(-AHEAD_SCREENS * h, Math.min(AHEAD_SCREENS * h, s.speed * AHEAD_MS));
       s.near = nearSheets(L.sheets, top, bottom, h, ahead);
       pump();
     };
-    raf = requestAnimationFrame(frame);
+    const schedule = () => {
+      if (!s.alive || raf) return;
+      raf = requestAnimationFrame(frame);
+    };
+    const root: HTMLElement | Window = o.scrollRoot ?? window;
+    root.addEventListener('scroll', schedule, { passive: true });
+    window.addEventListener('resize', schedule);
+    window.addEventListener(CONTENT_PLACED, schedule);
+    window.addEventListener('opennote-native-camera', schedule);
+    tileWork.moved.add(schedule);
+    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(schedule) : null;
+    if (ro && o.container.current) ro.observe(o.container.current);
+    if (ro && o.scrollRoot) ro.observe(o.scrollRoot);
+    schedule();
     return () => {
       s.alive = false;
-      cancelAnimationFrame(raf);
+      if (raf) cancelAnimationFrame(raf);
+      if (restTimer) clearTimeout(restTimer);
+      root.removeEventListener('scroll', schedule);
+      window.removeEventListener('resize', schedule);
+      window.removeEventListener(CONTENT_PLACED, schedule);
+      window.removeEventListener('opennote-native-camera', schedule);
+      tileWork.moved.delete(schedule);
+      ro?.disconnect();
       onCanvasDropped(null);
       onCanvasMissing(null);
       if (stream.current === s) stream.current = null;
       // The note closed: its scenes and the strokes' drawn lines the canvas kept go.
       void rustForgetCanvasScenes({ prefix: surfaceId });
     };
-  }, [o.enabled, o.surfaceId]);
+  }, [o.enabled, o.surfaceId, o.scrollRoot, o.container]);
 
   // The strokes changed: sheets near the view sent now (a lift's live copy waits for them), those
   // the canvas has far from it forgotten (sent again when they come near).
@@ -416,8 +448,10 @@ export function useSheetWindow(enabled: boolean, sheets: readonly SheetBox[], su
       return;
     }
     let raf = 0;
+    let alive = true;
     const frame = () => {
-      raf = requestAnimationFrame(frame);
+      raf = 0;
+      if (!alive) return;
       const L = latest.current;
       const el = container.current;
       if (!el || !L.surfaceWidth) return;
@@ -433,9 +467,31 @@ export function useSheetWindow(enabled: boolean, sheets: readonly SheetBox[], su
       if (w && a >= w[0] && b <= w[1]) return;
       setWin([Math.max(0, a - WINDOW_SLACK), Math.min(L.sheets.length - 1, b + WINDOW_SLACK)]);
     };
-    raf = requestAnimationFrame(frame);
-    return () => cancelAnimationFrame(raf);
-  }, [on, container]);
+    const schedule = () => {
+      if (!alive || raf) return;
+      raf = requestAnimationFrame(frame);
+    };
+    const root: HTMLElement | Window = scrollRoot ?? window;
+    root.addEventListener('scroll', schedule, { passive: true });
+    window.addEventListener('resize', schedule);
+    window.addEventListener(CONTENT_PLACED, schedule);
+    window.addEventListener('opennote-native-camera', schedule);
+    tileWork.moved.add(schedule);
+    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(schedule) : null;
+    if (ro && container.current) ro.observe(container.current);
+    if (ro && scrollRoot) ro.observe(scrollRoot);
+    schedule();
+    return () => {
+      alive = false;
+      if (raf) cancelAnimationFrame(raf);
+      root.removeEventListener('scroll', schedule);
+      window.removeEventListener('resize', schedule);
+      window.removeEventListener(CONTENT_PLACED, schedule);
+      window.removeEventListener('opennote-native-camera', schedule);
+      tileWork.moved.delete(schedule);
+      ro?.disconnect();
+    };
+  }, [on, container, scrollRoot]);
   // Before the first frame's measure: the first sheets (the view is placed in the next frame).
   return on ? (win ?? [0, Math.min(sheets.length - 1, 2 * WINDOW_SLACK + 2)]) : null;
 }

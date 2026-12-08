@@ -38,6 +38,44 @@ const DRAIN_PAUSE: Duration = Duration::from_secs(30);
 /// that never came must not stop the canvas).
 const GPU_STALE: Duration = Duration::from_millis(100);
 
+/// Live affine transform applied to a floating selection while dragging, resizing, or rotating
+/// (`bounds` in page px `[x, y, width, height]`, `rot` clockwise degrees about its centre).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DragTransform {
+    pub bounds: [f32; 4],
+    pub dx: f32,
+    pub dy: f32,
+    pub fx: f32,
+    pub fy: f32,
+    pub rot: f32,
+}
+
+impl DragTransform {
+    /// Composes this selection drag transform in page space with `surface` (`surface * drag`).
+    pub fn compose(&self, surface: Transform) -> Transform {
+        let [bx, by, bw, bh] = self.bounds;
+        let (sin, cos) = self.rot.to_radians().sin_cos();
+        let ux = bx - bx * self.fx + self.dx;
+        let uy = by - by * self.fy + self.dy;
+        let cx = bx + (bw * self.fx) * 0.5 + self.dx;
+        let cy = by + (bh * self.fy) * 0.5 + self.dy;
+        let px = cos * (ux - cx) - sin * (uy - cy) + cx;
+        let py = sin * (ux - cx) + cos * (uy - cy) + cy;
+        let la = cos * self.fx;
+        let lb = sin * self.fx;
+        let lc = -sin * self.fy;
+        let ld = cos * self.fy;
+        Transform {
+            a: surface.a * la + surface.c * lb,
+            b: surface.b * la + surface.d * lb,
+            c: surface.a * lc + surface.c * ld,
+            d: surface.b * lc + surface.d * ld,
+            ox: surface.a * px + surface.c * py + surface.ox,
+            oy: surface.b * px + surface.d * py + surface.oy,
+        }
+    }
+}
+
 /// How the last `draw` was paced (the gesture's crash-log entry: `acquireMax`, `gpuLate`,
 /// `drained`).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -104,10 +142,18 @@ pub struct CanvasHost {
     gap: f64,
     /// Drawn for a placement with paper but no scene (a sheet's paper, the ink placed apart).
     empty: GpuScene,
+    /// Optional idle selection glow drawn before page ink.
+    underlay_scene: Option<GpuScene>,
+    /// Optional floating dragged selection ink/glow drawn at `drag_tf` over all pages.
+    drag_scene: Option<GpuScene>,
+    drag_tf: Option<DragTransform>,
+    /// Optional HUD overlay (laser, lasso, snap guides, reshaped stroke) drawn last.
+    overlay_scene: Option<GpuScene>,
     frame: FrameSpec,
     pub dirty: bool,
     stats: Stats,
     pub telemetry: FrameStats,
+    order_scratch: Vec<usize>,
     last_frame_instant: Option<Instant>,
     /// Frames submitted to a surface, and the last one the GPU was seen to finish (set by the
     /// queue's completion callback, read after a non-blocking poll).
@@ -287,10 +333,15 @@ impl CanvasHost {
                 pages: PageStore::default(),
                 gap: 0.0,
                 empty,
+                underlay_scene: None,
+                drag_scene: None,
+                drag_tf: None,
+                overlay_scene: None,
                 frame: FrameSpec::default(),
                 dirty: false,
                 stats,
                 telemetry: FrameStats::default(),
+                order_scratch: Vec::new(),
                 last_frame_instant: None,
                 submitted: 0,
                 done: Arc::new(AtomicU64::new(0)),
@@ -325,6 +376,10 @@ impl CanvasHost {
                 pages: PageStore::default(),
                 gap: 0.0,
                 empty,
+                underlay_scene: None,
+                drag_scene: None,
+                drag_tf: None,
+                overlay_scene: None,
                 frame: FrameSpec::default(),
                 dirty: true,
                 stats: Stats {
@@ -333,6 +388,7 @@ impl CanvasHost {
                     ..Default::default()
                 },
                 telemetry: FrameStats::default(),
+                order_scratch: Vec::new(),
                 last_frame_instant: None,
                 submitted: 0,
                 done: Arc::new(AtomicU64::new(0)),
@@ -528,6 +584,56 @@ impl CanvasHost {
         }
     }
 
+    fn upload_or_update(canvas: &GpuCanvas, slot: &mut Option<GpuScene>, scene: Option<&Scene>) -> bool {
+        match scene {
+            None => slot.take().is_some(),
+            Some(s) if s.caps.is_empty() && s.ops.is_empty() && s.flat.is_empty() => {
+                slot.take().is_some()
+            }
+            Some(s) => {
+                if let Some(existing) = slot.as_mut() {
+                    if canvas.update(existing, s) {
+                        return true;
+                    }
+                }
+                *slot = Some(canvas.upload(s));
+                true
+            }
+        }
+    }
+
+    /// Sets or clears the idle selection glow layer drawn beneath page ink.
+    pub fn set_underlay(&mut self, scene: Option<&Scene>) {
+        if Self::upload_or_update(&self.canvas, &mut self.underlay_scene, scene) {
+            self.dirty = true;
+        }
+    }
+
+    /// Sets or clears the floating dragged selection scene and its live transform.
+    pub fn set_drag_layer(&mut self, scene: Option<&Scene>, drag: Option<DragTransform>) {
+        let sc_changed = Self::upload_or_update(&self.canvas, &mut self.drag_scene, scene);
+        let tf_changed = self.drag_tf != drag;
+        self.drag_tf = drag;
+        if sc_changed || tf_changed {
+            self.dirty = true;
+        }
+    }
+
+    /// Updates only the live drag transform without touching GPU buffers.
+    pub fn set_drag_transform(&mut self, drag: Option<DragTransform>) {
+        if self.drag_tf != drag {
+            self.drag_tf = drag;
+            self.dirty = true;
+        }
+    }
+
+    /// Sets or clears the HUD vector overlay scene drawn on top of all pages.
+    pub fn set_overlay(&mut self, scene: Option<&Scene>) {
+        if Self::upload_or_update(&self.canvas, &mut self.overlay_scene, scene) {
+            self.dirty = true;
+        }
+    }
+
     pub fn stats(&self) -> Stats {
         let (pictures, picture_bytes, picture_budget) = self.canvas.picture_memory();
         Stats {
@@ -661,7 +767,9 @@ impl CanvasHost {
         let bytes_before = self.pages.stats().gpu_bytes;
         // The placements meeting the view (all of them without a surface transform), their
         // scenes on the GPU (ADR-007).
-        let order = self.pages.plan(&self.canvas, &self.frame, surface, size);
+        let mut order = std::mem::take(&mut self.order_scratch);
+        self.pages
+            .plan_into(&self.canvas, &self.frame, surface, size, &mut order);
         // The frame as drawn: placements that cannot be drawn left out, papers that cannot be
         // drawn dropped, the desk colour clamped (FrameSpec::drawable, without copying the frame).
         // A placement on the surface takes the surface's transform (one f64 transform for all,
@@ -670,48 +778,82 @@ impl CanvasHost {
         let mut gap = 0.0f64;
         let empty = &self.empty;
         let store = &self.pages;
-        let pages: Vec<PageDraw> = order
-            .iter()
-            .filter_map(|&i| {
-                let p = &self.frame.pages[i];
-                let tf = match (surface, p.at) {
-                    (Some([k, x, y]), Some([ax, ay])) => Transform {
-                        a: k as f32,
-                        b: 0.0,
-                        c: 0.0,
-                        d: k as f32,
-                        ox: (x + ax * k) as f32,
-                        oy: (y + ay * k) as f32,
-                    },
-                    _ => p.tf,
-                };
-                if !drawable_tf(&tf) {
-                    skipped += 1;
-                    return None;
-                }
-                let paper = p.paper.filter(Paper::is_drawable);
-                if paper.is_some() {
-                    if let (Some([k, x, y]), Some([ax, ay])) = (surface, p.at) {
-                        gap = gap.max(
-                            (tf.ox as f64 - (x + ax * k))
-                                .abs()
-                                .max((tf.oy as f64 - (y + ay * k)).abs())
-                                .max((tf.a as f64 - k).abs() * 1000.0),
-                        );
-                    }
-                }
-                match store.gpu(&p.page) {
-                    Some(scene) => Some(PageDraw { scene, tf, paper }),
-                    // A sheet's paper is drawn even though its ink is a scene placed apart (or
-                    // not here yet: the page sends it).
-                    None => paper.map(|_| PageDraw {
-                        scene: empty,
+        let mut pages: Vec<PageDraw> = Vec::with_capacity(order.len() + 3);
+        let surface_tf = surface
+            .map(|[k, x, y]| Transform::scale(k as f32, x as f32, y as f32))
+            .or_else(|| self.frame.pages.first().map(|p| p.tf));
+        if self.drag_tf.is_none() {
+            if let (Some(under), Some(tf)) = (self.underlay_scene.as_ref(), surface_tf) {
+                if drawable_tf(&tf) {
+                    pages.push(PageDraw {
+                        scene: under,
                         tf,
-                        paper,
-                    }),
+                        paper: None,
+                    });
                 }
-            })
-            .collect();
+            }
+        }
+        pages.extend(order.iter().filter_map(|&i| {
+            let p = &self.frame.pages[i];
+            let tf = match (surface, p.at) {
+                (Some([k, x, y]), Some([ax, ay])) => Transform {
+                    a: k as f32,
+                    b: 0.0,
+                    c: 0.0,
+                    d: k as f32,
+                    ox: (x + ax * k) as f32,
+                    oy: (y + ay * k) as f32,
+                },
+                _ => p.tf,
+            };
+            if !drawable_tf(&tf) {
+                skipped += 1;
+                return None;
+            }
+            let paper = p.paper.filter(Paper::is_drawable);
+            if paper.is_some() {
+                if let (Some([k, x, y]), Some([ax, ay])) = (surface, p.at) {
+                    gap = gap.max(
+                        (tf.ox as f64 - (x + ax * k))
+                            .abs()
+                            .max((tf.oy as f64 - (y + ay * k)).abs())
+                            .max((tf.a as f64 - k).abs() * 1000.0),
+                    );
+                }
+            }
+            match store.gpu(&p.page) {
+                Some(scene) => Some(PageDraw { scene, tf, paper }),
+                // A sheet's paper is drawn even though its ink is a scene placed apart (or
+                // not here yet: the page sends it).
+                None => paper.map(|_| PageDraw {
+                    scene: empty,
+                    tf,
+                    paper,
+                }),
+            }
+        }));
+        if let (Some(drag_sc), Some(drag), Some(stf)) =
+            (self.drag_scene.as_ref(), self.drag_tf, surface_tf)
+        {
+            let dtf = drag.compose(stf);
+            if drawable_tf(&dtf) {
+                pages.push(PageDraw {
+                    scene: drag_sc,
+                    tf: dtf,
+                    paper: None,
+                });
+            }
+        }
+        if let (Some(over), Some(stf)) = (self.overlay_scene.as_ref(), surface_tf) {
+            if drawable_tf(&stf) {
+                pages.push(PageDraw {
+                    scene: over,
+                    tf: stf,
+                    paper: None,
+                });
+            }
+        }
+        self.order_scratch = order;
         self.gap = gap;
         self.stats.skipped_pages += skipped;
         let frame = Frame {
@@ -903,6 +1045,7 @@ fn self_test(canvas: &mut GpuCanvas, empty: &GpuScene) -> Option<String> {
                 x1: 64.0,
                 y1: 40.0,
             },
+            glow: 0.0,
         }],
     };
     let gs = canvas.upload(&scene);

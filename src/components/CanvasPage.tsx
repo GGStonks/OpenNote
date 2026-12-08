@@ -27,7 +27,7 @@ import { prewarmTools } from '../editor/prewarm';
 import { ShapeHandle, SnapAdjust, adjustSnappedShape, dragHandle, shapeHandles } from '../editor/shapeEdit';
 import { XY } from '../ink/spline';
 import { haptic } from '../platform';
-import { cameraFeed, canvasFellBack, canvasHealth, deskRgba, documentEraseCheck, documentDrawCheck, documentSelect, documentSnapCheck, documentTransformCheck, documentStart, documentStop, fallBackFromNativeCanvas, forgetImage, imageKey, mirrorLaser, rustCanvasImageStatus, rustGetCanvasStats, rustSetCanvasFrame, rustSetCanvasScene } from '../services/rustCore';
+import { cameraFeed, canvasFellBack, canvasHealth, deskRgba, documentEraseCheck, documentDrawCheck, documentSelect, documentSnapCheck, documentTransformCheck, documentStart, documentStop, fallBackFromNativeCanvas, forgetImage, imageKey, mirrorLaser, rustCanvasImageStatus, rustGetCanvasStats, rustSetCanvasFrame, rustSetCanvasOverlay, rustSetCanvasScene, rustSetCanvasSelection } from '../services/rustCore';
 import { useCanvasPageStream, useSheetWindow } from '../services/canvasPages';
 import { GestureBus } from '../editor/gestures';
 import {
@@ -163,6 +163,30 @@ export function paperIsDark(c: PaperColor | undefined, adaptDark = false): boole
   return 0.2126 * r + 0.7152 * g + 0.0722 * b < 110;
 }
 
+function paperPalette(style: PaperStyle, color: PaperColor, scale = 1, pattern: string | null = null, adaptDark = false) {
+  const dark = paperIsDark(color, adaptDark);
+  const base = paperHex(color, adaptDark);
+  const small = scale < 0.6;
+  const lw = small ? Math.max(1, 0.9 / scale) : 1;
+  const boost = (a: number) => (small ? Math.min(1, a * 1.5) : a);
+  const pc = pattern && /^#[0-9a-f]{6}$/i.test(pattern) ? rgbOf(pattern).join(',') : null;
+  const ink = (a: number, light: string, onDark: string) =>
+    pc ? `rgba(${pc},${boost(Math.min(1, a * 3))})` : dark ? `rgba(${onDark},${boost(a)})` : `rgba(${light},${boost(a)})`;
+  return {
+    dark,
+    base,
+    small,
+    lw,
+    pc,
+    ink,
+    line: pc ? ink(0.22, '', '') : dark ? `rgba(255,255,255,${boost(0.13)})` : `rgba(59,130,246,${boost(0.22)})`,
+    grid: ink(dark ? 0.09 : 0.08, '0,0,0', '255,255,255'),
+    margin: dark ? 'rgba(239,68,68,0.35)' : 'rgba(239,68,68,0.4)',
+    lined: style === 'ruled' || style === 'narrow' || style === 'lines' || style === 'narrowLines',
+    gap: style === 'narrow' || style === 'narrowLines' ? 24 : 32,
+  };
+}
+
 /**
  * Paper patterns as CSS backgrounds (no canvas memory, prints as vectors). `origin`: where the
  * paper sits on the surface, so grid and dot lattices of every page line up with the surface's
@@ -183,20 +207,8 @@ export function paperBackground(
   pattern: string | null = null,
   adaptDark = false
 ): React.CSSProperties {
-  const dark = paperIsDark(color, adaptDark);
-  const base = paperHex(color, adaptDark);
-  const small = scale < 0.6;
-  // Line thickness in page px, so a line covers about 0.9 screen px at this scale.
-  const lw = small ? Math.max(1, 0.9 / scale) : 1;
-  const boost = (a: number) => (small ? Math.min(1, a * 1.5) : a);
-  // A chosen pattern colour: that colour, a little see-through (as the default lines are).
-  const pc = pattern && /^#[0-9a-f]{6}$/i.test(pattern) ? rgbOf(pattern).join(',') : null;
-  const ink = (a: number, light: string, onDark: string) => (pc ? `rgba(${pc},${boost(Math.min(1, a * 3))})` : dark ? `rgba(${onDark},${boost(a)})` : `rgba(${light},${boost(a)})`);
-  const line = pc ? ink(0.22, '', '') : dark ? `rgba(255,255,255,${boost(0.13)})` : `rgba(59,130,246,${boost(0.22)})`;
-  const grid = ink(dark ? 0.09 : 0.08, '0,0,0', '255,255,255');
-  const margin = dark ? 'rgba(239,68,68,0.35)' : 'rgba(239,68,68,0.4)';
+  const { dark, base, small, lw, pc, ink, line, grid, margin, lined } = paperPalette(style, color, scale, pattern, adaptDark);
   const css: React.CSSProperties = { backgroundColor: base };
-  const lined = style === 'ruled' || style === 'narrow' || style === 'lines' || style === 'narrowLines';
   // Lines and narrow lines: as ruled paper without its margin.
   const marginLine = style === 'ruled' || style === 'narrow' ? margin : 'transparent';
   if (lined && swatch) {
@@ -243,6 +255,63 @@ export function paperBackground(
     css.backgroundPosition = `${12 - origin.x}px ${12 - origin.y}px`;
   }
   return css;
+}
+
+/**
+ * Paper colour and pattern as foreground vector SVG primitives (shared by PDF print layout and
+ * vector SVG export so colour and lines never depend on CSS background printing).
+ */
+export function paperSvg(
+  style: PaperStyle,
+  color: PaperColor,
+  origin: { x: number; y: number },
+  width: number,
+  height: number,
+  dy = 0,
+  pattern: string | null = null,
+  adaptDark = false
+): string {
+  const { dark, base, pc, ink, line, grid, margin, lined, gap } = paperPalette(style, color, 1, pattern, adaptDark);
+  const f = (n: number) => Math.round(n * 100) / 100;
+  const mod = (v: number, m: number) => ((v % m) + m) % m;
+  const out = [`<rect x="0" y="${f(dy)}" width="${f(width)}" height="${f(height)}" fill="${base}"/>`];
+  const gridLines = (step: number, stroke: string) => {
+    let v = '';
+    for (let x = mod(-origin.x, step); x < width; x += step) v += `M${f(x + 0.5)} ${f(dy)}v${f(height)}`;
+    let h = '';
+    for (let y = mod(-origin.y, step); y < height; y += step) h += `M0 ${f(dy + y + 0.5)}h${f(width)}`;
+    if (v) out.push(`<path d="${v}" stroke="${stroke}" stroke-width="1" fill="none"/>`);
+    if (h) out.push(`<path d="${h}" stroke="${stroke}" stroke-width="1" fill="none"/>`);
+  };
+  if (lined) {
+    let h = '';
+    for (let y = 79; y < height; y += gap) h += `M0 ${f(dy + y + 0.5)}h${f(width)}`;
+    if (h) out.push(`<path d="${h}" stroke="${line}" stroke-width="1" fill="none"/>`);
+    if ((style === 'ruled' || style === 'narrow') && width > 79) {
+      out.push(`<line x1="79.5" y1="${f(dy)}" x2="79.5" y2="${f(dy + height)}" stroke="${margin}" stroke-width="1"/>`);
+    }
+  } else if (style === 'grid') {
+    gridLines(24, grid);
+  } else if (style === 'graph') {
+    const major = ink(dark ? 0.16 : 0.13, '0,0,0', '255,255,255');
+    const minor = pc ? `rgba(${pc},0.15)` : dark ? 'rgba(255,255,255,0.06)' : 'rgba(0,0,0,0.05)';
+    gridLines(12, minor);
+    gridLines(60, major);
+  } else if (style === 'dots') {
+    const fill = pc ? `rgba(${pc},0.7)` : dark ? 'rgba(255,255,255,0.28)' : 'rgba(0,0,0,0.22)';
+    const r = 1.3;
+    const x0 = mod(-origin.x, 24);
+    const y0 = mod(-origin.y, 24);
+    let d = '';
+    for (let y = y0 > 24 - r ? y0 - 24 : y0; y <= height + r; y += 24) {
+      for (let x = x0 > 24 - r ? x0 - 24 : x0; x <= width + r; x += 24) {
+        if (x + r < 0 || x - r > width || y + r < 0 || y - r > height) continue;
+        d += `M${f(x - r)} ${f(dy + y)}a${r} ${r} 0 1 0 ${2 * r} 0a${r} ${r} 0 1 0 ${-2 * r} 0`;
+      }
+    }
+    if (d) out.push(`<path d="${d}" fill="${fill}"/>`);
+  }
+  return out.join('\n');
 }
 
 /** Lattice spacing of grid and dot paper (see paperBackground), or null for other papers. */
@@ -1352,10 +1421,12 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
       return { id: sh.id, b: [sh.left, sh.top, sh.width, sh.height] as [number, number, number, number], p };
     });
     let raf = 0;
+    let alive = true;
     let sentDesk = '';
     let lastCheap = '';
     const tick = () => {
-      raf = requestAnimationFrame(tick);
+      raf = 0;
+      if (!alive) return;
       const el = containerRef.current;
       if (!el || !layout.width) return;
       const r = el.getBoundingClientRect();
@@ -1383,16 +1454,42 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
         void rustSetCanvasFrame({ clear: desk, papers, sheets, ink, pages, surface });
       } else if (!owned) void rustSetCanvasFrame({ surface, keep: true });
     };
-    raf = requestAnimationFrame(tick);
+    const schedule = () => {
+      if (!alive || raf) return;
+      raf = requestAnimationFrame(tick);
+    };
+    const target: HTMLElement | Window = scrollRoot ?? window;
+    target.addEventListener('scroll', schedule, { passive: true });
+    window.addEventListener('resize', schedule);
+    window.visualViewport?.addEventListener('resize', schedule);
+    window.visualViewport?.addEventListener('scroll', schedule);
+    window.addEventListener(CONTENT_PLACED, schedule);
+    window.addEventListener('opennote-native-camera', schedule);
+    tileWork.moved.add(schedule);
+    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(schedule) : null;
+    if (ro && containerRef.current) ro.observe(containerRef.current);
+    const mo = typeof MutationObserver !== 'undefined' ? new MutationObserver(schedule) : null;
+    mo?.observe(document.documentElement, { attributes: true, attributeFilter: ['class', 'data-theme'] });
+    schedule();
     // What the canvas did with it, for the crash report (Send to PC): attached, frames drawn, GPU, errors.
     const status = setTimeout(() => {
       void rustGetCanvasStats().then((st) => crashLog.event('canvas-status', st ?? { bridge: 'no reply' }));
     }, 2000);
     return () => {
-      cancelAnimationFrame(raf);
+      alive = false;
+      if (raf) cancelAnimationFrame(raf);
       clearTimeout(status);
+      target.removeEventListener('scroll', schedule);
+      window.removeEventListener('resize', schedule);
+      window.visualViewport?.removeEventListener('resize', schedule);
+      window.visualViewport?.removeEventListener('scroll', schedule);
+      window.removeEventListener(CONTENT_PLACED, schedule);
+      window.removeEventListener('opennote-native-camera', schedule);
+      tileWork.moved.delete(schedule);
+      ro?.disconnect();
+      mo?.disconnect();
     };
-  }, [isNative, page.id, layout, hasImages, adaptDark]);
+  }, [isNative, page.id, layout, hasImages, adaptDark, scrollRoot]);
 
   // Never a black page: once a second, whether the canvas really draws; if not, the page draws
   // the note itself for the rest of the run (rustCore `fallBackFromNativeCanvas`). Its own effect:
@@ -2030,7 +2127,7 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
     liveLook(canvas, d && d.tool === 'highlighter' && d.model && !d.snapped ? d : null);
     const k = 1 / Math.max(0.3, zoomRef.current);
     const edit = handleDrag.current;
-    if (edit) {
+    if (edit && !isNative) {
       // Handwriting is drawn as its stored stroke is (its smoothed line, its pen end); shapes from points.
       if (!edit.last.isShape) {
         drawStroke(ctx, edit.last);
@@ -2197,6 +2294,30 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
         dirty.current = null;
       }
     }));
+  }, [isNative]);
+
+  // Free any hover/idle live canvas when leaving the eraser tool or backgrounding the app.
+  useEffect(() => {
+    if (tools.tool !== 'eraser' && eraserPos.current) {
+      eraserPos.current = null;
+      requestRender();
+      releaseLive();
+    }
+  }, [tools.tool, releaseLive, requestRender]);
+  useEffect(() => {
+    const onVis = () => {
+      if (document.visibilityState !== 'hidden' || drawing.current || handleDrag.current) return;
+      eraserPos.current = null;
+      const c = activeCanvasRef.current;
+      if (c && (NativeInk.available || isNative)) {
+        c.width = 0;
+        c.height = 0;
+        live.current = null;
+        dirty.current = null;
+      }
+    };
+    document.addEventListener('visibilitychange', onVis);
+    return () => document.removeEventListener('visibilitychange', onVis);
   }, [isNative]);
 
   const clearActive = useCallback(() => {
@@ -2418,6 +2539,14 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
     if (L.ink) {
       L.tf ??= inkTransform();
       if (L.trail.length) L.ink.drawing(record(L.tf, (ctx) => drawLaser(ctx, L.trail, L.down, k)), L.tf);
+    } else if (isNative) {
+      if (L.trail.length) {
+        rustSetCanvasOverlay({
+          laser: { points: L.trail.map((p) => [p.x, p.y]), down: L.down, k },
+        });
+      } else {
+        rustSetCanvasOverlay({ clear: true });
+      }
     } else if (svg) {
       const [path, dot] = [svg.children[0] as SVGPathElement, svg.children[1] as SVGCircleElement];
       path.setAttribute('d', L.trail.length > 1 ? 'M' + L.trail.map((p) => `${p.x},${p.y}`).join('L') : '');
@@ -2430,6 +2559,7 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
     if (L.down || L.trail.length) L.raf = requestAnimationFrame(paintLaser);
     else {
       L.ink?.cancel();
+      if (isNative && !L.ink) rustSetCanvasOverlay({ clear: true });
       laser.current = null;
     }
   };
@@ -3238,6 +3368,7 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
           setHiddenIds(null);
           setEditHandles(null);
           setLiveBounds(null);
+          if (isNative) rustSetCanvasOverlay({ clear: true });
           requestRender();
           releaseLive();
         }
@@ -3292,12 +3423,62 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
   // Resizing: drawn again from the vectors each time the scale has moved by 8%, so it stays sharp.
   // The dragged ink drawn by the GPU (sharp at any size); the canvas copy only without it.
   const dragStrokes = useMemo(() => {
-    if (!layerSel?.strokeIds.length) return [];
+    if (isNative || !layerSel?.strokeIds.length) return [];
     const ids = new Set(layerSel.strokeIds);
     return pageRef.current.strokes.filter((st) => ids.has(st.id));
-  }, [layerSel]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [isNative, layerSel]); // eslint-disable-line react-hooks/exhaustive-deps
   const dragView = useMemo(() => (drag ? { bounds: drag.sel.bounds, dx: drag.dx, dy: drag.dy, fx: drag.fx, fy: drag.fy, rot: drag.rot } : null), [drag]);
-  const dragOnGpu = useDragInk(containerRef, scrollRoot ?? null, PAGE_W, dragView, dragStrokes);
+  const webDragOnGpu = useDragInk(containerRef, scrollRoot ?? null, PAGE_W, dragView, dragStrokes);
+  const dragOnGpu = isNative ? Boolean(drag?.sel.strokeIds.length) : webDragOnGpu;
+  const nativeSelKeyRef = useRef<string>('');
+  const nativeStrokesRef = useRef<{ list: readonly Stroke[] | null; rev: number }>({ list: null, rev: 0 });
+  if (nativeStrokesRef.current.list !== page.strokes) {
+    nativeStrokesRef.current = { list: page.strokes, rev: nativeStrokesRef.current.rev + 1 };
+  }
+  const nativeDragPayload = useMemo(
+    () =>
+      dragView
+        ? {
+            bounds: [dragView.bounds.x, dragView.bounds.y, dragView.bounds.width, dragView.bounds.height] as [number, number, number, number],
+            dx: dragView.dx,
+            dy: dragView.dy,
+            fx: dragView.fx,
+            fy: dragView.fy,
+            rot: dragView.rot,
+          }
+        : null,
+    [dragView]
+  );
+  // Hardware-accelerated selection glow (idle) & floating dragged ink (120 Hz affine transform) on the native GPU canvas.
+  useEffect(() => {
+    if (!isNative || printMode || !selection?.strokeIds.length || liveBounds) {
+      if (nativeSelKeyRef.current) {
+        nativeSelKeyRef.current = '';
+        void rustSetCanvasSelection({ clear: true });
+      }
+      return;
+    }
+    const key = `${page.id}|${selection.strokeIds.join(',')}`;
+    const fullKey = `${key}|${nativeStrokesRef.current.rev}`;
+    if (nativeSelKeyRef.current === fullKey) {
+      void rustSetCanvasSelection({ updateDragOnly: true, drag: nativeDragPayload });
+    } else {
+      nativeSelKeyRef.current = fullKey;
+      void rustSetCanvasSelection({
+        pageId: page.id,
+        strokeIds: selection.strokeIds,
+        drag: nativeDragPayload,
+      });
+    }
+  }, [isNative, printMode, page.id, page.strokes, selection, liveBounds, nativeDragPayload]);
+  useEffect(() => {
+    if (!isNative) return;
+    return () => {
+      nativeSelKeyRef.current = '';
+      void rustSetCanvasSelection({ clear: true });
+      rustSetCanvasOverlay({ clear: true });
+    };
+  }, [isNative]);
   const dragMax = drag ? Math.max(drag.fx, drag.fy) : 1;
   const dragScale = dragMax !== 1 ? Math.pow(1.08, Math.round(Math.log(dragMax) / Math.log(1.08))) : 1;
   useLayoutEffect(() => {
@@ -3436,7 +3617,7 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
     const others = page.strokes.filter((s) => s.id !== editShape.id);
     const grid = tools.shapeGridSnap ? paperGrid(sheetAt(h.y).paperStyle) : null;
     const cache = snapCacheFor(others, tools.shapeSnap, grid);
-    if (!claimLive()) return;
+    if (!isNative && !claimLive()) return;
     handleDrag.current = { pointerId: e.pointerId, orig: editShape, handle: h, cache, sel: selection, last: editShape, snapped: false, snapDot: null, guideLine: null };
     gestures.dragging = true;
     setHiddenIds(new Set([editShape.id]));
@@ -3479,7 +3660,16 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
     d.snapDot = snapDot;
     d.guideLine = guideLine;
     d.last = dragHandle(d.orig, d.handle, target);
-    requestRender();
+    if (isNative) {
+      const k = 1 / Math.max(0.3, zoom);
+      rustSetCanvasOverlay({
+        shape: d.last,
+        snapDots: snapDot ? [{ x: snapDot.x, y: snapDot.y, k, locked: false }] : [],
+        guides: guideLine ? [{ a: [guideLine[0].x, guideLine[0].y], b: [guideLine[1].x, guideLine[1].y], k }] : [],
+      });
+    } else {
+      requestRender();
+    }
     setEditHandles(shapeHandles(d.last));
     setLiveBounds(computeBounds({ ...pageRef.current, strokes: [d.last] }, d.sel));
   };
@@ -3498,6 +3688,7 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
     setHiddenIds(null);
     setEditHandles(null);
     setLiveBounds(null);
+    if (isNative) rustSetCanvasOverlay({ clear: true });
     requestRender();
     // The handle's drag was the live canvas's use: its memory goes back (a screen's worth, kept
     // until the next stroke before, the crash report's `canvases: 1` of 7-21 MB at rest).
@@ -3537,12 +3728,21 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
         <div
           key={sh.id}
           data-sheet={sh.index}
-          className={`absolute pointer-events-none ${isNative ? 'bg-transparent shadow-none' : (printMode ? '' : 'shadow-[0_4px_24px_rgba(0,0,0,0.12)]')}`}
+          className={`absolute pointer-events-none ${isNative ? 'bg-transparent shadow-none' : (printMode ? 'overflow-hidden' : 'shadow-[0_4px_24px_rgba(0,0,0,0.12)]')}`}
           style={{
             left: sh.left, top: sh.top, width: sh.width, height: sh.height,
-            ...(isNative ? { background: 'transparent', boxShadow: 'none' } : (sh.pdf && printMode && printBare ? {} : paperBackground(sh.paperStyle, sh.paperColor, { x: sh.left, y: sh.top }, 1, false, sh.patternColor, adaptDark))),
+            ...(isNative || printMode ? { background: 'transparent', boxShadow: 'none' } : paperBackground(sh.paperStyle, sh.paperColor, { x: sh.left, y: sh.top }, 1, false, sh.patternColor, adaptDark)),
           }}
         >
+          {printMode && !(sh.pdf && printBare) && (
+            <svg
+              className="block pointer-events-none"
+              width={sh.width}
+              height={sh.height}
+              viewBox={`0 0 ${sh.width} ${sh.height}`}
+              dangerouslySetInnerHTML={{ __html: paperSvg(sh.paperStyle, sh.paperColor, { x: sh.left, y: sh.top }, sh.width, sh.height, 0, sh.patternColor, adaptDark) }}
+            />
+          )}
           {sh.pdf && (
             <PdfBackground pdf={sh.pdf} width={sh.width} height={sh.height} zoom={zoom} baseZoom={pageZoom} scrollRoot={scrollRoot ?? null} paper={paperHex(sh.paperColor)} printMode={printMode} printBare={printMode && printBare} native={isNative ? pdfNative(sh.id) : undefined} />
           )}

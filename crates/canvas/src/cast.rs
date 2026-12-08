@@ -99,7 +99,11 @@ pub fn encode(device: [f32; 2], view_px: f32, clear: Option<Rgba>, pages: &[Cast
             w.f32(v[0]);
             w.f32(v[1]);
         }
-        let ops: Vec<&Op> = s.ops.iter().filter(|o| !matches!(o, Op::Image { .. })).collect();
+        let ops: Vec<&Op> = s
+            .ops
+            .iter()
+            .filter(|o| !matches!(o, Op::Image { .. }) && !matches!(o, Op::See { glow, .. } if *glow > 0.0))
+            .collect();
         w.u32(ops.len() as u32);
         for op in ops {
             match op {

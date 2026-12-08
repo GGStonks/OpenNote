@@ -1161,6 +1161,112 @@ export async function rustCanvasImageStatus(keys: number[]): Promise<{ ready: nu
   }
 }
 
+export type CanvasSelectionReq =
+  | { clear: true }
+  | {
+      updateDragOnly: true;
+      drag: { bounds: [number, number, number, number]; dx: number; dy: number; fx: number; fy: number; rot: number } | null;
+    }
+  | {
+      pageId: string;
+      strokeIds: string[];
+      drag?: { bounds: [number, number, number, number]; dx: number; dy: number; fx: number; fy: number; rot: number } | null;
+      glowColor?: string;
+      glowRadius?: number;
+      glowAlpha?: number;
+      strokes?: Stroke[];
+    };
+
+let selTail: Promise<unknown> = Promise.resolve();
+let pendingDragReq: Extract<CanvasSelectionReq, { updateDragOnly: true }> | null = null;
+let dragInFlight = false;
+
+/** Sets, clears, or updates the native GPU selection glow and floating dragged strokes. */
+export function rustSetCanvasSelection(req: CanvasSelectionReq): Promise<boolean> {
+  if ('updateDragOnly' in req) {
+    pendingDragReq = req;
+    if (dragInFlight) return selTail.then(() => true);
+    dragInFlight = true;
+    const run = selTail.then(async () => {
+      try {
+        while (pendingDragReq) {
+          const cur = pendingDragReq;
+          pendingDragReq = null;
+          await rustCall('canvasSelection', cur);
+        }
+        return true;
+      } catch {
+        return false;
+      } finally {
+        dragInFlight = false;
+      }
+    });
+    selTail = run.catch(() => undefined);
+    return run;
+  }
+  pendingDragReq = null;
+  const payload =
+    'strokes' in req && req.strokes
+      ? {
+          ...req,
+          strokes: req.strokes.map((st) => ({ ...st, points: st.points })),
+        }
+      : req;
+  const run = selTail.then(async () => {
+    try {
+      if (!('clear' in payload)) {
+        docFlush();
+        await docTail;
+      }
+      const { meta } = await rustCall('canvasSelection', payload);
+      return Boolean(meta.ok);
+    } catch {
+      return false;
+    }
+  });
+  selTail = run.catch(() => undefined);
+  return run;
+}
+
+export interface CanvasOverlayReq {
+  clear?: boolean;
+  laser?: { points: [number, number][]; down: boolean; k?: number; color?: string };
+  lasso?: { points?: [number, number][]; rect?: [number, number, number, number]; closed?: boolean; k?: number; color?: string };
+  guides?: { a: [number, number]; b: [number, number]; k?: number; color?: string }[];
+  snapDots?: { x: number; y: number; k?: number; locked?: boolean }[];
+  eraser?: { x: number; y: number; r: number; k?: number };
+  shape?: Stroke;
+}
+
+let overlayInFlight = false;
+let pendingOverlay: CanvasOverlayReq | null = null;
+
+/** Updates or clears procedural vector HUD overlays rendered directly by the native GPU canvas. */
+export function rustSetCanvasOverlay(req: CanvasOverlayReq): void {
+  pendingOverlay = req;
+  if (overlayInFlight) return;
+  overlayInFlight = true;
+  void (async () => {
+    try {
+      while (pendingOverlay) {
+        const cur = pendingOverlay;
+        pendingOverlay = null;
+        const payload = cur.shape
+          ? {
+              ...cur,
+              shape: { ...cur.shape, points: cur.shape.points },
+            }
+          : cur;
+        await rustCall('canvasOverlay', payload);
+      }
+    } catch {
+      // Ignore overlay errors cleanly on fallback/close
+    } finally {
+      overlayInFlight = false;
+    }
+  })();
+}
+
 /** Updates the frame specification (clear color, page placements, paper) in the native Rust CanvasHost. */
 export async function rustSetCanvasFrame(frame: CanvasFrameReq): Promise<boolean> {
   // The native canvas is its own switch (Settings > Diagnostics), not "Rust ink preparation".

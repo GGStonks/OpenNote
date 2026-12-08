@@ -169,6 +169,7 @@ extern int32_t opennote_viewport_touches(const double *samples, int32_t n);
 extern void opennote_viewport_display_hz(double hz);
 extern void opennote_viewport_link(double duration, double lead);
 extern bool opennote_viewport_busy(void);
+extern bool opennote_viewport_has_push(void);
 extern char *opennote_viewport_poll(void);
 extern char *opennote_viewport_pen(bool down);
 extern void opennote_viewport_free(char *p);
@@ -1378,10 +1379,15 @@ static const double kInkHoldSeconds = 0.06;
 // iPad. The library draws its canvas under its own lock (opennote_canvas_draw_active), so a canvas
 // detached meanwhile is never drawn.
 @interface ONCanvasTicker : NSObject
+@property (nonatomic, strong) CADisplayLink *link;
 - (void)tick:(CADisplayLink *)link;
+- (void)applyPaused:(NSNumber *)paused;
 @end
 
 @implementation ONCanvasTicker
+- (void)applyPaused:(NSNumber *)paused {
+    self.link.paused = paused.boolValue;
+}
 - (void)tick:(CADisplayLink *)link {
     @autoreleasepool {
         // The link asks the display's best rate all the time (ONStartCanvasThread), at rest too.
@@ -1395,8 +1401,8 @@ static const double kInkHoldSeconds = 0.06;
         opennote_viewport_link(link.duration, link.targetTimestamp - CACurrentMediaTime());
         opennote_canvas_draw_at(link.targetTimestamp);
         // The camera the canvas just advanced, for the page to mirror: one push in flight at a
-        // time (ONPushCamera), the page's next frame puts its text, selection and live ink there.
-        if (!atomic_exchange(&gCameraPushQueued, true)) {
+        // time (ONPushCamera), woken on the main thread only when viewport_service has an update.
+        if (opennote_viewport_has_push() && !atomic_exchange(&gCameraPushQueued, true)) {
             dispatch_async(dispatch_get_main_queue(), ^{
                 atomic_store(&gCameraPushQueued, false);
                 ONPushCamera();
@@ -1408,14 +1414,18 @@ static const double kInkHoldSeconds = 0.06;
 
 static void ONStartCanvasThread(void) {
     static NSThread *thread;
+    static ONCanvasTicker *ticker;
     if (thread) return;
     NSInteger fps = ONMaxFramesPerSecond();
     // The display's best rate, whatever it is (60 on most iPads, 120 on ProMotion): asked for, never
     // assumed; the system may lower it (Low Power Mode, heat) down to half. Recorded with each
     // gesture beside the rate achieved.
     opennote_viewport_display_hz((double)fps);
+    BOOL startPaused = ([UIApplication sharedApplication].applicationState != UIApplicationStateActive);
+    ticker = [ONCanvasTicker new];
     thread = [[NSThread alloc] initWithBlock:^{
-        CADisplayLink *link = [CADisplayLink displayLinkWithTarget:[ONCanvasTicker new] selector:@selector(tick:)];
+        CADisplayLink *link = [CADisplayLink displayLinkWithTarget:ticker selector:@selector(tick:)];
+        ticker.link = link;
         if ([link respondsToSelector:@selector(setPreferredFrameRateRange:)]) {
             // The display's best rate, at rest too (ONCanvasTicker; Low Power Mode caps it itself).
             float max = (float)fps;
@@ -1423,6 +1433,7 @@ static void ONStartCanvasThread(void) {
         } else {
             link.preferredFramesPerSecond = fps;
         }
+        link.paused = startPaused;
         [link addToRunLoop:[NSRunLoop currentRunLoop] forMode:NSDefaultRunLoopMode];
         for (;;) {
             @autoreleasepool { [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode beforeDate:[NSDate distantFuture]]; }
@@ -1431,6 +1442,17 @@ static void ONStartCanvasThread(void) {
     thread.name = @"opennote-canvas";
     thread.qualityOfService = NSQualityOfServiceUserInteractive;
     [thread start];
+    // Pause Metal draws while inactive or backgrounded so nextDrawable() cannot block for 1 s.
+    NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+    [nc addObserverForName:UIApplicationWillResignActiveNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *n) {
+        [ticker performSelector:@selector(applyPaused:) onThread:thread withObject:@YES waitUntilDone:NO];
+    }];
+    [nc addObserverForName:UIApplicationDidEnterBackgroundNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *n) {
+        [ticker performSelector:@selector(applyPaused:) onThread:thread withObject:@YES waitUntilDone:NO];
+    }];
+    [nc addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *n) {
+        [ticker performSelector:@selector(applyPaused:) onThread:thread withObject:@NO waitUntilDone:NO];
+    }];
 }
 
 @interface ONRustCanvasView : UIView

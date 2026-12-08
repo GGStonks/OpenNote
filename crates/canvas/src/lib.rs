@@ -26,6 +26,7 @@ pub mod frame;
 pub mod gpu;
 pub mod host;
 pub mod ink;
+pub mod overlay;
 pub mod pages;
 pub mod paper;
 pub mod picture;
@@ -39,6 +40,7 @@ pub use gpu::{
     pc_device, render_frame_offscreen, render_offscreen, GpuCanvas, GpuHealth, GpuScene,
 };
 pub use paper::Paper;
+pub use overlay::OverlaySpec;
 pub use picture::Library;
 pub use scene::{CapInst, ImageItem, Layer, Op, OpsLayer, PageBox, Scene, Transform};
 pub use telemetry::{FrameSample, FrameStats, StatsSummary};

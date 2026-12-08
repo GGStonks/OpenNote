@@ -51,8 +51,54 @@ pub(crate) struct Uniforms {
 pub(crate) type PagePlan = (usize, Option<usize>, usize, usize);
 
 pub(crate) const UNIFORM_STRIDE: u64 = 256;
+const _: () = assert!(std::mem::size_of::<Uniforms>() == UNIFORM_STRIDE as usize);
 pub(crate) const COV_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R8Unorm;
 pub(crate) const STENCIL_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Stencil8;
+
+/// Capsules per spatial culling chunk for large `Op::See` runs.
+const SEE_CHUNK_CAPS: usize = 256;
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CapChunk {
+    pub(crate) first: u32,
+    pub(crate) count: u32,
+    pub(crate) bx: crate::scene::PageBox,
+}
+
+fn build_see_chunks(caps: &[CapInst], ops: &[Op]) -> (Vec<CapChunk>, Vec<(u32, u32)>) {
+    let mut chunks = Vec::new();
+    let mut op_chunks = Vec::with_capacity(ops.len());
+    for op in ops {
+        match op {
+            Op::See { first, count, .. } if *count as usize > SEE_CHUNK_CAPS => {
+                let cf = chunks.len() as u32;
+                let s0 = *first as usize;
+                let end = (s0 + *count as usize).min(caps.len());
+                let mut at = s0;
+                while at < end {
+                    let next = (at + SEE_CHUNK_CAPS).min(end);
+                    let mut b = caps[at].bounds();
+                    for c in &caps[at + 1..next] {
+                        let cb = c.bounds();
+                        b.x0 = b.x0.min(cb.x0);
+                        b.y0 = b.y0.min(cb.y0);
+                        b.x1 = b.x1.max(cb.x1);
+                        b.y1 = b.y1.max(cb.y1);
+                    }
+                    chunks.push(CapChunk {
+                        first: at as u32,
+                        count: (next - at) as u32,
+                        bx: b,
+                    });
+                    at = next;
+                }
+                op_chunks.push((cf, chunks.len() as u32 - cf));
+            }
+            _ => op_chunks.push((0, 0)),
+        }
+    }
+    (chunks, op_chunks)
+}
 
 /// A scene's buffers on the device.
 pub struct GpuScene {
@@ -61,12 +107,25 @@ pub struct GpuScene {
     pub(crate) flat: wgpu::Buffer,
     pub(crate) flat_capacity: usize,
     pub(crate) ops: Vec<Op>,
+    pub(crate) chunks: Vec<CapChunk>,
+    pub(crate) op_chunks: Vec<(u32, u32)>,
 }
 
 impl GpuScene {
     pub fn allocated_bytes(&self) -> u64 {
         (self.caps_capacity * std::mem::size_of::<CapInst>()
             + self.flat_capacity * std::mem::size_of::<[f32; 2]>()) as u64
+    }
+
+    pub(crate) fn chunks_of(&self, op_idx: usize) -> &[CapChunk] {
+        let Some(&(cf, cc)) = self.op_chunks.get(op_idx) else {
+            return &[];
+        };
+        if cc == 0 {
+            &[]
+        } else {
+            &self.chunks[cf as usize..(cf + cc) as usize]
+        }
     }
 }
 
@@ -105,7 +164,6 @@ pub struct GpuCanvas {
     pub(crate) slot_of_scratch: Vec<(usize, usize)>,
     pub(crate) see_batch_scratch: Vec<crate::ink::SeeItem>,
     pub(crate) flat_batch_scratch: Vec<crate::ink::FlatItem>,
-    pub(crate) bytes_scratch: Vec<u8>,
     /// What wgpu reported (validation errors, a lost device), recorded instead of a panic.
     pub(crate) health: Arc<GpuHealth>,
     /// The device's largest texture side and largest buffer.
@@ -525,7 +583,6 @@ impl GpuCanvas {
             slot_of_scratch: Vec::new(),
             see_batch_scratch: Vec::new(),
             flat_batch_scratch: Vec::new(),
-            bytes_scratch: Vec::new(),
             health,
             max_dim: limits.max_texture_dimension_2d.max(1),
             max_buffer: limits.max_buffer_size,
@@ -594,12 +651,19 @@ impl GpuCanvas {
             self.queue
                 .write_buffer(&flat, 0, bytemuck::cast_slice(&scene.flat));
         }
+        let (chunks, op_chunks) = if fits {
+            build_see_chunks(&scene.caps, &scene.ops)
+        } else {
+            (Vec::new(), Vec::new())
+        };
         GpuScene {
             caps,
             caps_capacity: cap_capacity,
             flat,
             flat_capacity,
             ops: if fits { scene.ops.clone() } else { Vec::new() },
+            chunks,
+            op_chunks,
         }
     }
 
@@ -620,7 +684,10 @@ impl GpuCanvas {
                 self.queue
                     .write_buffer(&gpu.flat, 0, bytemuck::cast_slice(&scene.flat));
             }
+            let (chunks, op_chunks) = build_see_chunks(&scene.caps, &scene.ops);
             gpu.ops = scene.ops.clone();
+            gpu.chunks = chunks;
+            gpu.op_chunks = op_chunks;
             true
         } else {
             false

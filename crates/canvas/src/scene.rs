@@ -74,16 +74,30 @@ impl CapInst {
     pub fn ends(&self) -> ([f32; 3], [f32; 3]) {
         (self.a, self.b)
     }
+
+    /// Conservative bounding box in page px (including radius).
+    #[inline]
+    pub fn bounds(&self) -> PageBox {
+        let r = self.a[2].max(self.b[2]);
+        PageBox {
+            x0: self.a[0].min(self.b[0]) - r,
+            y0: self.a[1].min(self.b[1]) - r,
+            x1: self.a[0].max(self.b[0]) + r,
+            y1: self.a[1].max(self.b[1]) + r,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
 pub enum Op {
-    /// A coverage run (max blend), composited once in `col` (straight alpha).
+    /// A coverage run (max blend), composited once in `col` (straight alpha). When `glow > 0`,
+    /// renders the analytical Gaussian glow of radius `glow` page px into the coverage texture.
     See {
         first: u32,
         count: u32,
         col: [f32; 4],
         bx: PageBox,
+        glow: f32,
     },
     /// An even-odd fill of `count` flat vertices (a triangle list) from `first`; then the box
     /// (6 flat vertices at `box_first`) in `col`, erased (hole), or `hatch_count` capsules from
@@ -290,7 +304,44 @@ impl Scene {
     /// `from_ops` with pictures among the layers: each picture drawn between the ink layers
     /// under and over it, as the page stacks its blocks (zorder.ts).
     pub fn from_layers(layers: &[OpsLayer]) -> Scene {
-        let mut sc = Scene::default();
+        let (mut cap_count, mut flat_count, mut op_est) = (0usize, 0usize, 0usize);
+        for item in layers {
+            match item {
+                OpsLayer::Image(_) => op_est += 1,
+                OpsLayer::Ink(layer) => {
+                    for stroke in layer.iter() {
+                        for op in stroke.iter() {
+                            match &op.kind {
+                                RenderOpKind::Highlighter { caps }
+                                | RenderOpKind::Ink { caps }
+                                | RenderOpKind::Glow { caps, .. } => {
+                                    cap_count += caps.len();
+                                    op_est += 1;
+                                }
+                                RenderOpKind::Fill {
+                                    area, hatch_caps, ..
+                                } => {
+                                    if area.len() >= 3 {
+                                        flat_count += (area.len() - 2) * 3 + 6;
+                                        cap_count += hatch_caps.len();
+                                        op_est += 1;
+                                    }
+                                }
+                                RenderOpKind::Arrow { points } => {
+                                    flat_count += points.len();
+                                    op_est += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut sc = Scene {
+            caps: Vec::with_capacity(cap_count),
+            flat: Vec::with_capacity(flat_count),
+            ops: Vec::with_capacity(op_est),
+        };
         for item in layers {
             let layer = match item {
                 OpsLayer::Ink(l) => l,
@@ -299,6 +350,7 @@ impl Scene {
                     continue;
                 }
             };
+            let mut glow_ops: Vec<Op> = Vec::new();
             let mut hl: Vec<Op> = Vec::new();
             let mut fills: Vec<Op> = Vec::new();
             let mut ink: Vec<Op> = Vec::new();
@@ -306,16 +358,19 @@ impl Scene {
             // The open opaque run: its op index in `ink`, its colour, and whether the capsules
             // pushed since are still contiguous with it.
             let mut run: Option<(usize, [f32; 4])> = None;
+            let mut glow_run: Option<(usize, [f32; 4], f32)> = None;
             for stroke in layer.iter() {
                 for op in stroke.iter() {
                     match &op.kind {
                         RenderOpKind::Highlighter { caps } => {
                             run = None;
+                            glow_run = None;
                             hl.push(Op::See {
                                 first: sc.push_caps(caps, op.color),
                                 count: caps.len() as u32,
                                 col: rgba(op.color),
                                 bx: box_of_caps(caps),
+                                glow: 0.0,
                             });
                         }
                         RenderOpKind::Fill {
@@ -375,6 +430,7 @@ impl Scene {
                             });
                         }
                         RenderOpKind::Ink { caps } => {
+                            glow_run = None;
                             let col = rgba(op.color);
                             let first = sc.push_caps(caps, op.color);
                             let bx = box_of_caps(caps);
@@ -394,6 +450,7 @@ impl Scene {
                                         count: caps.len() as u32,
                                         col,
                                         bx,
+                                        glow: 0.0,
                                     });
                                     run = if col[3] >= 1.0 {
                                         Some((ink.len() - 1, col))
@@ -433,16 +490,107 @@ impl Scene {
                                 bx,
                             });
                         }
-                        RenderOpKind::Glow { .. } => {}
+                        RenderOpKind::Glow { caps, radius } => {
+                            run = None;
+                            let glow = (*radius as f32).max(0.0);
+                            if caps.is_empty() || glow <= 0.0 {
+                                continue;
+                            }
+                            let col = rgba(op.color);
+                            let first = sc.push_caps(caps, op.color);
+                            let bx = box_of_caps(caps);
+                            match glow_run {
+                                Some((i, gc, gr)) if gc == col && (gr - glow).abs() < 1e-4 => {
+                                    if let Op::See { count, bx: b, .. } = &mut glow_ops[i] {
+                                        *count += caps.len() as u32;
+                                        b.x0 = b.x0.min(bx.x0);
+                                        b.y0 = b.y0.min(bx.y0);
+                                        b.x1 = b.x1.max(bx.x1);
+                                        b.y1 = b.y1.max(bx.y1);
+                                    }
+                                }
+                                _ => {
+                                    glow_ops.push(Op::See {
+                                        first,
+                                        count: caps.len() as u32,
+                                        col,
+                                        bx,
+                                        glow,
+                                    });
+                                    glow_run = Some((glow_ops.len() - 1, col, glow));
+                                }
+                            }
+                        }
                     }
                 }
             }
+            sc.ops.extend(glow_ops);
             sc.ops.extend(hl);
             sc.ops.extend(fills);
             sc.ops.extend(ink);
             sc.ops.extend(arrows);
         }
         sc
+    }
+
+    /// Appends another scene's capsules, vertices, and ops onto this scene, shifting op offsets.
+    pub fn extend(&mut self, other: Scene) {
+        if other.ops.is_empty() {
+            return;
+        }
+        let cap_off = self.caps.len() as u32;
+        let flat_off = self.flat.len() as u32;
+        self.caps.extend(other.caps);
+        self.flat.extend(other.flat);
+        self.ops.reserve(other.ops.len());
+        for op in other.ops {
+            self.ops.push(match op {
+                Op::See {
+                    first,
+                    count,
+                    col,
+                    bx,
+                    glow,
+                } => Op::See {
+                    first: first + cap_off,
+                    count,
+                    col,
+                    bx,
+                    glow,
+                },
+                Op::Fill {
+                    first,
+                    count,
+                    mode,
+                    col,
+                    bx,
+                    box_first,
+                    hatch_first,
+                    hatch_count,
+                } => Op::Fill {
+                    first: first + flat_off,
+                    count,
+                    mode,
+                    col,
+                    bx,
+                    box_first: box_first + flat_off,
+                    hatch_first: hatch_first + cap_off,
+                    hatch_count,
+                },
+                Op::Flat {
+                    first,
+                    count,
+                    col,
+                    bx,
+                } => Op::Flat {
+                    first: first + flat_off,
+                    count,
+                    col,
+                    bx,
+                },
+                other @ Op::Image { .. } => other,
+            });
+        }
     }
 
     /// Where the scene draws (page px): the union of its ops' boxes; None when it draws nothing.

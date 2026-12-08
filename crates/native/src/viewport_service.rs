@@ -932,32 +932,40 @@ fn camera_value_with(v: &mut View, take_log: bool) -> Value {
     })
 }
 
+fn poll_ready(v: &View, now_ms: f64) -> Option<(u64, bool)> {
+    if !owned(v) && v.unread.is_empty() {
+        return None;
+    }
+    let seq = v.vp.camera().seq;
+    let f = v.vp.layout().frame_ms.clamp(4.0, 100.0);
+    let gap = f * 0.95;
+    let missing_new = crate::canvas_service::missing().1 != v.pushed_missing;
+    if (seq == v.pushed_seq && v.unread.is_empty() && !missing_new) || now_ms - v.pushed_at < gap {
+        return None;
+    }
+    // A page that does not follow (Layout::follow) hears of the camera once it rests, not on
+    // every frame of a gesture (each push is work for the web view's main thread); pages the
+    // canvas misses still go to it as they come near.
+    // It is told when the camera starts moving (it hides what it shows) and when it rests.
+    let c = v.vp.camera();
+    let active = c.gesture || c.moving;
+    if !v.vp.layout().follow && active && v.pushed_active && !missing_new {
+        return None;
+    }
+    Some((seq, active))
+}
+
+/// Whether [`poll`] would return a camera update right now (without advancing state).
+pub fn has_push(now_ms: f64) -> bool {
+    with_view(|v| poll_ready(v, now_ms).is_some())
+}
+
 /// The shells, after each tick: the camera for the page when it changed (and, 2.9.6's camera,
 /// once the page's frame interval has passed since the last push), else None. The shells send
 /// one at a time (the next once the page has run the last).
 pub fn poll(now_ms: f64) -> Option<String> {
     with_view(|v| {
-        if !owned(v) && v.unread.is_empty() {
-            return None;
-        }
-        let seq = v.vp.camera().seq;
-        let f = v.vp.layout().frame_ms.clamp(4.0, 100.0);
-        let gap = f * 0.95;
-        let missing_new = crate::canvas_service::missing().1 != v.pushed_missing;
-        if (seq == v.pushed_seq && v.unread.is_empty() && !missing_new)
-            || now_ms - v.pushed_at < gap
-        {
-            return None;
-        }
-        // A page that does not follow (Layout::follow) hears of the camera once it rests, not on
-        // every frame of a gesture (each push is work for the web view's main thread); pages the
-        // canvas misses still go to it as they come near.
-        // It is told when the camera starts moving (it hides what it shows) and when it rests.
-        let c = v.vp.camera();
-        let active = c.gesture || c.moving;
-        if !v.vp.layout().follow && active && v.pushed_active && !missing_new {
-            return None;
-        }
+        let (seq, active) = poll_ready(v, now_ms)?;
         v.pushed_active = active;
         v.pushed_seq = seq;
         v.pushed_at = now_ms;
@@ -1330,6 +1338,12 @@ pub fn link(duration_ms: f64, lead_ms: f64) {
             }
         });
     }
+}
+
+/// Whether `opennote_viewport_poll` has an update waiting for the main thread.
+#[no_mangle]
+pub extern "C" fn opennote_viewport_has_push() -> bool {
+    std::panic::catch_unwind(|| has_push(clock_ms())).unwrap_or(false)
 }
 
 /// The camera for the page when it is due (see [`poll`]): a C string the caller frees with

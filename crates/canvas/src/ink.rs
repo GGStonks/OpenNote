@@ -18,11 +18,14 @@ use renderer::color::Rgba;
 
 #[derive(Clone, Copy)]
 pub(crate) struct SeeItem {
+    pi: usize,
+    oi: usize,
     s0: usize,
     s1: usize,
     first: u32,
     count: u32,
     sc: (u32, u32, u32, u32),
+    pad: f32,
 }
 
 #[derive(Clone, Copy)]
@@ -153,7 +156,6 @@ impl GpuCanvas {
         self.rects_scratch.clear();
         self.plan_scratch.clear();
         self.slot_of_scratch.clear();
-        self.bytes_scratch.clear();
 
         // Slots the uniform buffer can hold on this device.
         let room =
@@ -196,8 +198,18 @@ impl GpuCanvas {
             let slot_offset = self.slot_of_scratch.len();
             for op in &page.scene.ops {
                 match op {
-                    Op::See { col, .. } => {
-                        self.slots_scratch.push(Uniforms { cov: 1, ..base });
+                    Op::See { col, glow, .. } => {
+                        let glow_pad = if *glow > 0.0 {
+                            glow * 2.0 * base.px
+                        } else {
+                            0.0
+                        };
+                        self.slots_scratch.push(Uniforms {
+                            cov: 1,
+                            glow: *glow,
+                            glow_pad,
+                            ..base
+                        });
                         self.slots_scratch.push(Uniforms {
                             col: premul(*col),
                             ..base
@@ -259,15 +271,8 @@ impl GpuCanvas {
             self.uniforms = b;
             self.uniform_bg = bg;
         }
-        let needed_bytes = self.slots_scratch.len() * UNIFORM_STRIDE as usize;
-        self.bytes_scratch.resize(needed_bytes, 0);
-        for (i, s) in self.slots_scratch.iter().enumerate() {
-            let offset = i * UNIFORM_STRIDE as usize;
-            self.bytes_scratch[offset..offset + std::mem::size_of::<Uniforms>()]
-                .copy_from_slice(bytemuck::bytes_of(s));
-        }
         self.queue
-            .write_buffer(&self.uniforms, 0, &self.bytes_scratch);
+            .write_buffer(&self.uniforms, 0, bytemuck::cast_slice(&self.slots_scratch));
         if !self.rects_scratch.is_empty() {
             self.queue
                 .write_buffer(&self.rects, 0, bytemuck::cast_slice(&self.rects_scratch));
@@ -361,7 +366,11 @@ impl GpuCanvas {
                 let (s0, s1) = slot_of[i];
                 match op {
                     Op::See {
-                        first, count, bx, ..
+                        first,
+                        count,
+                        bx,
+                        glow,
+                        ..
                     } => {
                         if !flat_batch.is_empty() {
                             self.flush_flat(
@@ -374,18 +383,50 @@ impl GpuCanvas {
                         if *count == 0 {
                             continue;
                         }
-                        let Some(sc) = self.scissor(bx, tf, 1.5) else {
-                            continue;
+                        let pad = if *glow > 0.0 {
+                            glow * 2.0 * tf.px() + 1.5
+                        } else {
+                            1.5
+                        };
+                        let chunks = scene.chunks_of(i);
+                        let sc = if chunks.is_empty() {
+                            let Some(sc) = self.scissor(bx, tf, pad) else {
+                                continue;
+                            };
+                            sc
+                        } else {
+                            let mut vis_sc: Option<(u32, u32, u32, u32)> = None;
+                            for c in chunks {
+                                if let Some(cs) = self.scissor(&c.bx, tf, pad) {
+                                    vis_sc = Some(match vis_sc {
+                                        None => cs,
+                                        Some(a) => {
+                                            let x0 = a.0.min(cs.0);
+                                            let y0 = a.1.min(cs.1);
+                                            let x1 = (a.0 + a.2).max(cs.0 + cs.2);
+                                            let y1 = (a.1 + a.3).max(cs.1 + cs.3);
+                                            (x0, y0, x1 - x0, y1 - y0)
+                                        }
+                                    });
+                                }
+                            }
+                            let Some(sc) = vis_sc else {
+                                continue;
+                            };
+                            sc
                         };
                         if see_batch.iter().any(|item| scissor_overlaps(item.sc, sc)) {
-                            self.flush_see(&mut enc, &views, scene.caps.slice(..), &mut see_batch);
+                            self.flush_see(&mut enc, &views, &frame.pages, &mut see_batch);
                         }
                         see_batch.push(SeeItem {
+                            pi: *pi,
+                            oi: i,
                             s0,
                             s1,
                             first: *first,
                             count: *count,
                             sc,
+                            pad,
                         });
                     }
                     Op::Fill {
@@ -399,7 +440,7 @@ impl GpuCanvas {
                         ..
                     } => {
                         if !see_batch.is_empty() {
-                            self.flush_see(&mut enc, &views, scene.caps.slice(..), &mut see_batch);
+                            self.flush_see(&mut enc, &views, &frame.pages, &mut see_batch);
                         }
                         if !flat_batch.is_empty() {
                             self.flush_flat(
@@ -464,7 +505,7 @@ impl GpuCanvas {
                         first, count, bx, ..
                     } => {
                         if !see_batch.is_empty() {
-                            self.flush_see(&mut enc, &views, scene.caps.slice(..), &mut see_batch);
+                            self.flush_see(&mut enc, &views, &frame.pages, &mut see_batch);
                         }
                         if *count == 0 {
                             continue;
@@ -482,7 +523,7 @@ impl GpuCanvas {
                     Op::Image { key, bx, .. } => {
                         // Over what is under it, under what comes after (zorder.ts).
                         if !see_batch.is_empty() {
-                            self.flush_see(&mut enc, &views, scene.caps.slice(..), &mut see_batch);
+                            self.flush_see(&mut enc, &views, &frame.pages, &mut see_batch);
                         }
                         if !flat_batch.is_empty() {
                             self.flush_flat(
@@ -520,12 +561,12 @@ impl GpuCanvas {
                     }
                 }
             }
-            if !see_batch.is_empty() {
-                self.flush_see(&mut enc, &views, scene.caps.slice(..), &mut see_batch);
-            }
             if !flat_batch.is_empty() {
                 self.flush_flat(&mut enc, &views, scene.flat.slice(..), &mut flat_batch);
             }
+        }
+        if !see_batch.is_empty() {
+            self.flush_see(&mut enc, &views, &frame.pages, &mut see_batch);
         }
         self.see_batch_scratch = see_batch;
         self.flat_batch_scratch = flat_batch;
@@ -533,12 +574,13 @@ impl GpuCanvas {
         true
     }
 
-    /// The batched coverage runs: drawn into the coverage texture, then composited.
+    /// The batched coverage runs (across pages when non-overlapping): drawn into the coverage
+    /// texture, skipping off-screen capsule chunks, then composited.
     fn flush_see(
         &self,
         enc: &mut wgpu::CommandEncoder,
         views: &Views,
-        scene_caps: wgpu::BufferSlice,
+        pages: &[PageDraw],
         batch: &mut Vec<SeeItem>,
     ) {
         let Views {
@@ -567,12 +609,39 @@ impl GpuCanvas {
                 depth_stencil_attachment: None,
                 ..Default::default()
             });
-            p.set_vertex_buffer(0, scene_caps);
+            p.set_pipeline(caps_cov);
+            let mut bound_pi: Option<usize> = None;
             for item in batch.iter() {
+                let page = &pages[item.pi];
+                if bound_pi != Some(item.pi) {
+                    p.set_vertex_buffer(0, page.scene.caps.slice(..));
+                    bound_pi = Some(item.pi);
+                }
                 p.set_scissor_rect(item.sc.0, item.sc.1, item.sc.2, item.sc.3);
                 p.set_bind_group(0, uniform_bg, &[offset(item.s0)]);
-                p.set_pipeline(caps_cov);
-                p.draw(0..4, item.first..item.first + item.count);
+                let chunks = page.scene.chunks_of(item.oi);
+                if chunks.is_empty() {
+                    p.draw(0..4, item.first..item.first + item.count);
+                } else {
+                    let mut run: Option<(u32, u32)> = None;
+                    for c in chunks {
+                        if self.scissor(&c.bx, &page.tf, item.pad).is_some() {
+                            match run {
+                                Some((rs, re)) if re == c.first => run = Some((rs, re + c.count)),
+                                Some((rs, re)) => {
+                                    p.draw(0..4, rs..re);
+                                    run = Some((c.first, c.first + c.count));
+                                }
+                                None => run = Some((c.first, c.first + c.count)),
+                            }
+                        } else if let Some((rs, re)) = run.take() {
+                            p.draw(0..4, rs..re);
+                        }
+                    }
+                    if let Some((rs, re)) = run {
+                        p.draw(0..4, rs..re);
+                    }
+                }
             }
         }
         {
