@@ -2367,12 +2367,12 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
   /** Strokes the precision eraser made in the current gesture (the fill it leaves of a shape stays). */
   const eraseMade = useRef(new Set<string>());
   /** The gesture's erase calls (their places, in order), its mode and size: Rust redoes it (documentEraseCheck). */
-  const eraseLog = useRef<{ mode: string; r: number; at: { x: number; y: number }[][] } | null>(null);
+  const eraseLog = useRef<{ mode: string; r: number; at: { x: number; y: number }[][]; hits: number } | null>(null);
   const eraseAt = (x: number, y: number) => eraseAlong([{ x, y }]);
   /** Erases at each of these points (one change of the page). */
   const eraseAlong = (at: { x: number; y: number }[]) => {
     const r = toolsRef.current.eraserSize;
-    const log = (eraseLog.current ??= { mode: toolsRef.current.eraserMode, r, at: [] });
+    const log = (eraseLog.current ??= { mode: toolsRef.current.eraserMode, r, at: [], hits: 0 });
     log.at.push(at.map((q) => ({ x: q.x, y: q.y })));
     if (toolsRef.current.eraserMode === 'partial') {
       const made = eraseMade.current;
@@ -2387,12 +2387,15 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
           const res = eraseStrokesPartial(strokes, q.x, q.y, r, makeId, made);
           if (res.changed) [strokes, changed] = [res.strokes, true];
         }
+        if (changed) log.hits++;
         return changed ? { ...p, strokes } : p;
       });
     } else {
       editor.previewPage(page.id, (p) => {
         const keep = p.strokes.filter((s) => !at.some((q) => strokeHitTest(s, q.x, q.y, r)));
-        return keep.length === p.strokes.length ? p : { ...p, strokes: keep };
+        if (keep.length === p.strokes.length) return p;
+        log.hits++;
+        return { ...p, strokes: keep };
       });
     }
   };
@@ -3065,6 +3068,9 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
           } else if (performance.now() - start < 600) {
             requestAnimationFrame(waitForCommit);
           } else {
+            // No scene was sent for it: the stroke leaves the screen until the canvas asks for its
+            // sheet (`missing`).
+            crashLog.event('live-unsent', { tool: d.tool, ms: Math.round(performance.now() - start) });
             end();
           }
         };
@@ -3135,7 +3141,13 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
       const pid = page.id;
       editor.endGesture(
         log ? (own) => documentErase(pid, log.mode, log.r, log.at, own) : undefined,
-        log ? () => documentEraseCheck(pid, log.mode, log.r, log.at) : undefined
+        log
+          ? () => {
+              // Each gesture: how many of its erase calls changed the page (0: it erased nothing).
+              crashLog.event('erase', { mode: log.mode, calls: log.at.length, hits: log.hits, zoom: +zoomRef.current.toFixed(3) });
+              documentEraseCheck(pid, log.mode, log.r, log.at);
+            }
+          : undefined
       );
       if (pointerType === 'touch') eraserPos.current = null;
     } else if (!cancelled && d.tool === 'lasso') {

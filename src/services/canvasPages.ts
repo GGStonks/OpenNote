@@ -5,6 +5,7 @@ import { strokeOwnY } from '../editor/sheets';
 import { onCanvasDropped, onCanvasMissing, rustForgetCanvasScenes, rustSetCanvasScene } from './rustCore';
 import { tileWork } from '../editor/tileWork';
 import { CONTENT_PLACED } from '../editor/useViewport';
+import { crashLog } from './crashLog';
 
 /**
  * The native canvas's pages, streamed (rust/DECISIONS.md ADR-007, docs/rust-native-canvas.md
@@ -236,6 +237,7 @@ export function useCanvasPageStream(o: {
     speed: number;
     needs: (k: number) => boolean;
     send: (k: number) => Promise<unknown>;
+    measure: () => boolean;
   } | null>(null);
 
   useEffect(() => {
@@ -258,6 +260,7 @@ export function useCanvasPageStream(o: {
       lastTop: NaN,
       lastAt: 0,
       speed: 0,
+      measure: () => false,
       needs: (k: number) => {
         const x = versionOf(k);
         if (!x) return false;
@@ -310,19 +313,37 @@ export function useCanvasPageStream(o: {
       pump();
     });
     // What is near, measured on demand (scroll, resize, a placed zoom, the page placing the Rust camera:
-    // tileWork.moved) rather than polling 120 Hz at rest.
+    // tileWork.moved) rather than polling 120 Hz at rest, and again whenever the strokes change
+    // (`measure`): `near` holds sheet indices, which another layout renumbers.
     let raf = 0;
     let restTimer: ReturnType<typeof setTimeout> | null = null;
-    const frame = () => {
-      raf = 0;
+    /** The view (surface px, top and bottom) as laid out now. */
+    const view = (): [number, number] | null => {
       const L = latest.current;
       const el = L.container.current;
-      if (!el || !L.surfaceWidth) return;
+      if (!el || !L.surfaceWidth) return null;
       const r = el.getBoundingClientRect();
       const v = L.scrollRoot?.getBoundingClientRect() ?? { top: 0, bottom: window.innerHeight };
       const k = r.width / L.surfaceWidth;
-      if (!(k > 0)) return;
-      const top = (v.top - r.top) / k, bottom = (v.bottom - r.top) / k;
+      if (!(k > 0)) return null;
+      return [(v.top - r.top) / k, (v.bottom - r.top) / k];
+    };
+    /** The sheets near that view, more ahead of the motion. */
+    const place = (top: number, bottom: number) => {
+      const h = bottom - top;
+      const ahead = Math.max(-AHEAD_SCREENS * h, Math.min(AHEAD_SCREENS * h, s.speed * AHEAD_MS));
+      s.near = nearSheets(latest.current.sheets, top, bottom, h, ahead);
+    };
+    s.measure = () => {
+      const at = view();
+      if (at) place(...at);
+      return !!at;
+    };
+    const frame = () => {
+      raf = 0;
+      const at = view();
+      if (!at) return;
+      const [top, bottom] = at;
       const now = performance.now();
       const dt = now - s.lastAt;
       if (dt > 0 && dt < 250 && Number.isFinite(s.lastTop)) s.speed += ((top - s.lastTop) / dt - s.speed) * 0.5;
@@ -338,9 +359,7 @@ export function useCanvasPageStream(o: {
           schedule();
         }, 160);
       } else restTimer = null;
-      const h = bottom - top;
-      const ahead = Math.max(-AHEAD_SCREENS * h, Math.min(AHEAD_SCREENS * h, s.speed * AHEAD_MS));
-      s.near = nearSheets(L.sheets, top, bottom, h, ahead);
+      place(top, bottom);
       pump();
     };
     const schedule = () => {
@@ -380,6 +399,10 @@ export function useCanvasPageStream(o: {
     const B = bucketsRef.current;
     if (!s || !o.enabled || !B) return;
     const changed = B.takeChanged();
+    // The view as laid out now: the sheets may have changed with the strokes (a page inserted or
+    // pulled, an undo), and indices measured before them name other sheets. A sheet in view taken
+    // for a far one was forgotten, and its ink left the screen until the canvas asked for it.
+    s.measure();
     const near = new Set(s.near);
     const ids = latest.current.index;
     // A set: a changed sheet near the view is considered twice (changed, then near), and 3.0.4
@@ -417,7 +440,10 @@ export function useCanvasPageStream(o: {
         if (k !== undefined) consider(k);
       }
     }
-    if (forget.length) void rustForgetCanvasScenes({ ids: forget });
+    if (forget.length) {
+      crashLog.event('canvas-forget', { ids: forget.length, near: near.size, sheets: o.sheets.length });
+      void rustForgetCanvasScenes({ ids: forget });
+    }
     if (sends.size) {
       sent.current++;
       arrived.current = Promise.all([...sends].map((k) => s.send(k)));

@@ -369,6 +369,20 @@ Smoothness lives in the camera, which the DOM and the canvas share; never in one
   from 3.0.8 to 3.1.1 the check read 0 ink pixels on the PC with the cast working.
 - `--native --only cameracoherence` is bimodal on this PC (since at least 3.0.2): some runs lock the
   canvas a page frame off the DOM (pan p50 exactly 20 px, the frame's motion). Run it twice.
+- Ink written and erased, as the canvas shows it (the owner's 2026-12 reports: ink vanishing, an
+  eraser that did nothing): `--native --only inkerase [--shots <dir>]` writes on blank paper the
+  canvas shows, erases it whole, writes again and cuts it with the precision eraser, at each camera
+  (opened, panned, zoomed in, zoomed out, flung; two fingers move it: with stylusOnly off one
+  finger writes), then all in quick succession; each step's pixels where it was done and nowhere
+  else (the eraser's reach is `eraserSize` page px, its ring too: zoomed in it takes neighbours).
+  The crash log says what a device did: `erase` per eraser gesture (`hits`: its calls that changed
+  the page, 0 = it erased nothing), `live-unsent` (a pen lift whose stroke got no scene: the
+  shell's copy went after 600 ms and the stroke left the screen until the canvas asked for its
+  sheet), `canvas-forget` (changed sheets taken as far from the view). The stream measures the
+  view again whenever the strokes change (canvasPages `measure`): its `near` list holds sheet
+  indices, and a commit changing the sheets too (a page inserted, deleted, an undo) renumbered
+  them, so a sheet in view could be taken for a far one and forgotten. Read a report's crumbs
+  before guessing: the bench's stand-in shell reproduces neither report.
 - Rubber banding (crates/viewport): pans past any edge stretch on UIScrollView's curve
   (`rubber`, `RUBBER_C`), the committed scroll staying in range; a fling reaching an edge runs on
   past it on a critically damped spring (`spring`, `SPRING_W`, at most `BOUNCE_MAX` of the view)

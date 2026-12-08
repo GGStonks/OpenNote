@@ -4457,6 +4457,249 @@ if (ONLY.has('penpin') && process.argv.includes('--native')) {
   shell.stdin.end();
   await page.unroute('**/__rust/*');
 }
+// --native --only inkerase [--shots <dir>]: ink written and erased as the native canvas shows it
+// (the stand-in shell's canvas and Rust camera), at every camera the user reaches: as opened,
+// panned, zoomed in, zoomed out, after a fling. In each, on blank paper the canvas shows: a zigzag
+// written must appear there and nothing change elsewhere; the whole-stroke eraser across it must
+// take it all and nothing else; written again, the precision eraser down its middle must cut a gap
+// and keep both sides. Then the same without pauses (each gesture as the last one's answer is
+// awaited). The reports of ink vanishing and of an eraser that did nothing (2026-12).
+if (ONLY.has('inkerase') && process.argv.includes('--native')) {
+  const root = join(dirname(fileURLToPath(import.meta.url)), '..');
+  execFileSync('cargo', ['build', '--release', '-q', '-p', 'opennote_native', '--bin', 'opennote_native_cli'], { cwd: root, stdio: 'inherit' });
+  const vp = page.viewportSize(), dpr = Number(arg('dpr', 2));
+  const W = vp.width * dpr, H = vp.height * dpr;
+  const shell = spawn(join(root, 'target/release/opennote_native_cli'), ['--serve', String(W), String(H), '--tick', '60'], { stdio: ['pipe', 'pipe', 'inherit'] });
+  let buf = Buffer.alloc(0);
+  const waiting = [];
+  shell.stdout.on('data', (d) => {
+    buf = Buffer.concat([buf, d]);
+    while (buf.length >= 4 && buf.length >= 4 + buf.readUInt32LE(0)) {
+      const n = buf.readUInt32LE(0);
+      waiting.shift()(buf.subarray(4, 4 + n));
+      buf = buf.subarray(4 + n);
+    }
+  });
+  const rust = (method, req) => new Promise((res) => {
+    waiting.push(res);
+    const m = Buffer.from(method), x = Buffer.alloc(4), y = Buffer.alloc(4);
+    x.writeUInt32LE(m.length);
+    y.writeUInt32LE(req.length);
+    shell.stdin.write(Buffer.concat([x, m, y, req]));
+  });
+  const framed = (obj) => { const m = Buffer.from(JSON.stringify(obj)), h = Buffer.alloc(4); h.writeUInt32LE(m.length); return Buffer.concat([h, m]); };
+  const meta = (reply) => JSON.parse(reply.subarray(4, 4 + reply.readUInt32LE(0)).toString());
+  const call = async (method, obj) => meta(await rust(method, framed(obj)));
+  await page.route('**/__rust/*', async (route) => route.fulfill({
+    status: 200, contentType: 'application/octet-stream',
+    body: await rust(route.request().url().split('/__rust/')[1], route.request().postDataBuffer() ?? Buffer.alloc(0)),
+  }));
+  await page.addInitScript(() => {
+    window.OpenNoteNative = { platform: 'ios', version: 'bench', nativeCanvas: true, nativeViewport: true };
+    window.webkit = { messageHandlers: { opennote: { postMessage: async (m) => (m.cmd === 'pendingFiles' ? { files: [] } : {}) } } };
+  });
+  await cdp.send('Emulation.setCPUThrottlingRate', { rate: 1 });
+  await page.reload();
+  await page.evaluate(() => {
+    localStorage.removeItem('opennote_note_views_v1');
+    const st = JSON.parse(localStorage.getItem('opennote_settings_v2') || '{}');
+    st.stylusOnly = false;
+    localStorage.setItem('opennote_settings_v2', JSON.stringify(st));
+  });
+  await page.reload();
+  await page.getByText('Bench note').first().click();
+  await page.waitForTimeout(2500);
+  await instrument();
+  await sleep(1000);
+  const shot = async (name) => {
+    const s = await rust('canvasSnapshot', framed({}));
+    const px = s.subarray(4 + s.readUInt32LE(0));
+    if (arg('shots') && name) {
+      const cpage = await ctx.newPage();
+      const url = await cpage.evaluate(([b64, w, h]) => {
+        const bin = atob(b64), arr = new Uint8ClampedArray(bin.length);
+        for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+        const c = document.createElement('canvas'); c.width = w; c.height = h;
+        c.getContext('2d').putImageData(new ImageData(arr, w, h), 0, 0);
+        return c.toDataURL();
+      }, [Buffer.from(px).toString('base64'), W, H]);
+      await cpage.close();
+      writeFileSync(join(arg('shots'), `inkerase-${name}.png`), Buffer.from(url.split(',')[1], 'base64'));
+    }
+    return px;
+  };
+  const isDark = (px, i) => px[i] < 90 && px[i + 1] < 90 && px[i + 2] < 90;
+  // A box in css px [x0, y0, x1, y1]: its dark pixels.
+  const darkIn = (px, b) => {
+    let k = 0;
+    for (let y = Math.round(b[1] * dpr); y < Math.round(b[3] * dpr); y++) for (let x = Math.round(b[0] * dpr); x < Math.round(b[2] * dpr); x++) if (isDark(px, (y * W + x) * 4)) k++;
+    return k;
+  };
+  // Pixels of the note area (below the top bar, above the dock) outside `b` (grown by `pad` css px)
+  // whose darkness changed between two pictures.
+  const changedOutside = (a, c, b, pad = 14) => {
+    let k = 0;
+    const [x0, y0, x1, y1] = [(b[0] - pad) * dpr, (b[1] - pad) * dpr, (b[2] + pad) * dpr, (b[3] + pad) * dpr];
+    for (let y = 70 * dpr; y < Math.round(dockTop * dpr); y++) for (let x = 0; x < W; x++) {
+      if (x >= x0 && x < x1 && y >= y0 && y < y1) continue;
+      const i = (y * W + x) * 4;
+      if (isDark(a, i) !== isDark(c, i)) k++;
+    }
+    return k;
+  };
+  // Blank paper the canvas shows for a 200x80 css box above the dock, and `m` css px round it
+  // (the eraser's reach): white or its rules only (no ink, no desk), mostly white.
+  const dockTop = await page.evaluate(() => document.querySelector('[data-tool-dock]')?.getBoundingClientRect().top ?? innerHeight - 120);
+  const blank = (px, m) => {
+    const bw = 200, bh = 80;
+    for (let y = 90 + m; y + bh + m < dockTop - 10; y += 10) for (let x = 20 + m; x + bw + m < vp.width - 20; x += 20) {
+      let ok = true, white = 0, n = 0;
+      for (let yy = y - m; ok && yy < y + bh + m; yy += 3) for (let xx = x - m; xx < x + bw + m; xx += 3) {
+        const i = (Math.round(yy * dpr) * W + Math.round(xx * dpr)) * 4;
+        const isWhite = px[i] > 245 && px[i + 1] > 245 && px[i + 2] > 245;
+        // Paper: white, or its light blue rules (the desk is a grey, as blue as it is red).
+        if (!isWhite && !(px[i] > 140 && px[i + 2] - px[i] > 20)) { ok = false; break; }
+        n++;
+        if (isWhite) white++;
+      }
+      if (ok && white > 0.85 * n) return [x, y, x + bw, y + bh];
+    }
+    return null;
+  };
+  // The eraser's size (page px, the default): its reach on screen grows with the zoom.
+  const ERASER = 14;
+  const tool = async (title) => { await page.click(`[title^="${title}"]`); await sleep(150); };
+  const eraserMode = async (label) => {
+    await tool('Pen');
+    await tool('Eraser');
+    await tool('Eraser');
+    await page.getByText(label, { exact: true }).click();
+    await sleep(150);
+    // The popover closed (Escape does not close it): the tool tapped again. Left open, it took the
+    // next gesture's first touch.
+    if (await page.getByText(label, { exact: true }).isVisible()) await tool('Eraser');
+    if (await page.getByText(label, { exact: true }).isVisible()) throw new Error('inkerase: the eraser popover stayed open');
+  };
+  const drag = async (pts, gap = 8) => {
+    await mouse('mousePressed', ...pts[0]);
+    for (const p of pts.slice(1)) {
+      await mouse('mouseMoved', ...p);
+      await sleep(gap);
+    }
+    await mouse('mouseReleased', ...pts[pts.length - 1], 0);
+  };
+  const zigzag = (b) => Array.from({ length: 41 }, (_, i) => [b[0] + 20 + ((b[2] - b[0] - 40) * i) / 40, i % 2 ? b[1] + 15 : b[3] - 15]);
+  const across = (b) => Array.from({ length: 30 }, (_, i) => [b[0] + 4 + ((b[2] - b[0] - 8) * i) / 29, (b[1] + b[3]) / 2]);
+  const down = (b) => Array.from({ length: 20 }, (_, i) => [(b[0] + b[2]) / 2, b[1] + 2 + ((b[3] - b[1] - 4) * i) / 19]);
+  // The Rust camera moved by fingers (the shell's touches), then left to rest.
+  const fingersMove = async (from, to, steps = 12, lift = true) => {
+    await call('viewportTouch', { touches: from.map(([x, y], i) => [i, 0, x, y]) });
+    let at = from;
+    for (let s = 1; s <= steps; s++) {
+      at = from.map(([x, y], i) => [x + ((to[i][0] - x) * s) / steps, y + ((to[i][1] - y) * s) / steps]);
+      await call('viewportTouch', { touches: at.map(([x, y], i) => [i, 1, x, y]) });
+      await sleep(lift ? 16 : 8);
+    }
+    if (lift) await sleep(120);
+    await call('viewportTouch', { touches: at.map(([x, y], i) => [i, 2, x, y]) });
+  };
+  const cameras = [
+    ['opened', async () => {}],
+    // Two fingers (stylusOnly is off: one finger writes).
+    ['panned', () => fingersMove([[350, 700], [450, 700]], [[330, 420], [430, 420]])],
+    ['zoomed in', () => fingersMove([[350, 500], [450, 500]], [[250, 500], [550, 500]])],
+    ['zoomed out', () => fingersMove([[200, 500], [600, 500]], [[330, 500], [470, 500]])],
+    ['flung', () => fingersMove([[350, 800], [450, 800]], [[350, 500], [450, 500]], 6, false)],
+  ];
+  const settle = () => sleep(1600);
+  let fails = 0;
+  const verdict = (label, ok, text) => {
+    console.log(`inkerase ${label}: ${text}${ok ? '  ok' : '  FAIL'}`);
+    if (!ok) fails++;
+  };
+  for (const [name, move] of cameras) {
+    await move();
+    await sleep(2500);
+    let cam = (await call('viewportCamera', { keep: true })).camera;
+    let reach = ERASER * (cam?.ez ?? 1) + 6;
+    let p0 = await shot(`${name}-start`);
+    let b = blank(p0, reach);
+    // No blank paper in view (zoomed in on handwriting): two fingers take the view down the page.
+    for (let i = 0; !b && i < 8; i++) {
+      await fingersMove([[350, 800], [450, 800]], [[350, 450], [450, 450]]);
+      await sleep(1500);
+      p0 = await shot();
+      b = blank(p0, reach);
+    }
+    if (!b) {
+      verdict(name, false, 'no blank paper in view to write on');
+      continue;
+    }
+    const at = `zoom ${cam?.ez?.toFixed(3)}, box ${b.join(',')}`;
+    await tool('Pen');
+    await drag(zigzag(b));
+    await settle();
+    const p1 = await shot(`${name}-written`);
+    const written = darkIn(p1, b) - darkIn(p0, b), out1 = changedOutside(p0, p1, b, reach);
+    verdict(`${name} written`, written > 300 && out1 < 40, `${at}: ${written} ink pixels where written, ${out1} changed elsewhere`);
+    await eraserMode('Whole Stroke');
+    await drag(across(b));
+    await settle();
+    const p2 = await shot(`${name}-erased`);
+    const left = darkIn(p2, b), out2 = changedOutside(p1, p2, b, reach);
+    verdict(`${name} whole-stroke erase`, left < 20 && out2 < 40, `${left} ink pixels left where it was, ${out2} changed elsewhere`);
+    await tool('Pen');
+    await drag(zigzag(b));
+    await settle();
+    const p3 = await shot();
+    await eraserMode('Precision (Pixel)');
+    await drag(down(b));
+    await settle();
+    const p4 = await shot(`${name}-cut`);
+    const cx = (b[0] + b[2]) / 2;
+    // The sides beyond the eraser's reach either way.
+    const L = [b[0], b[1], cx - reach, b[3]], R = [cx + reach, b[1], b[2], b[3]];
+    const mid = darkIn(p4, [cx - 2, b[1], cx + 2, b[3]]), sides = [darkIn(p4, L), darkIn(p4, R)];
+    const before = [darkIn(p3, L), darkIn(p3, R)];
+    const out4 = changedOutside(p3, p4, b, reach);
+    verdict(`${name} precision erase`, darkIn(p3, b) > 300 && mid < 4 && sides[0] > 0.9 * before[0] && sides[1] > 0.9 * before[1] && out4 < 40,
+      `${darkIn(p3, b)} ink pixels written, the cut's middle ${mid} left, sides kept ${sides[0]}/${before[0]} and ${sides[1]}/${before[1]}, ${out4} changed elsewhere`);
+    // Clean up the halves so the next camera finds paper.
+    await eraserMode('Whole Stroke');
+    await drag(across(b));
+    await settle();
+  }
+  // Without pauses: written, erased, written again, each as the last gesture's answer is awaited.
+  {
+    await sleep(1500);
+    const cam = (await call('viewportCamera', { keep: true })).camera;
+    const reach = ERASER * (cam?.ez ?? 1) + 6;
+    const p0 = await shot();
+    const b = blank(p0, reach);
+    if (b) {
+      const top = [b[0], b[1], b[2], (b[1] + b[3]) / 2 - 4], bottom = [b[0], (b[1] + b[3]) / 2 + 4, b[2], b[3]];
+      await tool('Pen');
+      await drag(zigzag(top), 2);
+      await eraserMode('Whole Stroke');
+      await drag(across(top), 2);
+      await tool('Pen');
+      await drag(zigzag(bottom), 2);
+      await settle();
+      const p1 = await shot('quick');
+      const t = darkIn(p1, top), u = darkIn(p1, bottom), out = changedOutside(p0, p1, b, reach);
+      verdict('quick write, erase, write', t < 20 && u > 150 && out < 40, `first zigzag ${t} ink pixels left (erased), second ${u} (kept), ${out} changed elsewhere`);
+    } else verdict('quick write, erase, write', false, 'no blank paper in view');
+  }
+  // What the crash report would say: every eraser gesture erased something (`erase` hits), and
+  // every pen lift's live copy waited for its scene (no `live-unsent`).
+  const crumbs = await page.evaluate(() => (JSON.parse(localStorage.getItem('opennote_crashlog_v1') || '{}').current?.crumbs ?? []).filter((c) => c.kind === 'erase' || c.kind === 'live-unsent' || c.kind === 'canvas-forget'));
+  const erases = crumbs.filter((c) => c.kind === 'erase'), idle = erases.filter((c) => !c.hits), unsent = crumbs.filter((c) => c.kind === 'live-unsent');
+  verdict('crash log', erases.length >= 10 && !idle.length && !unsent.length, `${erases.length} eraser gestures logged, ${idle.length} that erased nothing; ${unsent.length} lifts without a scene; ${crumbs.filter((c) => c.kind === 'canvas-forget').length} sheets forgotten as far`);
+  console.log(`inkerase: ${fails ? `${fails} FAIL` : 'all ok'}`);
+  if (fails) process.exitCode = 1;
+  shell.stdin.end();
+  await page.unroute('**/__rust/*');
+}
 // --native --only leadend: pen strokes from the shell's samples (window.__opennotePencil), the last
 // move pressing (then the shell's lead reaches its newest sample) or not (no lead). When the pen
 // lifts, the shell gets the stroke the page saves ("f,id,…": its line, which then ends at the lead,
