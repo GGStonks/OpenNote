@@ -3,7 +3,7 @@ import type { ZLayer } from '../editor/zorder';
 import { textHeight } from '../editor/selection';
 import { layerSvg, svgHead } from './svgExport';
 import { fontStack } from '../editor/textStyle';
-import { rustTextPicture } from './rustCore';
+import { rustTextPicture, textCheck, textTrusted } from './rustCore';
 
 /**
  * Text boxes, formulas and TikZ drawn by the native canvas (docs/native-editor.md S1): each block
@@ -76,7 +76,24 @@ export function blockScale(l: BlockLayer, want: number, shownHeight?: number): n
  * The block as a PNG at `scale` (its rotation left to the canvas), or null when the web view
  * cannot hand the bitmap out (a canvas tainted by the SVG's HTML) or the SVG does not load.
  */
-export async function drawBlock(l: BlockLayer, ink: string, scale: number, shownHeight?: number): Promise<BlockPicture | null> {
+/**
+ * The page's dark-paper TikZ filter (index.css `.on-tikz-dark svg`: invert(1) hue-rotate(180deg),
+ * in sRGB as browsers apply filter functions) on a picture's pixels.
+ */
+export function darkenTikz(d: Uint8ClampedArray): void {
+  for (let i = 0; i < d.length; i += 4) {
+    if (d[i + 3] === 0) continue;
+    const r = 255 - d[i], g = 255 - d[i + 1], b = 255 - d[i + 2];
+    d[i] = -0.574 * r + 1.43 * g + 0.144 * b;
+    d[i + 1] = 0.426 * r + 0.43 * g + 0.144 * b;
+    d[i + 2] = 0.426 * r + 1.43 * g - 0.856 * b;
+  }
+}
+
+/** A picture's key beside its block: the ink it was drawn in, and `|dark` for TikZ darkened for dark paper. */
+export const pictureInk = (ink: string, dark: boolean) => (dark ? `${ink}|dark` : ink);
+
+export async function drawBlock(l: BlockLayer, ink: string, scale: number, shownHeight?: number, dark = false): Promise<BlockPicture | null> {
   const [x, y, w, h] = blockBox(l, shownHeight);
   if (![x, y, w, h].every(Number.isFinite)) return null;
   const s = blockScale(l, scale, shownHeight);
@@ -99,6 +116,11 @@ export async function drawBlock(l: BlockLayer, ink: string, scale: number, shown
   const g = c.getContext('2d');
   if (!g) return null;
   g.drawImage(img, 0, 0, cw, ch);
+  if (dark) {
+    const im = g.getImageData(0, 0, cw, ch);
+    darkenTikz(im.data);
+    g.putImageData(im, 0, 0);
+  }
   let dataUrl: string;
   try {
     dataUrl = c.toDataURL('image/png');
@@ -109,7 +131,40 @@ export async function drawBlock(l: BlockLayer, ink: string, scale: number, shown
   }
   // "data:," : nothing drawn (a size the canvas could not take).
   if (!dataUrl.startsWith('data:image/png')) return null;
-  return { src: l.block, ink, dataUrl, x, y, w, h, scale: s };
+  return { src: l.block, ink: pictureInk(ink, dark), dataUrl, x, y, w, h, scale: s };
+}
+
+/** Boxes longer than this are not measured (a character's rects each). */
+const CHECK_CHARS = 4000;
+
+/**
+ * Where WebKit started the lines of text box `id` (its element on the page): per paragraph, each
+ * line's first character as a UTF-16 offset into the paragraph, as bench/textprobe.mjs measures
+ * them; null when the element is missing, not laid out or too long.
+ */
+export function domLineStarts(id: string): number[][] | null {
+  const box = document.querySelector<HTMLElement>(`[data-text-id="${CSS.escape(id)}"]`);
+  if (!box || !box.getClientRects().length || (box.textContent?.length ?? 0) > CHECK_CHARS) return null;
+  const paras = [...box.querySelectorAll<HTMLElement>('.on-p')];
+  if (!paras.length) return null;
+  return paras.map((p) => {
+    const starts = [0];
+    let prev: number | null = null, at = 0;
+    const walker = document.createTreeWalker(p, NodeFilter.SHOW_TEXT);
+    for (let node = walker.nextNode() as Text | null; node; node = walker.nextNode() as Text | null) {
+      for (let j = 0; j < node.length; j++) {
+        const r = document.createRange();
+        r.setStart(node, j);
+        r.setEnd(node, j + 1);
+        const rect = [...r.getClientRects()].find((q) => q.width > 0 || q.height > 0);
+        if (!rect) continue;
+        if (prev !== null && rect.top > prev + 2) starts.push(at + j);
+        prev = rect.top;
+      }
+      at += node.length;
+    }
+    return starts;
+  });
 }
 
 /**
@@ -125,6 +180,13 @@ export async function rustBlock(l: Extract<BlockLayer, { kind: 'text' }>, ink: s
   const t = l.block;
   const ids = [t.fontFamily, ...(t.spans ?? []).map((sp) => sp.font)].map((f) => f ?? 'sans');
   const fonts = Object.fromEntries(ids.map((f) => [f, fontStack(f)]));
+  // Until this device found Rust's lines WebKit's (S3 step 3), the page draws the box and Rust's
+  // layout of it is checked against the page's own element.
+  if (!textTrusted()) {
+    // A turned box's characters' rects do not run along its lines: not measured.
+    if (!t.rotation) void textCheck(page, t, fonts, () => domLineStarts(t.id));
+    return null;
+  }
   const name = await rustTextPicture(page, t, ink, [x, y, w, h], fonts);
   return name ? { src: t, ink, dataUrl: name, x, y, w, h, scale: 1, anyZoom: true } : null;
 }

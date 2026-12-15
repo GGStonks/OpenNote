@@ -1,6 +1,7 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { PdfPageRef } from '../types';
 import { drawPdfRegion, pdfPreview, PdfRegion } from '../services/pdf';
+import { rustPdfPicture } from '../services/rustCore';
 import { tileWork } from '../editor/tileWork';
 
 /**
@@ -115,12 +116,13 @@ export const PdfBackground = React.memo(function PdfBackground({ pdf, width: W, 
   );
 
   useEffect(() => {
+    if (isNative) return;
     let live = true;
     void pdfPreview(pdf).then((u) => live && setPreview(u));
     return () => {
       live = false;
     };
-  }, [pdf.file, pdf.page]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [pdf.file, pdf.page, isNative]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Near the view: drawn; far from it: given back.
   useEffect(() => {
@@ -181,13 +183,25 @@ export const PdfBackground = React.memo(function PdfBackground({ pdf, width: W, 
     }
     let live = true;
     if (isNative) {
-      void drawPdfRegion(`${slot}|base`, pdf, { w: W, h: H }, { x0: 0, y0: 0, x1: W, y1: H }, baseRatio, c, paper)
-        .then((ok) => (ok ? pictureOf(c) : null))
-        .then((url) => {
-          if (!live || !url) return;
-          nativeRef.current?.('base', { dataUrl: url, x: 0, y: 0, w: W, h: H });
+      const bw = Math.max(1, Math.round(W * baseRatio));
+      const bh = Math.max(1, Math.round(H * baseRatio));
+      void rustPdfPicture(pdf.file, pdf.page, bw, bh, paper, [W, H], [0, 0, W, H]).then((rustUrl) => {
+        if (!live) return;
+        if (rustUrl) {
+          nativeRef.current?.('base', { dataUrl: rustUrl, x: 0, y: 0, w: W, h: H });
           setBaseDrawn(true);
-        });
+          return;
+        }
+        // Fallback to pdf.js only when Rust PDF rendering is unavailable or encrypted.
+        void pdfPreview(pdf).then((u) => live && setPreview(u));
+        void drawPdfRegion(`${slot}|base`, pdf, { w: W, h: H }, { x0: 0, y0: 0, x1: W, y1: H }, baseRatio, c, paper)
+          .then((ok) => (ok ? pictureOf(c) : null))
+          .then((url) => {
+            if (!live || !url) return;
+            nativeRef.current?.('base', { dataUrl: url, x: 0, y: 0, w: W, h: H });
+            setBaseDrawn(true);
+          });
+      });
       return () => {
         live = false;
       };
@@ -213,6 +227,7 @@ export const PdfBackground = React.memo(function PdfBackground({ pdf, width: W, 
       if (isNative) nativeRef.current?.('sharp', null);
       return;
     }
+    let live = true;
     let timer: ReturnType<typeof setTimeout> | null = null;
     let drawnFor: { region: PdfRegion; r: number } | null = null;
     const draw = () => {
@@ -254,13 +269,23 @@ export const PdfBackground = React.memo(function PdfBackground({ pdf, width: W, 
       // Opaque, on the paper's colour: over the stretched base page, a see-through part let its
       // blurred text show around the sharp text (a soft halo).
       if (isNative) {
-        void drawPdfRegion(`${slot}|sharp`, pdf, { w: W, h: H }, target, r, c, paper)
-          .then((ok) => (ok ? pictureOf(c) : null))
-          .then((url) => {
-            if (!url) return;
+        const sw = Math.max(1, Math.round((target.x1 - target.x0) * r));
+        const sh = Math.max(1, Math.round((target.y1 - target.y0) * r));
+        void rustPdfPicture(pdf.file, pdf.page, sw, sh, paper, [W, H], [target.x0, target.y0, target.x1, target.y1]).then((rustUrl) => {
+          if (!live) return;
+          if (rustUrl) {
             drawnFor = { region: target, r };
-            nativeRef.current?.('sharp', { dataUrl: url, x: target.x0, y: target.y0, w: target.x1 - target.x0, h: target.y1 - target.y0 });
-          });
+            nativeRef.current?.('sharp', { dataUrl: rustUrl, x: target.x0, y: target.y0, w: target.x1 - target.x0, h: target.y1 - target.y0 });
+            return;
+          }
+          void drawPdfRegion(`${slot}|sharp`, pdf, { w: W, h: H }, target, r, c, paper)
+            .then((ok) => (ok ? pictureOf(c) : null))
+            .then((url) => {
+              if (!live || !url) return;
+              drawnFor = { region: target, r };
+              nativeRef.current?.('sharp', { dataUrl: url, x: target.x0, y: target.y0, w: target.x1 - target.x0, h: target.y1 - target.y0 });
+            });
+        });
         return;
       }
       void drawPdfRegion(`${slot}|sharp`, pdf, { w: W, h: H }, target, r, c, paper).then((ok) => {
@@ -280,6 +305,7 @@ export const PdfBackground = React.memo(function PdfBackground({ pdf, width: W, 
     target.addEventListener('scroll', later, { passive: true });
     window.addEventListener('resize', later);
     return () => {
+      live = false;
       if (timer) clearTimeout(timer);
       tileWork.resume.delete(later);
       target.removeEventListener('scroll', later);

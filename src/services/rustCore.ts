@@ -18,6 +18,8 @@ import { bytesToBase64, fromBase64, hasNativeCanvas, hasNativeViewport, platform
 import { hasStrokeGeometry, setStrokeGeometry, type InkGeometry } from '../ink/strokeRenderer';
 import { packedPoints, PACKED_STRIDE } from '../storage/packedPoints';
 import { crashLog } from './crashLog';
+import { TEXT_FONTS } from '../editor/textStyle';
+import { getFile } from '../storage/db';
 
 interface RustPlugin {
   available(): Promise<{ available: boolean; error?: string }>;
@@ -632,7 +634,7 @@ function fontCensusOnce(): void {
   if (censusTaken) return;
   censusTaken = true;
   setTimeout(() => {
-    void rustCall('fontCensus', {})
+    void rustCall('fontCensus', { stacks: TEXT_FONTS.map((f) => f.css) })
       .then(({ meta }) => crashLog.keep('font-census', meta as Record<string, unknown>))
       .catch((err) => crashLog.keep('font-census', { error: err instanceof Error ? err.message : String(err) }));
   }, 4000);
@@ -852,6 +854,92 @@ export function documentDrawCheck(pageId: string, id: string, opts: object, zoom
     const { meta } = await rustCall('documentDrawCheck', req);
     crashLog.event('doc-draw', { same: !!meta.same, shape: meta.kind ?? null, samples: samples.length, ...(meta.same ? {} : { diff: JSON.stringify(meta.diff ?? null).slice(0, 1500) }) });
   });
+}
+
+/** Draw tool strokes made by Rust (S2 step 5), counted as docEraseExact. */
+export const docDrawExact: AnswerCount = { same: 0, differ: 0, last: '', late: 0, ms: 0 };
+/** Pen strokes snapped by holding, made by Rust (S2 step 5), counted as docEraseExact. */
+export const docSnapExact: AnswerCount = { same: 0, differ: 0, last: '', late: 0, ms: 0 };
+if (typeof window !== 'undefined') Object.assign(window, { __opennoteDocDraw: docDrawExact, __opennoteDocSnap: docSnapExact });
+
+/**
+ * A stroke a tool is about to commit (useNoteEditor `commitPage`'s answer), made by Rust on its
+ * copy of the page (`method`, `req`), which answers with the page's strokes: the ones it left by
+ * their keys, the one it made whole. When that is the page's own result (`own`, within 1e-6), resolves with the note
+ * holding Rust's stroke, which the editor commits in place of its own; else null. Undefined where
+ * Rust does not hold the page and the whole note.
+ */
+function documentStrokeMade(method: string, count: AnswerCount, crumb: string, pageId: string, req: object, own: NoteDocument): Promise<NoteDocument | null> | undefined {
+  const page = own.pages.find((p) => p.id === pageId);
+  if (!docOn || !docNote || !page || !docHeld.has(pageId)) return undefined;
+  const t0 = performance.now();
+  docFlush();
+  return docAnswer(count, async () => {
+    const { meta } = await rustCall(method, { pageId, ...req });
+    const fail = (why: string) => {
+      count.differ++;
+      count.last = why;
+      crashLog.event(crumb, { applied: false, why: why.slice(0, 300) });
+      return null;
+    };
+    const got = meta.strokes as Answered[] | undefined;
+    if (!Array.isArray(got)) return fail(String(meta.error ?? 'no answer'));
+    const strokes = answerList(got, page.strokes, keysOf(own, docNote ?? own), 'strokes');
+    if (typeof strokes === 'string') return fail(strokes);
+    count.same++;
+    return { ...own, pages: own.pages.map((p) => (p === page ? { ...p, strokes } : p)) };
+  }, t0);
+}
+
+/**
+ * A Draw tool stroke about to commit, made by Rust (crates/native `documentDraw`, crates/shapes
+ * `draw_tool`) from every sample the page's tool was fed (`samples`), with the page's `id` and
+ * `createdAt` (see documentStrokeMade).
+ */
+export function documentDraw(pageId: string, stroke: { id: string; createdAt?: number }, opts: object, zoom: number, samples: Point[], own: NoteDocument): Promise<NoteDocument | null> | undefined {
+  if (!samples.length) return undefined;
+  return documentStrokeMade('documentDraw', docDrawExact, 'doc-draw', pageId, { id: stroke.id, createdAt: stroke.createdAt, opts, zoom, samples }, own);
+}
+
+/** Pen and highlighter strokes whose points Rust made from the shell's samples (S2 step 2), counted as docEraseExact. */
+export const docPenExact: AnswerCount = { same: 0, differ: 0, last: '', late: 0, ms: 0 };
+if (typeof window !== 'undefined') Object.assign(window, { __opennoteDocPen: docPenExact });
+
+/**
+ * A pen or highlighter stroke of the shell's own samples about to commit: Rust makes its points
+ * from them (crates/native `documentPen`: live.rs's session, the points the shell's live line was
+ * drawn from), the page's `stroke` giving the other fields (see documentStrokeMade).
+ */
+export function documentPen(pageId: string, stroke: Stroke, shell: { at: number[]; samples: number[][] }, own: NoteDocument): Promise<NoteDocument | null> | undefined {
+  if (!shell.samples.length) return undefined;
+  return documentStrokeMade('documentPen', docPenExact, 'doc-pen', pageId, { stroke: { ...stroke, points: [] }, at: shell.at, samples: shell.samples }, own);
+}
+
+/** Shape handle drags done by Rust (S2 step 5), counted as docEraseExact. */
+export const docHandleExact: AnswerCount = { same: 0, differ: 0, last: '', late: 0, ms: 0 };
+if (typeof window !== 'undefined') Object.assign(window, { __opennoteDocHandle: docHandleExact });
+
+/**
+ * A shape's handle dragged, about to commit: Rust does the drag on its copy of the page
+ * (crates/native `documentHandle`: the page's snapping to shapes and the lattice, else along 45°,
+ * then crates/shapes `drag_handle`) from where the pointer left the handle (`at`), the shape made
+ * anew (see documentStrokeMade).
+ */
+export function documentHandle(pageId: string, id: string, handle: object, at: { x: number; y: number }, zoom: number, snap: { snap: boolean; grid: number | null }, own: NoteDocument): Promise<NoteDocument | null> | undefined {
+  return documentStrokeMade('documentHandle', docHandleExact, 'doc-handle', pageId, { id, handle, target: [at.x, at.y], zoom, snap: snap.snap, grid: snap.grid }, own);
+}
+
+/**
+ * A stroke snapped by holding the pen (pen, highlighter, the Draw tool), about to commit, made by
+ * Rust (crates/native `documentSnap`: `detect_shape`, `adjust_snapped_shape`, for the pen
+ * `snap_width`) from the points the hold found the shape in, the tool's width and the pen's last
+ * sizing (`pen`; `pen0` where it was at the snap, else the points' last); the page's `stroke`
+ * gives the other fields (see documentStrokeMade).
+ */
+export function documentSnap(pageId: string, stroke: Stroke, points: Point[], width: number, pen: { x: number; y: number } | undefined, own: NoteDocument, how: { sizeWidth: boolean; pen0?: { x: number; y: number } }): Promise<NoteDocument | null> | undefined {
+  if (!points.length) return undefined;
+  const req = { stroke: { ...stroke, points: [] }, points, width, pen: pen ? [pen.x, pen.y] : null, sizeWidth: how.sizeWidth, pen0: how.pen0 ? [how.pen0.x, how.pen0.y] : null };
+  return documentStrokeMade('documentSnap', docSnapExact, 'doc-snap', pageId, req, own);
 }
 
 /** The note closed: Rust's copy is no longer followed. */
@@ -1088,9 +1176,71 @@ function rustMethods(): Promise<ReadonlySet<string>> {
   return methods;
 }
 
-/** The names of pictures Rust draws itself (no file): `rust-text:<n>`. */
+/** The names of pictures Rust draws itself (no file): `rust-text:<n>` / `rust-pdf:<n>`. */
 const RUST_TEXT = 'rust-text:';
+const RUST_PDF = 'rust-pdf:';
 let nextRustText = 1;
+let nextRustPdf = 1;
+const pdfRegs = new Map<string, Promise<boolean>>();
+
+async function ensurePdfRegistered(fileId: string): Promise<boolean> {
+  const cached = pdfRegs.get(fileId);
+  if (cached) return cached;
+  const p = (async () => {
+    const f = await getFile(fileId).catch(() => null);
+    if (!f || f.password) return false;
+    try {
+      const { meta } = await rustCall('pdfRegister', { pdfId: fileId }, new Uint8Array(f.bytes));
+      return meta.ok === true;
+    } catch {
+      return false;
+    }
+  })();
+  pdfRegs.set(fileId, p);
+  void p.then((ok) => {
+    if (!ok) pdfRegs.delete(fileId);
+  });
+  return p;
+}
+
+/**
+ * Pure-Rust PDF page/region picture via `hayro` (`crates/native` `pdfRegister`/`pdfPicture`).
+ * Returns a synthetic `rust-pdf:...` picture key registered in the canvas library, or `null` when
+ * Rust PDF rendering is unavailable or the PDF is password-protected (caller falls back to pdf.js).
+ */
+export async function rustPdfPicture(
+  fileId: string,
+  page: number,
+  width: number,
+  height: number,
+  paper?: string,
+  sheet?: [number, number],
+  region?: [number, number, number, number],
+): Promise<string | null> {
+  const m = await rustMethods();
+  if (!m.has('pdfRegister') || !m.has('pdfPicture')) return null;
+  if (!(await ensurePdfRegistered(fileId))) return null;
+  const name = `${RUST_PDF}${nextRustPdf++}`;
+  const key = imageKey(name);
+  try {
+    const { meta } = await rustCall('pdfPicture', { key, pdfId: fileId, page, width, height, paper, sheet, region });
+    if (meta.ok === true) {
+      imagesHeld.add(key);
+      return name;
+    }
+  } catch (err) {
+    crashLog.event('pdf-picture', { error: err instanceof Error ? err.message : String(err) });
+  }
+  forgetImage(name);
+  return null;
+}
+
+/** Drops Rust's cached PDF bytes for `fileId`. */
+export async function rustPdfForget(fileId: string): Promise<void> {
+  pdfRegs.delete(fileId);
+  if (!(await rustMethods()).has('pdfForget')) return;
+  await rustCall('pdfForget', { pdfId: fileId }).catch(() => undefined);
+}
 
 /**
  * A text box drawn by Rust from its copy of the note (crates/native `textPicture`,
@@ -1118,6 +1268,177 @@ export async function rustTextPicture(page: NotePage, block: TextBlock, ink: str
   }
   forgetImage(name);
   return null;
+}
+
+/**
+ * The device's own check of Rust's text layout against WebKit's (docs/native-editor.md S3 step 3:
+ * the device's fonts): boxes whose lines started where WebKit started them (`same`), and those
+ * where they did not (`differ`, `last` the newest), for this app version. Kept across sessions.
+ */
+type TextCheck = { app: string; same: number; differ: number; last: string };
+const TEXT_CHECK_KEY = 'opennote_text_check_v1';
+/** Boxes that must come out as WebKit's, none differing, before Rust draws the text boxes. */
+const TEXT_CHECK_MIN = 8;
+
+function textCheckState(): TextCheck {
+  try {
+    const s = JSON.parse(localStorage.getItem(TEXT_CHECK_KEY) ?? 'null') as TextCheck | null;
+    if (s && s.app === __APP_VERSION__) return s;
+  } catch {
+    /* a fresh count */
+  }
+  return { app: __APP_VERSION__, same: 0, differ: 0, last: '' };
+}
+
+/**
+ * Rust draws the text boxes (rustTextPicture) once this device's check found its lines WebKit's on
+ * `TEXT_CHECK_MIN` boxes and none differing; localStorage `opennote_rust_text` '1' / '0' overrides
+ * (the benches, Diagnostics).
+ */
+export function textTrusted(): boolean {
+  const force = localStorage.getItem('opennote_rust_text');
+  if (force === '1' || force === '0') return force === '1';
+  const s = textCheckState();
+  return s.differ === 0 && s.same >= TEXT_CHECK_MIN;
+}
+
+/** Boxes checked this session (a box object is checked once). */
+const textChecked = new WeakSet<TextBlock>();
+
+function defaultTextFonts(): Record<string, string> {
+  return Object.fromEntries(TEXT_FONTS.map((f) => [f.id, f.css]));
+}
+
+export interface RustTextHit {
+  offset: number;
+  para: number;
+  line: number;
+  trailing: boolean;
+  checkboxPara: number | null;
+}
+
+export interface RustCaretRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  para: number;
+  line: number;
+}
+
+export interface RustSelRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface RustTextEditResult {
+  text: string;
+  spans: TextBlock['spans'];
+  paras: TextBlock['paras'];
+  caret: number;
+  goalX: number | null;
+  caretRect: RustCaretRect;
+  height: number;
+}
+
+async function ensureDocHeld(page: NotePage): Promise<boolean> {
+  if (!docOn) return false;
+  docFlush();
+  await docTail;
+  return docHeld.get(page.id) === page;
+}
+
+/** Hit-tests a text box of Rust's copy at page coordinates `(x, y)` (S3 step 5). */
+export async function rustTextHit(page: NotePage, blockId: string, x: number, y: number, fonts = defaultTextFonts()): Promise<RustTextHit | null> {
+  if (!(await rustMethods()).has('textHit') || !(await ensureDocHeld(page))) return null;
+  try {
+    const { meta } = await rustCall('textHit', { pageId: page.id, id: blockId, x, y, fonts });
+    if (meta.ok !== true) return null;
+    return {
+      offset: Number(meta.offset ?? 0),
+      para: Number(meta.para ?? 0),
+      line: Number(meta.line ?? 0),
+      trailing: Boolean(meta.trailing),
+      checkboxPara: typeof meta.checkboxPara === 'number' ? meta.checkboxPara : null,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/** Box-local caret & selection highlight rects for `offset` and optional `start..end` (S3 step 5). */
+export async function rustTextCaret(
+  page: NotePage,
+  blockId: string,
+  offset: number,
+  range?: { start: number; end: number },
+  fonts = defaultTextFonts(),
+): Promise<{ caret: RustCaretRect; rects: RustSelRect[] } | null> {
+  if (!(await rustMethods()).has('textCaret') || !(await ensureDocHeld(page))) return null;
+  try {
+    const { meta } = await rustCall('textCaret', { pageId: page.id, id: blockId, offset, start: range?.start, end: range?.end, fonts });
+    if (meta.ok !== true) return null;
+    return { caret: meta.caret as RustCaretRect, rects: (meta.rects as RustSelRect[]) ?? [] };
+  } catch {
+    return null;
+  }
+}
+
+/** Applies a UTF-16 range edit, cursor move, or checkbox toggle via Rust's text engine (S3 step 5). */
+export async function rustTextEdit(
+  page: NotePage,
+  blockId: string,
+  req: { start: number; end: number; insert?: string; moveDir?: 'left' | 'right' | 'up' | 'down' | 'lineStart' | 'lineEnd' | 'docStart' | 'docEnd'; goalX?: number | null; toggleCheck?: number },
+  fonts = defaultTextFonts(),
+): Promise<RustTextEditResult | null> {
+  if (!(await rustMethods()).has('textEdit') || !(await ensureDocHeld(page))) return null;
+  try {
+    const { meta } = await rustCall('textEdit', { pageId: page.id, id: blockId, ...req, fonts });
+    if (meta.ok !== true) return null;
+    return {
+      text: String(meta.text ?? ''),
+      spans: (meta.spans as TextBlock['spans']) ?? [],
+      paras: (meta.paras as TextBlock['paras']) ?? [],
+      caret: Number(meta.caret ?? 0),
+      goalX: typeof meta.goalX === 'number' ? meta.goalX : null,
+      caretRect: meta.caretRect as RustCaretRect,
+      height: Number(meta.height ?? 0),
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Checks a text box (once per box object): Rust lays it out from its copy with the device's fonts
+ * (crates/native `textCheck`) against where WebKit started its lines (`lines`, measured by the
+ * page on its own element); counted in TextCheck, a difference logged (`text-check`).
+ */
+export async function textCheck(page: NotePage, block: TextBlock, fonts: Record<string, string>, lines: () => number[][] | null): Promise<void> {
+  if (textChecked.has(block) || !docOn || !(await rustMethods()).has('textCheck')) return;
+  textChecked.add(block);
+  const measured = lines();
+  if (!measured) return;
+  docFlush();
+  await docTail;
+  if (docHeld.get(page.id) !== page) return;
+  try {
+    const { meta } = await rustCall('textCheck', { pageId: page.id, id: block.id, fonts, lines: measured });
+    if (meta.held === false) return;
+    const s = textCheckState();
+    if (meta.same === true) s.same++;
+    else {
+      s.differ++;
+      s.last = JSON.stringify({ page: measured, rust: meta.rust, font: meta.font }).slice(0, 600);
+      crashLog.event('text-check', { same: false, font: meta.font ?? null, page: measured.slice(0, 8), rust: (meta.rust as number[][] | undefined)?.slice(0, 8) ?? null, chars: block.text.length });
+    }
+    if (s.same + s.differ <= TEXT_CHECK_MIN || meta.same !== true) crashLog.event('text-checks', { same: s.same, differ: s.differ, font: meta.font ?? null });
+    localStorage.setItem(TEXT_CHECK_KEY, JSON.stringify(s));
+  } catch (err) {
+    crashLog.event('text-check', { error: err instanceof Error ? err.message : String(err) });
+  }
 }
 
 /** What a lasso takes on `page`, answered by Rust's copy; null when it cannot (then the page's own). */
@@ -1150,9 +1471,9 @@ async function sendImages(blocks: ImageBlock[], force: ReadonlySet<number> = new
   for (const b of blocks) {
     const k = imageKey(b.dataUrl);
     if (imagesHeld.has(k) && !force.has(k)) continue;
-    // Drawn by Rust itself (rustTextPicture): no file to send. One the canvas let go stays
-    // missing, and the page keeps showing its own box.
-    if (b.dataUrl.startsWith(RUST_TEXT)) continue;
+    // Drawn by Rust itself (rustTextPicture / rustPdfPicture): no file to send. One the canvas let go
+    // stays missing, and the page keeps showing its own box.
+    if (b.dataUrl.startsWith(RUST_TEXT) || b.dataUrl.startsWith(RUST_PDF)) continue;
     const t0 = performance.now();
     try {
       const { meta } = await rustCall('canvasImage', { key: k }, new TextEncoder().encode(b.dataUrl));
@@ -1739,4 +2060,68 @@ export function mirrorClean(clean: boolean): void {
 export async function mirrorStatus(): Promise<MirrorStatus> {
   const reply = await rustCall('mirrorStatus', {});
   return reply.meta as unknown as MirrorStatus;
+}
+
+export interface RustEditorConfig {
+  tool: 'pen' | 'highlighter' | 'eraser' | 'lasso' | 'shape' | 'laser' | 'text' | 'hand';
+  color?: string;
+  width?: number;
+  opacity?: number;
+  penStyle?: string;
+  eraserMode?: string;
+  eraserRadius?: number;
+  shapeMode?: string;
+  snap?: boolean;
+  grid?: number | null;
+  activePage?: string | null;
+  fonts?: Record<string, string>;
+}
+
+/** Configures the pure-Rust canvas editor controller (`editor_service.rs`). */
+export async function rustEditorConfig(cfg: RustEditorConfig): Promise<boolean> {
+  if (!(await rustMethods()).has('editorConfig')) return false;
+  const { meta } = await rustCall('editorConfig', { fonts: defaultTextFonts(), ...cfg });
+  return meta.ok === true;
+}
+
+/** Dispatches a pointer touch event (`phase`: 0 down, 1 move, 2 up, 3 cancel) to Rust's editor. */
+export async function rustEditorTouch(touch: { phase: number; x: number; y: number; force?: number; t?: number; pageId?: string; web?: boolean }): Promise<Record<string, unknown> | null> {
+  if (!(await rustMethods()).has('editorTouch')) return null;
+  const { meta } = await rustCall('editorTouch', touch);
+  return meta;
+}
+
+/** Sends a keyboard/text editing action to Rust's active text box (`editorKey`). */
+export async function rustEditorKey(req: { insert?: string; backspace?: boolean; delete?: boolean; moveDir?: string; select?: boolean }): Promise<Record<string, unknown> | null> {
+  if (!(await rustMethods()).has('editorKey')) return null;
+  const { meta } = await rustCall('editorKey', req);
+  return meta;
+}
+
+/** Reads Rust's active editor tool, selection, and text editing state (`editorState`). */
+export async function rustEditorState(): Promise<Record<string, unknown> | null> {
+  if (!(await rustMethods()).has('editorState')) return null;
+  const { meta } = await rustCall('editorState', {});
+  return meta;
+}
+
+/** Undoes the last native editor mutation (`editorUndo`). */
+export async function rustEditorUndo(): Promise<boolean> {
+  if (!(await rustMethods()).has('editorUndo')) return false;
+  const { meta } = await rustCall('editorUndo', {});
+  return meta.ok === true;
+}
+
+/** Redoes the last undone native editor mutation (`editorRedo`). */
+export async function rustEditorRedo(): Promise<boolean> {
+  if (!(await rustMethods()).has('editorRedo')) return false;
+  const { meta } = await rustCall('editorRedo', {});
+  return meta.ok === true;
+}
+
+/** Opens a SQLite note straight into the native GPU canvas + viewport (`storeOpenNoteInCanvas`). */
+export async function rustStoreOpenNoteInCanvas(id: string, width: number, height: number, dpr: number, darkDesk: boolean): Promise<Record<string, unknown> | null> {
+  if (!(await rustMethods()).has('storeOpenNoteInCanvas')) return null;
+  const { meta } = await rustCall('storeOpenNoteInCanvas', { id, width, height, dpr, darkDesk });
+  return meta;
 }

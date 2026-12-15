@@ -253,53 +253,38 @@ pub fn move_shape_handle(
 
     // 2. Angle snapping for Line, Arrow, or open stroke ends (0, 45, 90, 135, 180, etc.)
     if guide.is_none() {
-        let anchor_pt = if handle.role == HandleRole::End {
-            handle.anchor
-        } else if (orig.shape_kind == Some(ShapeKind::Line)
-            || orig.shape_kind == Some(ShapeKind::Arrow))
-            && orig.points.len() >= 2
-        {
-            if handle.index == 0 {
-                Some(XY {
-                    x: orig.points[1].x,
-                    y: orig.points[1].y,
-                })
-            } else {
-                Some(XY {
-                    x: orig.points[0].x,
-                    y: orig.points[0].y,
-                })
-            }
-        } else {
-            None
-        };
-
-        if let Some(anc) = anchor_pt {
-            let dx = to.x - anc.x;
-            let dy = to.y - anc.y;
-            let len = dx.js_hypot(dy);
-            if len > 8.0 {
-                let ang = dy.atan2(dx);
-                let pi = std::f64::consts::PI;
-                let step = pi / 4.0; // 45 degrees
-                let snapped_ang = (ang / step).round() * step;
-                if (ang - snapped_ang).abs() < (6.0 * pi) / 180.0 {
-                    to = XY {
-                        x: anc.x + len * snapped_ang.cos(),
-                        y: anc.y + len * snapped_ang.sin(),
-                    };
-                    guide = Some(SnapGuide {
-                        at: to,
-                        kind: SnapKind::Angle,
-                        line: Some([anc, to]),
-                    });
-                }
-            }
+        if let Some((at, anc)) = angle_snap(orig, handle, to) {
+            to = at;
+            guide = Some(SnapGuide { at, kind: SnapKind::Angle, line: Some([anc, at]) });
         }
     }
 
     // 3. Move the handle
     (drag_handle(orig, handle, to), guide)
+}
+
+/// A handle dragged to `to` along a multiple of 45° from its anchor (an end's anchor, a line's or
+/// arrow's other end), when within 6° of one and over 8 px from it, as CanvasPage `moveHandle`:
+/// the snapped place and the anchor.
+pub fn angle_snap(orig: &Stroke, handle: &ShapeHandle, to: XY) -> Option<(XY, XY)> {
+    let anc = if handle.role == HandleRole::End {
+        handle.anchor?
+    } else if (orig.shape_kind == Some(ShapeKind::Line) || orig.shape_kind == Some(ShapeKind::Arrow)) && orig.points.len() >= 2 {
+        let q = if handle.index == 0 { &orig.points[1] } else { &orig.points[0] };
+        XY { x: q.x, y: q.y }
+    } else {
+        return None;
+    };
+    let (dx, dy) = (to.x - anc.x, to.y - anc.y);
+    let len = dx.js_hypot(dy);
+    if len <= 8.0 {
+        return None;
+    }
+    let ang = dy.atan2(dx);
+    let step = std::f64::consts::PI / 4.0;
+    // Math.round: halves up.
+    let snapped = ((ang / step) + 0.5).floor() * step;
+    ((ang - snapped).abs() < (6.0 * std::f64::consts::PI) / 180.0).then(|| (XY { x: anc.x + len * snapped.cos(), y: anc.y + len * snapped.sin() }, anc))
 }
 
 pub fn drag_handle(orig: &Stroke, handle: &ShapeHandle, to: XY) -> Stroke {

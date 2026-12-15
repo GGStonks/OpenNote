@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Calls the Android JNI entry point (Java_com_opennote_app_OpenNoteRustPlugin_nativeCall) from a JVM
+# Calls the Android JNI entry points (nativeCall, the live ink, the laser) from a JVM
 # on the PC: the library built for the host with the `jni` feature, a stand-in class of the same name.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../../../.." && pwd)"

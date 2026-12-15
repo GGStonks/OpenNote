@@ -77,6 +77,12 @@ public class OpenNoteRustPlugin extends Plugin {
      */
     static native double[] liveFinished(long h, String penStyle, double width);
     static native void liveFree(long h);
+    /**
+     * The laser the overlay draws from its own stylus samples ("L"): one sample (CSS px as the page
+     * reads it) to the page's point (params: the page's left, top, w, rw, h, rh), mirrored to the
+     * cast; [x, y] page px, null on a bad call.
+     */
+    static native double[] laser(double[] params, double x, double y, boolean on);
 
     // Native GPU Canvas (crates/canvas, crates/native canvas_service.rs). The library owns the
     // canvas: this class holds no handle, only whether it is attached.
@@ -93,6 +99,17 @@ public class OpenNoteRustPlugin extends Plugin {
     /** Draws the canvas's frame when the page changed it; on the render thread only. */
     static native boolean canvasDrawActive();
 
+    // Pure-Rust multi-tool editor & SQLite store JNI hooks (zero WebKit in native editor mode).
+    static native boolean editorConfig(String json);
+    static native int editorTouch(int phase, double x, double y, double force, double tMs);
+    static native boolean editorKey(String json);
+    static native boolean editorUndo();
+    static native boolean editorRedo();
+    static native boolean storeOpen(String path);
+    static native String storeListNotes();
+    static native String storeOpenNoteInCanvas(String id, double width, double height, double dpr, boolean darkDesk);
+    static native boolean storeSaveActive();
+
     // The Rust camera (crates/native viewport_service.rs, rust/DECISIONS.md ADR-006): with the
     // native canvas, two fingers over the note move crates/viewport; the render thread advances
     // it and draws at the display's rate, then pushes the camera to the page, which mirrors it.
@@ -107,8 +124,12 @@ public class OpenNoteRustPlugin extends Plugin {
     static native String viewportPen(boolean down);
     /** Whether the camera moves or holds fingers. */
     static native boolean viewportBusy();
+    /** True when viewport_service has a new camera update pending for the WebView mirror. */
+    static native boolean viewportHasPush();
     /** Draws the frame presented at `presentMs` (CLOCK_MONOTONIC ms); render thread only. */
     static native boolean canvasDrawAt(double presentMs);
+    /** Set by MainActivity when the zero-WebKit pure-Rust editor is open. */
+    static volatile boolean nativeEditorActive = false;
 
     /** The WebView the camera is pushed to. */
     private static volatile java.lang.ref.WeakReference<WebView> cameraWebView = new java.lang.ref.WeakReference<>(null);
@@ -187,7 +208,7 @@ public class OpenNoteRustPlugin extends Plugin {
         if (down == penPinned) return;
         penPinned = down;
         String cam = viewportPen(down);
-        if (cam != null && webView instanceof WebView) {
+        if (!nativeEditorActive && cam != null && webView instanceof WebView) {
             ((WebView) webView).evaluateJavascript("window.__opennoteCamera&&window.__opennoteCamera(" + cam + ")", null);
         }
     }
@@ -269,7 +290,7 @@ public class OpenNoteRustPlugin extends Plugin {
             if (d > 3 && d < 40) periodMs += (d - periodMs) * 0.1;
             lastFrameMs = t;
             canvasDrawAt(t + periodMs);
-            if (cameraPushQueued.compareAndSet(false, true)) {
+            if (!nativeEditorActive && viewportHasPush() && cameraPushQueued.compareAndSet(false, true)) {
                 uiThread.post(() -> {
                     cameraPushQueued.set(false);
                     pushCamera();
@@ -407,6 +428,7 @@ public class OpenNoteRustPlugin extends Plugin {
         }
         if (!LOADED) return;
         appContext = getContext().getApplicationContext();
+        storeOpen(new java.io.File(appContext.getFilesDir(), "opennote.sqlite").getAbsolutePath());
         // A run with the canvas on that ended in a native crash (the system's exit record: a GPU
         // driver's segfault ends the process past anything Rust catches) makes the canvas use GLES,
         // else Vulkan on a fragile driver (Mali) would end every run the same way. Only a native
@@ -455,6 +477,21 @@ public class OpenNoteRustPlugin extends Plugin {
             ByteBuffer.wrap(out).order(ByteOrder.LITTLE_ENDIAN).putInt(id);
             System.arraycopy(r, 0, out, 4, r.length);
             main.post(() -> reply.postMessage(out));
+        });
+    }
+
+    @PluginMethod
+    public void nativeEditor(PluginCall call) {
+        boolean open = Boolean.TRUE.equals(call.getBoolean("open", false));
+        String noteId = call.getString("noteId");
+        main.post(() -> {
+            if (getActivity() instanceof MainActivity) {
+                ((MainActivity) getActivity()).setNativeEditorMode(open, noteId);
+            }
+            JSObject ret = new JSObject();
+            ret.put("ok", true);
+            ret.put("open", open);
+            call.resolve(ret);
         });
     }
 

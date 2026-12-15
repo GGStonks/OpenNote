@@ -214,6 +214,205 @@ fn with_page<R>(f: impl FnOnce(&mut Page) -> R) -> R {
     f(lock(&PAGE).get_or_insert_with(Default::default))
 }
 
+/// Extracts any image items already attached to `page_id`'s scene (e.g. PDF background layers).
+pub(crate) fn kept_scene_images(page_id: &str) -> Vec<ImageItem> {
+    with_page(|p| {
+        p.scenes
+            .get(page_id)
+            .map(|h| {
+                h.scene
+                    .ops
+                    .iter()
+                    .filter_map(|op| match op {
+                        canvas::Op::Image { key, quad, uv, rot, opacity, .. } => {
+                            let mut it = ImageItem::new(*key, quad[0], quad[1], quad[2], quad[3]);
+                            it.crop = *uv;
+                            it.rotation = *rot;
+                            it.opacity = *opacity;
+                            Some(it)
+                        }
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    })
+}
+
+static STROKE_OP_CACHE: OnceLock<Mutex<HashMap<u64, Arc<Vec<renderer::builder::RenderOp>>>>> = OnceLock::new();
+
+fn stroke_fingerprint(s: &Stroke) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    s.id.hash(&mut h);
+    s.tool.hash(&mut h);
+    s.color.hash(&mut h);
+    s.width.to_bits().hash(&mut h);
+    s.opacity.to_bits().hash(&mut h);
+    s.pen_style.as_ref().map(std::mem::discriminant).hash(&mut h);
+    s.line_style.as_ref().map(std::mem::discriminant).hash(&mut h);
+    s.shape_kind.as_ref().map(std::mem::discriminant).hash(&mut h);
+    s.fill.as_ref().map(std::mem::discriminant).hash(&mut h);
+    s.modeled.as_ref().map(std::mem::discriminant).hash(&mut h);
+    s.is_shape.hash(&mut h);
+    s.closed.hash(&mut h);
+    s.arrow.hash(&mut h);
+    s.fill_color.hash(&mut h);
+    s.fill_opacity.map(f64::to_bits).hash(&mut h);
+    s.pen_end.hash(&mut h);
+    s.rotation.map(f64::to_bits).hash(&mut h);
+    s.highlight_alpha.map(f64::to_bits).hash(&mut h);
+    s.dash_offset.map(f64::to_bits).hash(&mut h);
+    s.fill_only.hash(&mut h);
+    s.points.len().hash(&mut h);
+    for p in &s.points {
+        p.x.to_bits().hash(&mut h);
+        p.y.to_bits().hash(&mut h);
+        p.pressure.to_bits().hash(&mut h);
+    }
+    h.finish()
+}
+
+/// Returns cached GPU `RenderOp` tessellation for `s`, computing only newly created/modified strokes.
+pub(crate) fn stroke_ops_cached(s: &Stroke) -> Arc<Vec<renderer::builder::RenderOp>> {
+    let key = stroke_fingerprint(s);
+    let cache = STROKE_OP_CACHE.get_or_init(Default::default);
+    if let Some(hit) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key).cloned() {
+        return hit;
+    }
+    let built = Arc::new(renderer::builder::build_stroke_ops(s));
+    let mut g = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if g.len() >= 8192 {
+        g.clear();
+    }
+    g.insert(key, Arc::clone(&built));
+    built
+}
+
+/// Updates `page_id`'s scene strokes on the GPU while keeping existing image layers (PDF backgrounds,
+/// rendered text/latex/photo blocks) beneath the ink. Reuses cached stroke ops for O(1) incremental ink.
+pub(crate) fn put_page_strokes(page_id: &str, strokes: &[Stroke]) {
+    let mut layers: Vec<OpsLayer<'_>> = Vec::new();
+    for it in kept_scene_images(page_id) {
+        layers.push(OpsLayer::Image(it));
+    }
+    let cached: Vec<Arc<Vec<renderer::builder::RenderOp>>> =
+        strokes.iter().map(stroke_ops_cached).collect();
+    if !cached.is_empty() {
+        let refs: Vec<&[renderer::builder::RenderOp]> =
+            cached.iter().map(|c| c.as_slice()).collect();
+        layers.push(OpsLayer::Ink(refs));
+    }
+    let scene = Scene::from_layers(&layers);
+    put_scene(page_id, Some(scene));
+}
+
+/// Updates the GPU overlay scene from a structured `OverlaySpec` and optional live stroke preview.
+pub(crate) fn set_overlay_spec(
+    spec: Option<&canvas::OverlaySpec>,
+    shape: Option<&Stroke>,
+) -> (bool, usize, usize) {
+    let empty = spec.is_none_or(canvas::OverlaySpec::is_empty) && shape.is_none();
+    if empty {
+        with_page(|p| {
+            if p.overlay.take().is_some() {
+                p.overlay_changed = true;
+            }
+        });
+        return (attached(), 0, 0);
+    }
+    let mut scene = Scene::default();
+    if let Some(s) = shape {
+        let ops = renderer::builder::build_stroke_ops(s);
+        scene.extend(Scene::from_layers(&[OpsLayer::Ink(vec![ops.as_slice()])]));
+    }
+    if let Some(sp) = spec {
+        scene.extend(sp.build_scene());
+    }
+    let caps = scene.caps.len();
+    let ops = scene.ops.len();
+    let arc = Arc::new(scene);
+    with_page(|p| {
+        p.overlay = Some(arc);
+        p.overlay_changed = true;
+    });
+    (attached(), caps, ops)
+}
+
+/// Clears any GPU selection glow / drag scene.
+pub(crate) fn clear_selection() {
+    with_page(|p| {
+        if p.selection.take().is_some() {
+            p.selection_scenes_changed = true;
+        }
+    });
+}
+
+/// Updates only the selection drag transform (120Hz without re-tessellating selection ink).
+pub(crate) fn set_selection_drag(drag: Option<DragTransform>) -> bool {
+    with_page(|p| {
+        let Some(sel) = p.selection.as_mut() else {
+            return false;
+        };
+        if sel.drag != drag {
+            sel.drag = drag;
+            p.selection_drag_changed = true;
+        }
+        true
+    })
+}
+
+/// Uploads the GPU selection halo + dragged ink scene for `strokes`.
+pub(crate) fn set_selection_strokes(
+    strokes: &[Stroke],
+    drag: Option<DragTransform>,
+    glow_hex: &str,
+    glow_alpha: f32,
+    glow_radius: f32,
+) -> (bool, usize, usize) {
+    if strokes.is_empty() {
+        clear_selection();
+        return (attached(), 0, 0);
+    }
+    let glow_rgba = renderer::color::Rgba::parse(glow_hex, glow_alpha.clamp(0.0, 1.0));
+    let non_hl: Vec<Stroke> = strokes
+        .iter()
+        .filter(|s| s.tool != "highlighter")
+        .cloned()
+        .collect();
+    let glow_ops =
+        renderer::builder::build_glow_ops(&non_hl, f64::from(glow_radius.clamp(0.5, 48.0)), glow_rgba);
+    let glow_refs: Vec<&[renderer::builder::RenderOp]> = (!glow_ops.is_empty())
+        .then_some(glow_ops.as_slice())
+        .into_iter()
+        .collect();
+    let glow_scene = Arc::new(Scene::from_layers(&[OpsLayer::Ink(glow_refs)]));
+
+    let stroke_ops: Vec<Vec<renderer::builder::RenderOp>> =
+        strokes.iter().map(renderer::builder::build_stroke_ops).collect();
+    let mut drag_refs: Vec<&[renderer::builder::RenderOp]> =
+        Vec::with_capacity(stroke_ops.len() + usize::from(!glow_ops.is_empty()));
+    if !glow_ops.is_empty() {
+        drag_refs.push(&glow_ops);
+    }
+    for op in &stroke_ops {
+        drag_refs.push(op.as_slice());
+    }
+    let drag_scene = Arc::new(Scene::from_layers(&[OpsLayer::Ink(drag_refs)]));
+    let glow_caps = glow_scene.caps.len();
+    let drag_caps = drag_scene.caps.len();
+    with_page(|p| {
+        p.selection = Some(SelectionState {
+            glow: glow_scene,
+            drag_scene,
+            drag,
+        });
+        p.selection_scenes_changed = true;
+        p.selection_drag_changed = false;
+    });
+    (attached(), glow_caps, drag_caps)
+}
+
 /// The scene of page `id` (None: it goes). Returns at once.
 pub fn put_scene(id: &str, scene: Option<Scene>) {
     with_page(|p| {
@@ -1774,16 +1973,7 @@ pub fn canvas_selection(meta: &str) -> Result<(String, Vec<u8>), String> {
     }
     let drag = r.drag.as_ref().and_then(DragReq::to_transform);
     if r.update_drag_only {
-        let updated = with_page(|p| {
-            let Some(sel) = p.selection.as_mut() else {
-                return false;
-            };
-            if sel.drag != drag {
-                sel.drag = drag;
-                p.selection_drag_changed = true;
-            }
-            true
-        });
+        let updated = set_selection_drag(drag);
         return Ok((json!({ "ok": attached(), "updated": updated }).to_string(), Vec::new()));
     }
     let strokes = crate::document_service::strokes_by_ids(&r.page_id, &r.stroke_ids)
@@ -1791,56 +1981,17 @@ pub fn canvas_selection(meta: &str) -> Result<(String, Vec<u8>), String> {
         .or(r.strokes)
         .unwrap_or_default();
     if strokes.is_empty() {
-        with_page(|p| {
-            if p.selection.take().is_some() {
-                p.selection_scenes_changed = true;
-            }
-        });
+        clear_selection();
         return Ok((json!({ "ok": attached(), "strokes": 0 }).to_string(), Vec::new()));
     }
     let glow_hex = r.glow_color.as_deref().unwrap_or("#2563EB");
-    let glow_alpha = r.glow_alpha.unwrap_or(0.9).clamp(0.0, 1.0);
-    let glow_radius = r.glow_radius.unwrap_or(7.0).clamp(0.5, 48.0);
-    let glow_rgba = renderer::color::Rgba::parse(glow_hex, glow_alpha);
-    let non_hl: Vec<Stroke> = strokes
-        .iter()
-        .filter(|s| s.tool != "highlighter")
-        .cloned()
-        .collect();
-    let glow_ops = renderer::builder::build_glow_ops(&non_hl, glow_radius, glow_rgba);
-    let glow_refs: Vec<&[renderer::builder::RenderOp]> = (!glow_ops.is_empty())
-        .then_some(glow_ops.as_slice())
-        .into_iter()
-        .collect();
-    let glow_scene = Arc::new(Scene::from_layers(&[OpsLayer::Ink(glow_refs)]));
-
-    let stroke_ops: Vec<Vec<renderer::builder::RenderOp>> = strokes
-        .iter()
-        .map(renderer::builder::build_stroke_ops)
-        .collect();
-    let mut drag_refs: Vec<&[renderer::builder::RenderOp]> =
-        Vec::with_capacity(stroke_ops.len() + usize::from(!glow_ops.is_empty()));
-    if !glow_ops.is_empty() {
-        drag_refs.push(&glow_ops);
-    }
-    for op in &stroke_ops {
-        drag_refs.push(op.as_slice());
-    }
-    let drag_scene = Arc::new(Scene::from_layers(&[OpsLayer::Ink(drag_refs)]));
-    let glow_caps = glow_scene.caps.len();
-    let drag_caps = drag_scene.caps.len();
-    with_page(|p| {
-        p.selection = Some(SelectionState {
-            glow: glow_scene,
-            drag_scene,
-            drag,
-        });
-        p.selection_scenes_changed = true;
-        p.selection_drag_changed = false;
-    });
+    let glow_alpha = r.glow_alpha.unwrap_or(0.9);
+    let glow_radius = r.glow_radius.unwrap_or(7.0) as f32;
+    let (ok, glow_caps, drag_caps) =
+        set_selection_strokes(&strokes, drag, glow_hex, glow_alpha, glow_radius);
     Ok((
         json!({
-            "ok": attached(),
+            "ok": ok,
             "strokes": strokes.len(),
             "glowCaps": glow_caps,
             "dragCaps": drag_caps,
@@ -1865,27 +2016,11 @@ pub fn canvas_overlay(meta: &str) -> Result<(String, Vec<u8>), String> {
     }
     let r: Req = serde_json::from_str(meta).map_err(|e| format!("canvasOverlay request: {e}"))?;
     if r.clear || (r.spec.is_empty() && r.shape.is_none()) {
-        with_page(|p| {
-            if p.overlay.take().is_some() {
-                p.overlay_changed = true;
-            }
-        });
-        return Ok((json!({ "ok": attached(), "cleared": true }).to_string(), Vec::new()));
+        let (ok, _, _) = set_overlay_spec(None, None);
+        return Ok((json!({ "ok": ok, "cleared": true }).to_string(), Vec::new()));
     }
-    let mut scene = Scene::default();
-    if let Some(shape) = r.shape.as_ref() {
-        let ops = renderer::builder::build_stroke_ops(shape);
-        scene.extend(Scene::from_layers(&[OpsLayer::Ink(vec![ops.as_slice()])]));
-    }
-    scene.extend(r.spec.build_scene());
-    let caps = scene.caps.len();
-    let ops = scene.ops.len();
-    let arc = Arc::new(scene);
-    with_page(|p| {
-        p.overlay = Some(arc);
-        p.overlay_changed = true;
-    });
-    Ok((json!({ "ok": attached(), "capsules": caps, "ops": ops }).to_string(), Vec::new()))
+    let (ok, caps, ops) = set_overlay_spec(Some(&r.spec), r.shape.as_ref());
+    Ok((json!({ "ok": ok, "capsules": caps, "ops": ops }).to_string(), Vec::new()))
 }
 
 // ------------------------------------------------------------------------------------------------

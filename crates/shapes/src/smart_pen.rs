@@ -32,7 +32,7 @@ pub enum SmartPenTool {
     Shape(ShapeMode),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ShapeMode {
     Curve,

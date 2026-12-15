@@ -25,7 +25,12 @@ use cosmic_text::{Attrs, Buffer, Family, FontSystem, Metrics, Shaping, Style, We
 use unicode_linebreak::linebreaks;
 
 mod ascii_breaks;
+mod cursor;
 mod render;
+pub use cursor::{
+    caret_rect, hit_test, move_caret, replace_range, selection_rects, toggle_checkbox, CaretRect,
+    HitResult, MoveDir, SelRect,
+};
 pub use render::{render, Rendered};
 use unicode_segmentation::UnicodeSegmentation;
 use serde::{Deserialize, Serialize};
@@ -34,7 +39,7 @@ use std::sync::{Mutex, OnceLock};
 /// One box to lay out, as the page sizes it.
 /// A run of the text with its own style (TextSpan: offsets in UTF-16 code units of the box's
 /// text, as the page counts them; the typeface already resolved to a family name).
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SpanStyle {
     pub start: usize,
@@ -50,7 +55,7 @@ pub struct SpanStyle {
 }
 
 /// A paragraph's list and alignment (TextPara).
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ParaStyle {
     /// bullet, number, letter, check.
@@ -132,10 +137,96 @@ pub struct Laid {
     pub height: f32,
 }
 
-/// The system's fonts, loaded once (scanning them takes a while).
+/// The system's fonts, loaded once (scanning them takes a while). On iOS and Android fontdb finds
+/// none by itself: the folders the devices' font census found readable are loaded instead, with
+/// the generic families their web views resolve (docs/native-editor.md S3 step 3).
 fn fonts() -> &'static Mutex<FontSystem> {
     static FONTS: OnceLock<Mutex<FontSystem>> = OnceLock::new();
-    FONTS.get_or_init(|| Mutex::new(FontSystem::new()))
+    FONTS.get_or_init(|| {
+        #[cfg_attr(not(any(target_os = "ios", target_os = "android")), allow(unused_mut))]
+        let mut fs = FontSystem::new();
+        #[cfg(target_os = "ios")]
+        let ui = use_platform_fonts(fs.db_mut(), &IOS_FONTS);
+        #[cfg(target_os = "android")]
+        let ui = use_platform_fonts(fs.db_mut(), &ANDROID_FONTS);
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        if let Some(f) = ui {
+            let _ = SYSTEM_UI.set(f);
+        }
+        Mutex::new(fs)
+    })
+}
+
+/// A platform's font folders and the families its web view gives each generic name, each list
+/// in order of preference (the first the database holds is taken).
+pub struct PlatformFonts {
+    pub dirs: &'static [&'static str],
+    /// `system-ui`, `-apple-system`, `ui-sans-serif`.
+    pub system_ui: &'static [&'static str],
+    pub sans_serif: &'static [&'static str],
+    pub serif: &'static [&'static str],
+    pub monospace: &'static [&'static str],
+    pub cursive: &'static [&'static str],
+    pub fantasy: &'static [&'static str],
+}
+
+/// iOS (WebKit): the system UI font is San Francisco, kept under a hidden name (a leading dot);
+/// `sans-serif` Helvetica, `serif` Times, `monospace` Courier (the font census of 3.1.1: 263 files
+/// in /System/Library/Fonts, PingFang in FontServices.framework).
+pub const IOS_FONTS: PlatformFonts = PlatformFonts {
+    dirs: &["/System/Library/Fonts", "/System/Library/PrivateFrameworks/FontServices.framework"],
+    system_ui: &[".SF UI", ".SF UI Text", ".SFUI", ".SF NS", "SF Pro", "SF Pro Text", "System Font", "Helvetica Neue"],
+    sans_serif: &["Helvetica", "Helvetica Neue"],
+    serif: &["Times New Roman", "Times"],
+    monospace: &["Courier", "Courier New"],
+    cursive: &["Snell Roundhand"],
+    fantasy: &["Papyrus"],
+};
+
+/// Android (Chromium): Roboto for the system UI font and `sans-serif`, Noto Serif, Droid Sans
+/// Mono (fonts.xml's families).
+pub const ANDROID_FONTS: PlatformFonts = PlatformFonts {
+    dirs: &["/system/fonts", "/product/fonts"],
+    system_ui: &["Roboto", "Roboto Flex"],
+    sans_serif: &["Roboto", "Roboto Flex"],
+    serif: &["Noto Serif", "Droid Serif"],
+    monospace: &["Droid Sans Mono", "Cutive Mono", "Noto Sans Mono"],
+    cursive: &["Dancing Script", "Coming Soon"],
+    fantasy: &["Carrois Gothic SC"],
+};
+
+/// The family `system-ui` resolves to where a platform's fonts were loaded (none: `sans-serif`'s).
+static SYSTEM_UI: OnceLock<String> = OnceLock::new();
+
+/// Loads a platform's font folders (each walked, files mapped, not read) and sets its generic
+/// families: the first of each list the database holds (a face whose family starts with a hidden
+/// name's prefix counts for it). Returns the family `system-ui` takes. Public for the tests,
+/// which give a Linux folder.
+pub fn use_platform_fonts(db: &mut cosmic_text::fontdb::Database, p: &PlatformFonts) -> Option<String> {
+    for d in p.dirs {
+        db.load_fonts_dir(d);
+    }
+    let pick = |db: &cosmic_text::fontdb::Database, names: &[&str]| -> Option<String> {
+        names.iter().find_map(|n| {
+            db.faces().flat_map(|f| f.families.iter()).find(|(f, _)| f.eq_ignore_ascii_case(n) || (n.starts_with('.') && f.starts_with(n))).map(|(f, _)| f.clone())
+        })
+    };
+    if let Some(f) = pick(db, p.sans_serif) {
+        db.set_sans_serif_family(f);
+    }
+    if let Some(f) = pick(db, p.serif) {
+        db.set_serif_family(f);
+    }
+    if let Some(f) = pick(db, p.monospace) {
+        db.set_monospace_family(f);
+    }
+    if let Some(f) = pick(db, p.cursive) {
+        db.set_cursive_family(f);
+    }
+    if let Some(f) = pick(db, p.fantasy) {
+        db.set_fantasy_family(f);
+    }
+    pick(db, p.system_ui)
 }
 
 /// The family a CSS font stack (`font-family`, as the page's TEXT_FONTS give it) resolves to in
@@ -148,7 +239,13 @@ pub fn resolve_family(css: &str) -> String {
     let db = fs.db();
     for name in css.split(',') {
         let name = name.trim().trim_matches(|c| c == '"' || c == '\'');
-        let generic = match name.to_ascii_lowercase().as_str() {
+        let lower = name.to_ascii_lowercase();
+        if matches!(lower.as_str(), "system-ui" | "-apple-system" | "blinkmacsystemfont" | "ui-sans-serif") {
+            if let Some(f) = SYSTEM_UI.get() {
+                return f.clone();
+            }
+        }
+        let generic = match lower.as_str() {
             "sans-serif" | "system-ui" | "-apple-system" | "blinkmacsystemfont" | "ui-sans-serif" => Some(F::SansSerif),
             "serif" | "ui-serif" => Some(F::Serif),
             "monospace" | "ui-monospace" => Some(F::Monospace),
@@ -426,6 +523,9 @@ pub(crate) struct DrawLine {
 pub(crate) struct DrawPara {
     /// Shaped on one line (no wrapping): x from the paragraph's start.
     pub glyphs: Vec<cosmic_text::LayoutGlyph>,
+    /// Sorted `(byte_start, x)` boundaries from shaping + paragraph `end` x.
+    pub x_breaks: Vec<(usize, f32)>,
+    pub end_x: f32,
     pub lines: Vec<DrawLine>,
     /// Left padding (indent, a list's marker room) and an inline marker's share of the first line.
     pub pad: f32,
@@ -440,6 +540,14 @@ pub(crate) struct DrawPara {
     pub strut: (f32, f32),
     /// Its top in the box's content (a checkbox paragraph's padding inside it).
     pub top: f32,
+    pub height: f32,
+}
+
+impl DrawPara {
+    pub(crate) fn x_at(&self, byte_at: usize) -> f32 {
+        let k = self.x_breaks.partition_point(|g| g.0 < byte_at);
+        self.x_breaks.get(k).map_or(self.end_x, |g| g.1)
+    }
 }
 
 /// A CSS colour: #rgb, #rrggbb (else black).
@@ -624,8 +732,11 @@ pub(crate) fn lay_out_full(b: &BoxText) -> (Laid, Vec<DrawPara>) {
             para_h += 2.0 * lu(0.18 * b.font_size);
         }
         heights.push(para_h);
+        let x_breaks = glyphs.iter().map(|g| (g.0, g.1)).collect();
         draws.push(DrawPara {
             glyphs: laid,
+            x_breaks,
+            end_x: end,
             lines: dlines,
             pad,
             inline,
@@ -637,6 +748,7 @@ pub(crate) fn lay_out_full(b: &BoxText) -> (Laid, Vec<DrawPara>) {
             align: paras[i].align.clone().or_else(|| b.align.clone()),
             strut: strut_ext,
             top,
+            height: para_h,
         });
         top += para_h;
         lines.push(br.starts.into_iter().map(|o| utf16_offset(p, o)).collect());
@@ -651,6 +763,37 @@ pub(crate) fn lay_out_full(b: &BoxText) -> (Laid, Vec<DrawPara>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A platform's folders walked and its generic families set from its lists: the first family
+    /// the folders hold, names missing skipped, a hidden name's prefix matching (iOS's `.SF UI`).
+    #[test]
+    fn platform_fonts_set_the_generic_families_from_their_folders() {
+        const TEST: PlatformFonts = PlatformFonts {
+            dirs: &["/usr/share/fonts/TTF", "/usr/share/fonts/liberation", "/usr/share/fonts/noto"],
+            system_ui: &["No Such Font", "DejaVu Sans"],
+            sans_serif: &["Not Installed", "Liberation Sans", "DejaVu Sans"],
+            serif: &["DejaVu Serif"],
+            monospace: &["Liberation Mono"],
+            cursive: &["Missing"],
+            fantasy: &[],
+        };
+        let mut db = cosmic_text::fontdb::Database::new();
+        let ui = use_platform_fonts(&mut db, &TEST);
+        if db.is_empty() {
+            return; // no such folders here
+        }
+        assert_eq!(ui.as_deref(), Some("DejaVu Sans"));
+        use cosmic_text::fontdb::Family as F;
+        let has = |n: &str| db.faces().any(|f| f.families.iter().any(|(x, _)| x == n));
+        if has("Liberation Sans") {
+            assert_eq!(db.family_name(&F::SansSerif), "Liberation Sans");
+        }
+        if has("Liberation Mono") {
+            assert_eq!(db.family_name(&F::Monospace), "Liberation Mono");
+        }
+        // Cursive had no family installed: fontdb's own default is kept.
+        assert_eq!(db.family_name(&F::Cursive), cosmic_text::fontdb::Database::new().family_name(&F::Cursive));
+    }
 
     fn family() -> String {
         // Any sans the system has (the test only checks wrapping behaviour, not a font).
@@ -694,5 +837,62 @@ mod tests {
         assert!(!sans.is_empty());
         assert_eq!(resolve_family("\"Nothing Here\""), sans);
         assert!(!resolve_family("Nothing, monospace").is_empty());
+    }
+
+    #[test]
+    fn cursor_hit_test_caret_selection_and_edit_roundtrip() {
+        let f = family();
+        let mut b = BoxText {
+            text: "Hello world\nFirst check\nSecond item".into(),
+            width: 140.0,
+            font_size: 16.0,
+            line_height: 1.35,
+            family: f,
+            weight: 400,
+            italic: false,
+            align: None,
+            paras: vec![
+                ParaStyle::default(),
+                ParaStyle { list: Some("check".into()), checked: Some(false), ..Default::default() },
+                ParaStyle { list: Some("check".into()), checked: Some(true), ..Default::default() },
+            ],
+            spans: vec![SpanStyle { start: 0, end: 5, bold: Some(true), ..Default::default() }],
+            color: Some("#111827".into()),
+            background: None,
+            radius: None,
+            padding: Some([8.0, 6.0]),
+            underline: false,
+            strike: false,
+        };
+
+        // 1. Checkbox hit test vs text area
+        let pp1 = cursor::placed_para(&b, &lay_out_full(&b).1[1]);
+        let [cb_x0, cb_y0, cb_x1, cb_y1] = pp1.checkbox_hit.expect("checkbox hitbox");
+        let cb_hit = hit_test(&b, (cb_x0 + cb_x1) * 0.5, (cb_y0 + cb_y1) * 0.5);
+        assert_eq!(cb_hit.checkbox_para, Some(1), "{cb_hit:?}");
+        assert!(toggle_checkbox(&mut b, 1));
+        assert_eq!(b.paras[1].checked, Some(true));
+
+        // 2. Caret round-trip via hit_test(caret_rect)
+        let cr = caret_rect(&b, 6); // 'w' in "Hello world"
+        let hit = hit_test(&b, cr.x, cr.y + cr.height * 0.5);
+        assert_eq!(hit.offset, 6, "caret/hit round-trip mismatch: {cr:?} -> {hit:?}");
+
+        // 3. Multi-line selection rects
+        let sels = selection_rects(&b, 2, 17);
+        assert!(sels.len() >= 2, "expected selection spanning multiple lines/paras: {sels:?}");
+
+        // 4. Cursor movement Up/Down preserving goal_x, and Left/Right
+        let (down_off, gx) = move_caret(&b, 6, MoveDir::Down, None);
+        assert!(down_off > 6 && gx.is_some());
+        let (up_off, _) = move_caret(&b, down_off, MoveDir::Up, gx);
+        assert!(up_off <= 11);
+
+        // 5. Rich edit preserving/shifting spans & inheriting checklist para
+        let caret = replace_range(&mut b, 5, 5, "\nnext");
+        assert_eq!(caret, 10);
+        assert_eq!(b.spans[0].start, 0);
+        assert_eq!(b.spans[0].end, 5);
+        assert!(b.text.starts_with("Hello\nnext world"));
     }
 }

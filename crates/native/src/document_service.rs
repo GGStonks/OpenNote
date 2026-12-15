@@ -150,6 +150,7 @@ impl DocPage {
             image_blocks: Some(self.image.iter().map(|x| x.item.clone()).collect()),
         }
     }
+
 }
 
 /// A stroke's fields as the page sends them: without points, with their number.
@@ -287,6 +288,7 @@ fn apply_list<T: Item>(v: &mut Vec<T>, remove: &[(usize, String)], add: &[(usize
             _ => return Err(format!("remove {id} at {i}: not there")),
         }
     }
+
     removed.reverse();
     for (i, item) in add {
         if *i > work.len() {
@@ -385,6 +387,7 @@ fn patch<T: Item + Patchable>(d: &mut Diff<T>, f: &Fields) {
             *x = p;
         }
     }
+
 }
 
 /// A note field's change: its name, its value before and after (None: absent).
@@ -689,6 +692,7 @@ fn edit_note(d: &mut Doc, sheets: Option<ListEdit<Ved<Value>>>, note: Option<Not
             fields.push((k, Some(before), None));
         }
     }
+
     Ok(Change { sheets, note: fields, ..Default::default() })
 }
 
@@ -724,6 +728,7 @@ fn patch_history(d: &mut Doc, c: &Change) -> bool {
             patch(&mut ch.image, &i);
         }
     }
+
     true
 }
 
@@ -751,6 +756,7 @@ fn net_diff<T: Item>(a: &[K<T>], b: &[K<T>]) -> Diff<K<T>> {
             }
         }
     }
+
     // A longest increasing run of the kept objects' places in `a`, in `b`'s order.
     let mut tails: Vec<usize> = Vec::new();
     let mut prev = vec![usize::MAX; kept.len()];
@@ -764,6 +770,7 @@ fn net_diff<T: Item>(a: &[K<T>], b: &[K<T>]) -> Diff<K<T>> {
             tails[at] = k;
         }
     }
+
     let (mut stay_a, mut stay_b) = (vec![false; a.len()], vec![false; b.len()]);
     let mut k = tails.last().copied().unwrap_or(usize::MAX);
     while k != usize::MAX {
@@ -788,6 +795,7 @@ fn net(d: &Doc, changes: Step) -> Result<Step, String> {
             pages.push(&c.page);
         }
     }
+
     for id in pages {
         let after = d.pages.get(id).ok_or_else(|| format!("page {id} not held"))?;
         let mut before = after.clone();
@@ -818,6 +826,7 @@ fn net(d: &Doc, changes: Step) -> Result<Step, String> {
             }
         }
     }
+
     note.retain(|f| f.1 != f.2);
     out.push(Change { sheets: net_diff(&sheets, &d.sheets), note, ..Default::default() });
     out.retain(|c| !c.is_empty());
@@ -1014,6 +1023,255 @@ pub fn text_block(page: &str, id: &str) -> Option<TextBlock> {
     with_doc(|d| d.pages.get(page)?.text.iter().find(|t| t.id == id).map(|t| t.item.clone()))
 }
 
+fn pack_doc_stroke(s: Stroke) -> K<DocStroke> {
+    let mut pts = Vec::with_capacity(s.points.len() * STRIDE);
+    for p in &s.points {
+        pts.push(p.x);
+        pts.push(p.y);
+        pts.push(p.pressure);
+        pts.push(p.t.unwrap_or(f64::NAN));
+        pts.push(p.alt.unwrap_or(f64::NAN));
+        pts.push(p.az.unwrap_or(f64::NAN));
+    }
+    K::new(0, DocStroke::new(s, &pts))
+}
+
+/// Resolves `sheet_idx` (or optional fallback page ID) to a held page ID in `document_service`.
+pub(crate) fn resolve_page_id(sheet_idx: usize, fallback: Option<&str>) -> Option<String> {
+    with_doc(|d| {
+        if let Some(sh) = d.sheets.get(sheet_idx) {
+            if let Some(id) = sh.item.get("id").and_then(Value::as_str) {
+                if d.pages.contains_key(id) {
+                    return Some(id.to_string());
+                }
+            }
+        }
+        let mut by_num: Vec<(&String, usize)> =
+            d.pages.iter().map(|(id, p)| (id, p.page_number)).collect();
+        by_num.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(b.0)));
+        if let Some((id, _)) = by_num.get(sheet_idx) {
+            return Some((*id).clone());
+        }
+        fallback.filter(|id| d.pages.contains_key(*id)).map(str::to_string)
+    })
+}
+
+/// Clones a full `NotePage` from `document_service` for hit-testing, lasso, and transform tools.
+pub(crate) fn page_snapshot(page: &str) -> Option<NotePage> {
+    let all = [f64::NEG_INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::INFINITY];
+    with_doc(|d| d.pages.get(page).map(|p| p.page_for(all)))
+}
+
+/// Appends one stroke directly in Rust's document copy and returns the page's updated strokes.
+pub(crate) fn append_stroke(page_id: &str, stroke: Stroke) -> Option<Vec<Stroke>> {
+    with_doc(|d| {
+        let p = d.pages.get_mut(page_id)?;
+        p.strokes.push(pack_doc_stroke(stroke));
+        Some(p.strokes.iter().map(|s| s.stroke()).collect())
+    })
+}
+
+/// Applies a batched eraser gesture (`pts` in page px) in-place under a single lock with AABB pruning
+/// and zero cloning of text, formula, or image blocks. Returns updated strokes only if modified.
+pub(crate) fn erase_page_strokes_in_place(
+    page_id: &str,
+    radius: f64,
+    mode: &str,
+    pts: &[[f64; 2]],
+    seq: &mut usize,
+    made: &mut HashSet<String>,
+) -> Option<Vec<Stroke>> {
+    if pts.is_empty() {
+        return None;
+    }
+    let (mut min_x, mut min_y, mut max_x, mut max_y) =
+        (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+    for &[x, y] in pts {
+        min_x = min_x.min(x);
+        min_y = min_y.min(y);
+        max_x = max_x.max(x);
+        max_y = max_y.max(y);
+    }
+    let env = [min_x - radius, min_y - radius, max_x + radius, max_y + radius];
+
+    with_doc(|d| {
+        let p = d.pages.get_mut(page_id)?;
+        let mut active_indices = Vec::new();
+        for (i, ds) in p.strokes.iter().enumerate() {
+            if ds.may_meet(env) {
+                active_indices.push(i);
+            }
+        }
+        if active_indices.is_empty() {
+            return None;
+        }
+        let mut candidates: Vec<Stroke> = active_indices.iter().map(|&i| p.strokes[i].stroke()).collect();
+        let mut changed = false;
+        for &[px, py] in pts {
+            if mode == "partial" {
+                let mut new_ids = Vec::new();
+                let (next, ch) = ink::eraser::erase_strokes_partial(
+                    &candidates,
+                    px,
+                    py,
+                    radius,
+                    || {
+                        *seq += 1;
+                        let id = format!("erase_rs_{:x}", *seq);
+                        new_ids.push(id.clone());
+                        id
+                    },
+                    Some(made),
+                );
+                for id in new_ids {
+                    made.insert(id);
+                }
+                if ch {
+                    candidates = next;
+                    changed = true;
+                }
+            } else {
+                let before_len = candidates.len();
+                candidates.retain(|s| !ink::eraser::stroke_hit_test(s, px, py, radius));
+                if candidates.len() != before_len {
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            return None;
+        }
+        let skip: HashSet<usize> = active_indices.into_iter().collect();
+        let mut merged: Vec<K<DocStroke>> = Vec::with_capacity(p.strokes.len() + candidates.len());
+        let mut inserted = false;
+        for (i, ds) in p.strokes.drain(..).enumerate() {
+            if skip.contains(&i) {
+                if !inserted {
+                    merged.extend(candidates.drain(..).map(pack_doc_stroke));
+                    inserted = true;
+                }
+            } else {
+                merged.push(ds);
+            }
+        }
+        if !inserted {
+            merged.extend(candidates.into_iter().map(pack_doc_stroke));
+        }
+        p.strokes = merged;
+        Some(p.strokes.iter().map(|s| s.stroke()).collect())
+    })
+}
+
+/// Commits transformed items (`strokes`, `latex`, `text`, `image`) back into `document_service`, preserving keys `v`.
+pub(crate) fn apply_page_snapshot(page_id: &str, snap: &NotePage) -> bool {
+    with_doc(|d| {
+        let Some(p) = d.pages.get_mut(page_id) else {
+            return false;
+        };
+        let prev_v: HashMap<&str, u64> = p
+            .strokes
+            .iter()
+            .map(|k| (k.item.meta.id.as_str(), k.v))
+            .collect();
+        let next_strokes: Vec<K<DocStroke>> = snap
+            .strokes
+            .iter()
+            .cloned()
+            .map(|s| {
+                let v = prev_v.get(s.id.as_str()).copied().unwrap_or(0);
+                let mut k = pack_doc_stroke(s);
+                k.v = v;
+                k
+            })
+            .collect();
+        p.strokes = next_strokes;
+        for b in &snap.latex_blocks {
+            if let Some(cur) = p.latex.iter_mut().find(|x| x.id == b.id) {
+                cur.item = b.clone();
+            }
+        }
+        if let Some(ts) = &snap.text_blocks {
+            for b in ts {
+                if let Some(cur) = p.text.iter_mut().find(|x| x.id == b.id) {
+                    cur.item = b.clone();
+                }
+            }
+        }
+        if let Some(ims) = &snap.image_blocks {
+            for b in ims {
+                if let Some(cur) = p.image.iter_mut().find(|x| x.id == b.id) {
+                    cur.item = b.clone();
+                }
+            }
+        }
+        true
+    })
+}
+
+/// Updates a single text block in Rust's document copy.
+#[cfg(feature = "text")]
+pub(crate) fn update_text_block(page_id: &str, block: TextBlock) -> bool {
+    with_doc(|d| {
+        let Some(p) = d.pages.get_mut(page_id) else {
+            return false;
+        };
+        let Some(cur) = p.text.iter_mut().find(|t| t.id == block.id) else {
+            return false;
+        };
+        cur.item = block;
+        true
+    })
+}
+
+/// Loads an entire `NoteDocument` (from `SqliteStore`) into `document_service` directly in Rust.
+pub(crate) fn load_native_document(note: &model::NoteDocument) {
+    with_doc(|d| {
+        d.pages.clear();
+        d.undo.clear();
+        d.redo.clear();
+        d.gesture = None;
+        d.last_step = false;
+        d.has_note = true;
+        if let Value::Object(map) = serde_json::to_value(note).unwrap_or(Value::Null) {
+            d.note = map;
+            d.note.remove("pages");
+            d.note.remove("sheets");
+        }
+        d.sheets = note
+            .sheets
+            .iter()
+            .filter_map(|sh| serde_json::to_value(sh).ok().map(|v| K::new(0, v)))
+            .collect();
+        for p in &note.pages {
+            let strokes = p.strokes.iter().cloned().map(pack_doc_stroke).collect();
+            let latex = p.latex_blocks.iter().cloned().map(|x| K::new(0, x)).collect();
+            let text = p.text_blocks.iter().flatten().cloned().map(|x| K::new(0, x)).collect();
+            let image = p.image_blocks.iter().flatten().cloned().map(|x| K::new(0, x)).collect();
+            d.pages.insert(
+                p.id.clone(),
+                DocPage {
+                    id: p.id.clone(),
+                    page_number: p.page_number,
+                    strokes,
+                    latex,
+                    text,
+                    image,
+                },
+            );
+        }
+    });
+}
+
+/// Exports all pages currently held in `document_service` (ordered by `page_number`) for SQLite persistence.
+pub(crate) fn export_native_pages() -> Vec<NotePage> {
+    let all = [f64::NEG_INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::INFINITY];
+    with_doc(|d| {
+        let mut out: Vec<NotePage> = d.pages.values().map(|p| p.page_for(all)).collect();
+        out.sort_by_key(|p| p.page_number);
+        out
+    })
+}
+
 /// Strokes on `page` matching `ids`, in the page's z-order.
 pub fn strokes_by_ids(page: &str, ids: &[String]) -> Option<Vec<Stroke>> {
     if ids.is_empty() {
@@ -1119,6 +1377,7 @@ fn first_difference(rust: &[Stroke], page: &[Stroke]) -> Option<serde_json::Valu
             return Some(json!({ "at": i, "id": b.id, "points": [pa.len(), pb.len()], "rust": ja, "page": jb }));
         }
     }
+
     None
 }
 
@@ -1136,6 +1395,7 @@ fn before_last<'a>(d: &'a Doc, page: &str) -> Result<(&'a DocPage, DocPage), Str
             replay(i, &c.image, true)?;
         }
     }
+
     Ok((p, before))
 }
 
@@ -1321,6 +1581,20 @@ struct DrawReq {
     zoom: f64,
     /// Every sample the tool was fed, the first where the pen came down.
     samples: Vec<Point>,
+    /// The page's time for the stroke (`documentDraw`: Rust's stroke carries it).
+    #[serde(default)]
+    created_at: Option<f64>,
+}
+
+/// The Draw tool's stroke made by Rust from the request's samples, snapping to `strokes` (the page
+/// as it was before the stroke); none when the tool makes none.
+fn draw_stroke(r: &DrawReq, strokes: &[Stroke]) -> Result<Option<Stroke>, String> {
+    let first = r.samples.first().ok_or("draw: no samples")?;
+    let mut pen = shapes::draw_tool::DrawPen::begin(first, &r.opts, strokes, r.zoom);
+    for q in &r.samples[1..] {
+        pen.move_to(q);
+    }
+    Ok(pen.stroke(&r.opts, &r.id))
 }
 
 /// `documentDrawCheck` (S2 step 5, shadow): a Draw tool stroke made again by Rust
@@ -1333,12 +1607,7 @@ pub fn document_draw_check(meta: &str) -> Result<(String, Vec<u8>), String> {
         let (p, before) = before_last(d, &r.page_id)?;
         let page = p.page_for(all);
         let stored = page.strokes.iter().find(|s| s.id == r.id).ok_or("documentDrawCheck: stroke not in the copy")?;
-        let first = r.samples.first().ok_or("documentDrawCheck: no samples")?;
-        let mut pen = shapes::draw_tool::DrawPen::begin(first, &r.opts, &before.page_for(all).strokes, r.zoom);
-        for q in &r.samples[1..] {
-            pen.move_to(q);
-        }
-        let diff = match pen.stroke(&r.opts, &r.id) {
+        let diff = match draw_stroke(&r, &before.page_for(all).strokes)? {
             None => Some(json!({ "stroke": null })),
             Some(mut rust) => {
                 rust.created_at = stored.created_at;
@@ -1349,6 +1618,24 @@ pub fn document_draw_check(meta: &str) -> Result<(String, Vec<u8>), String> {
         d.draw_checks += 1;
         d.draw_differ += u64::from(diff.is_some());
         Ok((json!({ "same": diff.is_none(), "kind": stored.shape_kind, "diff": diff }).to_string(), Vec::new()))
+    })
+}
+
+/// `documentDraw` (S2 step 5): a Draw tool stroke made by Rust (crates/shapes `draw_tool`) from
+/// the samples the page's tool was fed, snapping to its copy of the page, before the page commits
+/// it. Replies the page's strokes after it: those held by their keys, Rust's stroke whole at the
+/// end. The page applies it when it is its own result.
+pub fn document_draw(meta: &str) -> Result<(String, Vec<u8>), String> {
+    let r: DrawReq = serde_json::from_str(meta).map_err(|e| format!("documentDraw: {e}"))?;
+    with_doc(|d| {
+        let all = [f64::NEG_INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::INFINITY];
+        let p = d.pages.get(&r.page_id).ok_or_else(|| format!("page {} not held", r.page_id))?;
+        let Some(mut made) = draw_stroke(&r, &p.page_for(all).strokes)? else {
+            return Ok((json!({ "error": "documentDraw: the tool made no stroke" }).to_string(), Vec::new()));
+        };
+        made.created_at = r.created_at;
+        let strokes: Vec<Value> = p.strokes.iter().map(|k| json!([k.v, k.fields])).chain([json!({ "s": made })]).collect();
+        Ok((json!({ "strokes": strokes }).to_string(), Vec::new()))
     })
 }
 
@@ -1370,34 +1657,14 @@ struct SnapReq {
 /// by Rust (crates/shapes `detect_shape`, `snap_width`, `adjust_snapped_shape`) from the points the
 /// hold snapped and compared with the stroke the page committed, as Rust's copy holds it.
 pub fn document_snap_check(meta: &str) -> Result<(String, Vec<u8>), String> {
-    use shapes::smart_pen::{adjust_snapped_shape, snap_width, SnapAdjust};
     let r: SnapReq = serde_json::from_str(meta).map_err(|e| format!("documentSnapCheck: {e}"))?;
     with_doc(|d| {
         let all = [f64::NEG_INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::INFINITY];
         let page = d.pages.get(&r.page_id).ok_or("documentSnapCheck: page not held")?.page_for(all);
         let stored = page.strokes.iter().find(|s| s.id == r.id).ok_or("documentSnapCheck: stroke not in the copy")?;
-        let diff = match shapes::recognition::detect_shape(&r.points) {
+        let diff = match snap_stroke(stored, &r.points, r.width, r.pen, true, None)? {
             None => Some(json!({ "shape": null })),
-            Some(shape) => {
-                let mut style = stored.clone();
-                style.points = r.points.clone();
-                style.width = r.width;
-                style.is_shape = None;
-                style.closed = None;
-                style.shape_kind = None;
-                let mut rust = stored.clone();
-                rust.width = snap_width(&style);
-                rust.is_shape = Some(true);
-                rust.closed = Some(shape.closed);
-                rust.shape_kind = Some(shape.kind);
-                rust.points = match r.pen {
-                    Some([x, y]) => {
-                        let last = r.points.last().ok_or("documentSnapCheck: no points")?;
-                        let a = SnapAdjust { kind: shape.kind, base: shape.points, closed: shape.closed, pen0: nib::geometry::XY { x: last.x, y: last.y }, regular: shape.regular.unwrap_or(false) };
-                        adjust_snapped_shape(&a, nib::geometry::XY { x, y })
-                    }
-                    None => shape.points,
-                };
+            Some(rust) => {
                 let (a, b) = (json!(rust), json!(stored));
                 (!close(&a, &b, 1e-6)).then(|| field_diff(&a, &b))
             }
@@ -1405,6 +1672,148 @@ pub fn document_snap_check(meta: &str) -> Result<(String, Vec<u8>), String> {
         d.snap_checks += 1;
         d.snap_differ += u64::from(diff.is_some());
         Ok((json!({ "same": diff.is_none(), "kind": stored.shape_kind, "diff": diff }).to_string(), Vec::new()))
+    })
+}
+
+/// A stroke snapped by holding the pen, as Rust makes it: the shape found in the points the hold
+/// snapped (`detect_shape`), sized where the pen last moved it (`pen`) from where it was at the
+/// snap (`pen0`, else the points' last). Its width is the handwriting's drawn width (`snap_width`,
+/// from `width`, the pen's plain width) when `size_width` (the pen), else `width` (the
+/// highlighter, the Draw tool). `style` gives the other fields (id, colour, time, ...). None when
+/// no shape is found.
+fn snap_stroke(style: &Stroke, points: &[Point], width: f64, pen: Option<[f64; 2]>, size_width: bool, pen0: Option<[f64; 2]>) -> Result<Option<Stroke>, String> {
+    use shapes::smart_pen::{adjust_snapped_shape, snap_width, SnapAdjust};
+    let Some(shape) = shapes::recognition::detect_shape(points) else { return Ok(None) };
+    let mut hand = style.clone();
+    hand.points = points.to_vec();
+    hand.width = width;
+    hand.is_shape = None;
+    hand.closed = None;
+    hand.shape_kind = None;
+    let mut out = style.clone();
+    out.width = if size_width { snap_width(&hand) } else { width };
+    out.is_shape = Some(true);
+    out.closed = Some(shape.closed);
+    out.shape_kind = Some(shape.kind);
+    out.points = match pen {
+        Some([x, y]) => {
+            let last = points.last().ok_or("snap: no points")?;
+            let [x0, y0] = pen0.unwrap_or([last.x, last.y]);
+            let a = SnapAdjust { kind: shape.kind, base: shape.points, closed: shape.closed, pen0: nib::geometry::XY { x: x0, y: y0 }, regular: shape.regular.unwrap_or(false) };
+            adjust_snapped_shape(&a, nib::geometry::XY { x, y })
+        }
+        None => shape.points,
+    };
+    Ok(Some(out))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SnapMakeReq {
+    page_id: String,
+    /// The stroke the page is about to commit: Rust keeps its other fields and makes its shape.
+    stroke: Stroke,
+    points: Vec<Point>,
+    width: f64,
+    pen: Option<[f64; 2]>,
+    /// The pen's width is the handwriting's (absent: yes).
+    #[serde(default)]
+    size_width: Option<bool>,
+    /// Where the pen was when the hold snapped (absent: the points' last).
+    #[serde(default)]
+    pen0: Option<[f64; 2]>,
+}
+
+/// `documentSnap` (S2 step 5): a stroke snapped by holding the pen (pen, highlighter, the Draw
+/// tool), made by Rust before the page commits it (`snap_stroke`). Replies the page's strokes after it: those held by their keys,
+/// Rust's stroke whole at the end. The page applies it when it is its own result.
+pub fn document_snap(meta: &str) -> Result<(String, Vec<u8>), String> {
+    let r: SnapMakeReq = serde_json::from_str(meta).map_err(|e| format!("documentSnap: {e}"))?;
+    with_doc(|d| {
+        let p = d.pages.get(&r.page_id).ok_or_else(|| format!("page {} not held", r.page_id))?;
+        let Some(made) = snap_stroke(&r.stroke, &r.points, r.width, r.pen, r.size_width.unwrap_or(true), r.pen0)? else {
+            return Ok((json!({ "error": "documentSnap: no shape in the points" }).to_string(), Vec::new()));
+        };
+        let strokes: Vec<Value> = p.strokes.iter().map(|k| json!([k.v, k.fields])).chain([json!({ "s": made })]).collect();
+        Ok((json!({ "strokes": strokes }).to_string(), Vec::new()))
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PenReq {
+    page_id: String,
+    /// The stroke the page is about to commit: Rust keeps its other fields and makes its points.
+    stroke: Stroke,
+    /// The placement the page read the shell's samples with: the canvas's rect (left, top, page
+    /// width, rect width, page height, rect height) and the stroke's first sample's time (ms).
+    at: [f64; 7],
+    /// The shell's samples as it sent them: x, y (view px), force (unclamped), the time nativePencil
+    /// gave it on the page's clock (ms), altitude, azimuth.
+    samples: Vec<[f64; 6]>,
+}
+
+/// `documentPen` (docs/native-editor.md S2 step 2): a pen or highlighter stroke's points made by
+/// Rust from the shell's own samples, as the shell's live session (live.rs) keeps them: the
+/// first sample, then the densifier's points. Replies the page's strokes after it: those held by
+/// their keys, the stroke whole at the end. The page applies it when it is its own result.
+pub fn document_pen(meta: &str) -> Result<(String, Vec<u8>), String> {
+    let r: PenReq = serde_json::from_str(meta).map_err(|e| format!("documentPen: {e}"))?;
+    if r.samples.is_empty() {
+        return Err("documentPen: no samples".into());
+    }
+    let [left, top, w, rw, h, rh, start] = r.at;
+    let mut live = crate::live::Live::new(crate::live::LiveParams { left, top, w, rw, h, rh, offset: 0.0, start, ox: 0.0, oy: 0.0, k: 1.0, width: r.stroke.width, variable: false });
+    for q in &r.samples {
+        live.add_at(q[0], q[1], q[2], q[3], Some((q[4], q[5])));
+    }
+    let mut made = r.stroke;
+    made.points = live.points().to_vec();
+    with_doc(|d| {
+        let p = d.pages.get(&r.page_id).ok_or_else(|| format!("page {} not held", r.page_id))?;
+        let strokes: Vec<Value> = p.strokes.iter().map(|k| json!([k.v, k.fields])).chain([json!({ "s": made })]).collect();
+        Ok((json!({ "strokes": strokes }).to_string(), Vec::new()))
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HandleReq {
+    page_id: String,
+    /// The shape whose handle was dragged.
+    id: String,
+    handle: shapes::edit::ShapeHandle,
+    /// Where the pen or finger left the handle (page px), before any snapping.
+    target: [f64; 2],
+    zoom: f64,
+    /// Snapping to other shapes (the tool's option) and the paper's lattice (none: no grid).
+    snap: bool,
+    grid: Option<f64>,
+}
+
+/// `documentHandle` (S2 step 5): a shape's handle dragged, done by Rust on its copy of the page
+/// before the page commits it, as CanvasPage `moveHandle` does: the handle snaps to other shapes
+/// and the lattice (`find_snap_kind`), else along 45° from its anchor (`angle_snap`), and the shape
+/// follows (`drag_handle`). Replies the page's strokes after it: the shape whole, the others by
+/// their keys. The page applies it when it is its own result.
+pub fn document_handle(meta: &str) -> Result<(String, Vec<u8>), String> {
+    use shapes::smart_pen::{build_snap_cache, find_snap_kind};
+    let r: HandleReq = serde_json::from_str(meta).map_err(|e| format!("documentHandle: {e}"))?;
+    with_doc(|d| {
+        let all = [f64::NEG_INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::INFINITY];
+        let p = d.pages.get(&r.page_id).ok_or_else(|| format!("page {} not held", r.page_id))?;
+        let page = p.page_for(all);
+        let orig = page.strokes.iter().find(|s| s.id == r.id).ok_or("documentHandle: shape not in the copy")?;
+        let others: Vec<Stroke> = page.strokes.iter().filter(|s| s.id != r.id).cloned().collect();
+        let at = nib::geometry::XY { x: r.target[0], y: r.target[1] };
+        let cache = (r.snap || r.grid.is_some()).then(|| build_snap_cache(if r.snap { &others } else { &[] }, r.grid));
+        let to = match cache.as_ref().and_then(|c| find_snap_kind(c, at, r.zoom, None)) {
+            Some(s) => s.at,
+            None => shapes::edit::angle_snap(orig, &r.handle, at).map_or(at, |(q, _)| q),
+        };
+        let made = shapes::edit::drag_handle(orig, &r.handle, to);
+        let strokes: Vec<Value> = p.strokes.iter().map(|k| if k.stroke().id == r.id { json!({ "s": made }) } else { json!([k.v, k.fields]) }).collect();
+        Ok((json!({ "strokes": strokes }).to_string(), Vec::new()))
     })
 }
 
@@ -1418,12 +1827,17 @@ pub fn document_status(_meta: &str) -> Result<(String, Vec<u8>), String> {
 }
 
 #[cfg(test)]
+pub(crate) fn test_lock() -> std::sync::MutexGuard<'static, ()> {
+    tests::lock()
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::Value;
 
     static LOCK: Mutex<()> = Mutex::new(());
-    fn lock() -> std::sync::MutexGuard<'static, ()> {
+    pub(super) fn lock() -> std::sync::MutexGuard<'static, ()> {
         LOCK.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -1695,6 +2109,75 @@ mod tests {
         }
     }
 
+    /// `textHit`, `textCaret`, and `textEdit` on a text box of Rust's copy (`crates/text` cursor
+    /// & editing geometry through the bridge).
+    #[cfg(feature = "text")]
+    #[test]
+    fn text_hit_caret_and_edit_work_through_the_bridge() {
+        let _l = lock();
+        let tb = json!({
+            "id": "t_edit",
+            "x": 100,
+            "y": 200,
+            "width": 220,
+            "text": "First line\nCheck item",
+            "fontSize": 18,
+            "color": "#111827",
+            "paras": [{}, { "list": "check", "checked": false }],
+            "spans": [{ "start": 0, "end": 5, "bold": true, "font": "serif" }],
+            "padding": [8, 6],
+            "createdAt": 1
+        });
+        setup(vec![], json!({ "textBlocks": [tb] }));
+        let fonts = json!({ "sans": "sans-serif", "serif": "serif" });
+
+        // 1. Caret rect at offset 6 ('l' in "First line") & round-trip through textHit.
+        let caret = call(
+            |m, _| crate::text_caret(m),
+            json!({ "pageId": "p", "id": "t_edit", "offset": 6, "start": 0, "end": 16, "fonts": fonts }),
+            &[],
+        );
+        assert_eq!(caret["ok"], json!(true), "{caret}");
+        assert!(caret["rects"].as_array().unwrap().len() >= 2, "multi-para selection: {caret}");
+        let cx = caret["caret"]["x"].as_f64().unwrap();
+        let cy = caret["caret"]["y"].as_f64().unwrap() + caret["caret"]["height"].as_f64().unwrap() * 0.5;
+        let hit = call(
+            |m, _| crate::text_hit(m),
+            json!({ "pageId": "p", "id": "t_edit", "x": 100.0 + cx, "y": 200.0 + cy, "fonts": fonts }),
+            &[],
+        );
+        assert_eq!(hit["ok"], json!(true), "{hit}");
+        assert_eq!(hit["offset"], json!(6), "{hit}");
+        assert_eq!(hit["para"], json!(0), "{hit}");
+
+        // 2. Checkbox tap in paragraph 1 is detected via checkboxPara & toggled via textEdit.
+        let cb_hit = call(
+            |m, _| crate::text_hit(m),
+            json!({ "pageId": "p", "id": "t_edit", "x": 114.0, "y": 200.0 + cy + 26.0, "fonts": fonts }),
+            &[],
+        );
+        assert_eq!(cb_hit["checkboxPara"], json!(1), "{cb_hit}");
+
+        let edited = call(
+            |m, _| crate::text_edit(m),
+            json!({
+                "pageId": "p",
+                "id": "t_edit",
+                "start": 5,
+                "end": 5,
+                "insert": "ly",
+                "toggleCheck": 1,
+                "fonts": fonts
+            }),
+            &[],
+        );
+        assert_eq!(edited["ok"], json!(true), "{edited}");
+        assert_eq!(edited["text"], json!("Firstly line\nCheck item"));
+        assert_eq!(edited["caret"], json!(7));
+        assert_eq!(edited["spans"][0]["font"], json!("serif"), "preserves raw font id: {edited}");
+        assert_eq!(edited["paras"][1]["checked"], json!(true));
+    }
+
     /// An eraser gesture redone by Rust from the page before it: the stroke eraser and the
     /// precision eraser (pieces matched by what they hold, their ids the page's own) come out as
     /// the page's; an eraser elsewhere does not.
@@ -1800,6 +2283,46 @@ mod tests {
             assert!((p["x"].as_f64().unwrap() - q.x - 10.0).abs() < 1e-9 && (p["y"].as_f64().unwrap() - q.y - 5.0).abs() < 1e-9, "{p} {q:?}");
         }
         assert_eq!((r["latexBlocks"].clone(), r["textBlocks"].clone(), r["imageBlocks"].clone()), (json!([]), json!([]), json!([])));
+    }
+
+    /// A Draw tool stroke asked of Rust before the page commits it: the page's strokes by their
+    /// keys, Rust's stroke whole at the end, with the page's id and time.
+    #[test]
+    fn a_draw_stroke_is_answered_with_the_page_by_key_and_rusts_stroke_whole() {
+        let _l = lock();
+        abc();
+        let keys = with_doc(|d| d.pages["p"].strokes.iter().map(|k| k.v).collect::<Vec<u64>>());
+        let samples: Vec<Value> = (0..30).map(|i| json!({ "x": 300.0 + i as f64 * 4.0, "y": 500.0 + (i as f64 * 0.4).sin() * 20.0, "pressure": 0.5, "t": i as f64 * 8.0 })).collect();
+        let opts = json!({ "mode": "curve", "color": "#123456", "width": 3, "fill": "none", "arrow": false, "lineStyle": "solid", "snap": false, "grid": null });
+        let r = call(|m, _| document_draw(m), json!({ "pageId": "p", "id": "d", "opts": opts, "zoom": 1, "samples": samples, "createdAt": 7 }), &[]);
+        let got = r["strokes"].as_array().unwrap_or_else(|| panic!("{r}"));
+        assert_eq!(got.len(), keys.len() + 1, "{r}");
+        for (g, k) in got.iter().zip(&keys) {
+            assert_eq!(g, &json!([k, null]));
+        }
+        let made = &got[keys.len()]["s"];
+        assert_eq!((made["id"].clone(), made["createdAt"].clone(), made["color"].clone()), (json!("d"), json!(7.0), json!("#123456")));
+        assert!(made["points"].as_array().is_some_and(|p| p.len() >= 2), "{made}");
+        // The copy is not changed by the question.
+        assert_eq!(with_doc(|d| d.pages["p"].strokes.len()), keys.len());
+    }
+
+    /// A held pen stroke asked of Rust before the page commits it: the page's strokes by key, the
+    /// snapped shape whole at the end, with the page's own fields.
+    #[test]
+    fn a_snapped_pen_stroke_is_answered_with_the_shape_whole() {
+        let _l = lock();
+        abc();
+        let keys = with_doc(|d| d.pages["p"].strokes.iter().map(|k| k.v).collect::<Vec<u64>>());
+        let raw: Vec<Value> = (0..40).map(|i| json!({ "x": 100.0 + i as f64 * 5.0, "y": 300.0 + (i as f64 * 0.7).sin(), "pressure": 0.4, "t": i as f64 * 8.0 })).collect();
+        let stroke = json!({ "id": "s", "tool": "pen", "color": "#f00", "width": 2, "opacity": 1, "createdAt": 5, "points": [] });
+        let r = call(|m, _| document_snap(m), json!({ "pageId": "p", "stroke": stroke, "points": raw, "width": 2, "pen": [330, 310] }), &[]);
+        let got = r["strokes"].as_array().unwrap_or_else(|| panic!("{r}"));
+        assert_eq!(got.len(), keys.len() + 1);
+        let made = &got[keys.len()]["s"];
+        assert_eq!((made["id"].clone(), made["color"].clone(), made["isShape"].clone(), made["shapeKind"].clone()), (json!("s"), json!("#f00"), json!(true), json!("line")), "{made}");
+        let end = made["points"].as_array().unwrap().last().unwrap().clone();
+        assert!((end["x"].as_f64().unwrap() - 330.0).abs() < 1e-6, "{end}");
     }
 
     #[test]

@@ -270,10 +270,37 @@ pub fn mirror_laser(meta: &str) -> Result<(String, Vec<u8>), String> {
         on: bool,
     }
     let r: Req = serde_json::from_str(meta).map_err(|e| format!("mirrorLaser: {e}"))?;
-    if active() {
-        broadcast_laser(r.x, r.y, if r.on { 1.0 } else { 0.0 }, 0xEF44_44FF);
-    }
+    laser(r.x, r.y, r.on);
     Ok(("{}".into(), Vec::new()))
+}
+
+/// The laser the shells draw from their own pen samples (the page's `L` message, src/ink/nativeInk.ts):
+/// a sample as the shell sends it to the page (client px) turned into page px with the page's own
+/// arithmetic (CanvasPage `toPoint`: `params` left, top, w, rw, h, rh, the canvas's rect and size
+/// the page measured for the gesture), then mirrored to the cast as `mirror_laser` does. Returns the
+/// page point (the shell draws it through the page's transform, as the page's `d` drawing was).
+pub fn laser_from_shell(params: &[f64; 6], x: f64, y: f64, on: bool) -> (f64, f64) {
+    let [left, top, w, rw, h, rh] = *params;
+    let px = ((x - left) * w) / rw;
+    let py = ((y - top) * h) / rh;
+    // As the page's number reaches mirror_laser: an f64, read as f32 (serde_json casts).
+    laser(px as f32, py as f32, on);
+    (px, py)
+}
+
+/// The laser to the cast's viewers (both routes): its colour, full while the pen is down.
+fn laser(x: f32, y: f32, on: bool) {
+    let payload = LaserPointerPayload {
+        x,
+        y,
+        intensity: if on { 1.0 } else { 0.0 },
+        color_rgba: 0xEF44_44FF,
+    };
+    #[cfg(test)]
+    tests::LASER_SENT.with(|v| v.borrow_mut().push(payload));
+    if active() {
+        broadcast_laser(payload.x, payload.y, payload.intensity, payload.color_rgba);
+    }
 }
 
 pub fn mirror_status(_meta: &str) -> Result<(String, Vec<u8>), String> {
@@ -429,6 +456,44 @@ pub fn broadcast_laser(x: f32, y: f32, intensity: f32, color_rgba: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        /// What `laser` would broadcast, on this test's thread.
+        pub(super) static LASER_SENT: std::cell::RefCell<Vec<LaserPointerPayload>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    fn laser_sent() -> Vec<LaserPointerPayload> {
+        LASER_SENT.with(|v| std::mem::take(&mut *v.borrow_mut()))
+    }
+
+    /// The shells' laser (opennote_laser, the JNI `laser`) sends the cast what the page's
+    /// mirrorLaser did for the same pen sample: the page's toPoint, its number through JSON.
+    #[test]
+    fn the_shells_laser_mirrors_what_the_page_did() {
+        // The canvas's rect and size as a zoomed, scrolled page measures them.
+        let params = [12.5, -803.25, 1700.0, 2213.4, 22000.0, 28644.1];
+        let samples = [(400.123, 300.456, true), (401.5, 299.0, true), (402.0, 298.25, false), (12.5, -803.25, true)];
+        for &(x, y, on) in &samples {
+            // The page: toPoint, then mirrorLaser's JSON (JavaScript writes the shortest form).
+            let px = ((x - params[0]) * params[2]) / params[3];
+            let py = ((y - params[1]) * params[4]) / params[5];
+            let meta = format!(r#"{{"x":{},"y":{},"on":{on}}}"#, px, py);
+            mirror_laser(&meta).unwrap();
+            let page = laser_sent();
+            // The shell: the C entry point (iOS; Android's JNI entry calls it too).
+            let mut out = [f64::NAN; 2];
+            assert!(unsafe { crate::opennote_laser(params.as_ptr(), 6, x, y, on, out.as_mut_ptr()) });
+            let shell = laser_sent();
+            assert_eq!(page.len(), 1);
+            assert_eq!(shell, page, "sample {x}, {y}");
+            assert_eq!(out, [px, py]);
+            assert_eq!(shell[0].intensity, if on { 1.0 } else { 0.0 });
+            assert_eq!(shell[0].color_rgba, 0xEF44_44FF);
+        }
+        // A bad call sends nothing.
+        assert!(!unsafe { crate::opennote_laser(params.as_ptr(), 5, 1.0, 1.0, true, std::ptr::null_mut()) });
+        assert!(laser_sent().is_empty());
+    }
 
     #[test]
     fn lan_address_is_never_loopback() {

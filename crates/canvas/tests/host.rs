@@ -505,6 +505,50 @@ fn overlay_spec_renders_dashed_lasso_guides_and_glowing_laser() {
 }
 
 #[test]
+fn overlay_spec_renders_rects_handles_and_caret() {
+    let (mut host, _) = CanvasHost::offscreen(240, 240).expect("GPU host");
+    let spec = OverlaySpec::parse(
+        r##"{
+            "rects": [
+                { "x": 30, "y": 40, "w": 120, "h": 80, "stroke": "#3B82F6", "fill": "#3B82F6", "fillAlpha": 0.15, "strokeWidth": 2.0 },
+                { "x": 45, "y": 60, "w": 60, "h": 18, "fill": "#10B981", "fillAlpha": 0.4 }
+            ],
+            "handles": [
+                { "x": 30, "y": 40, "r": 6.0, "square": false },
+                { "x": 90, "y": 18, "r": 6.0, "stemTo": [90, 40] }
+            ],
+            "caret": { "x": 180, "y": 50, "h": 30, "color": "#EF4444" }
+        }"##,
+    )
+    .expect("valid extended OverlaySpec JSON");
+    host.set_overlay(Some(&spec.build_scene()));
+    host.set_frame(FrameSpec {
+        surface: Some([1.0, 0.0, 0.0]),
+        placed: None,
+        clear: Some(Rgba::WHITE),
+        pages: Vec::new(),
+    });
+    assert!(host.draw().unwrap());
+    assert_eq!(host.errors(), 0, "{:?}", host.last_error());
+    let px = host.pixels();
+    let at = |x: usize, y: usize| -> [u8; 3] {
+        let o = (y * 240 + x) * 4;
+        [px[o], px[o + 1], px[o + 2]]
+    };
+    // Green text selection highlight quad over light-blue box interior: green channel wins over red.
+    let sel = at(70, 69);
+    assert!(sel[1] > sel[0] + 20, "expected green highlight pixel, got {sel:?}");
+    // Top-left handle center filled white (#FFFFFF), stem top blue (#3B82F6).
+    let center = at(30, 40);
+    assert!(center[0] > 240 && center[1] > 240 && center[2] > 240, "handle center fill: {center:?}");
+    let stem = at(90, 30);
+    assert!(stem[2] > stem[0] + 40, "rotation knob stem: {stem:?}");
+    // Red caret bar at x=180, y=65.
+    let caret = at(180, 65);
+    assert!(caret[0] > caret[1] + 50 && caret[0] > caret[2] + 50, "caret red bar: {caret:?}");
+}
+
+#[test]
 fn raw_rgba_pictures_upload_multiple_in_one_frame() {
     let (mut host, _) = CanvasHost::offscreen(200, 120).expect("GPU host");
     let make_raw = |w: u32, h: u32, rgba: [u8; 4]| -> Vec<u8> {

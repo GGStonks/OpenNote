@@ -90,6 +90,18 @@ replacement has shipped and matched it.
      page's points): the stored stroke (points, pen end, hold to snap through crates/shapes), put
      in the canvas's scene at the lift and handed to the page to save; the shell's live line is
      replaced by it in the same frame. Devices: ONInkView, InkOverlay.
+     The stored points Rust's (in): a pen or highlighter stroke of the shell's samples from its
+     first keeps them as the shell sent them (CanvasPage `shell`: x, y, force, page time, angles,
+     with the canvas rect and the stroke's start), and as it commits the page asks Rust
+     (`documentPen`: live.rs's session, `Live::add_at`, the very points the shell's live line was
+     drawn from) and stores Rust's stroke when it is its own within 1e-6 (`doccheck`: a pen and a
+     highlighter stroke of 240 Hz shell samples, 2 of 2 applied). Porting it found the session's
+     densifier resting threshold scaled by the zoom (a Rust-only change of 2026-11-21): past
+     175 % the shell's live and finished line kept samples the page drops; reverted
+     (crates/native/tests/live.rs runs every reference stroke at 1x and 4x: 22 lines differed).
+     The shells still hand their samples to the page, which hands them to Rust; the shells
+     handing them to Rust directly (and Rust putting the stroke in the scene at the lift) waits
+     for the shells' input to go to Rust for every tool.
   3. Erasers (stroke, precision: crates/ink) and the highlighter the same way. First in shadow
      (in): with `opennote_doc_check` each eraser gesture is redone by Rust on its copy of the
      page as it was before it and compared with the page's result (`documentEraseCheck`, pieces
@@ -135,10 +147,36 @@ replacement has shipped and matched it.
      Draw curve's ends unlike the page) and the snap cache (curves' outlines and key points,
      crossings swept as the page sweeps them). The shape eraser makes every piece a polyline,
      as the page does (Rust had kept a cut line a line and an arrow an arrow).
+     Then Rust's Draw stroke applied (in): as the page commits a Draw stroke it asks Rust
+     (`documentDraw`: `draw_tool` on its copy of the page from the same samples, the page's
+     strokes answered by key, its own whole) and, when that is its own stroke (within 1e-6
+     page px), commits Rust's in its place (`doccheck`: 4 of 4 applied, the longest wait 9 ms).
+     Hold to snap applied (in): a stroke snapped by holding (the pen, the highlighter, the Draw
+     tool) is made by Rust as it commits (`documentSnap`: the shape found in the points the hold
+     snapped, sized where the pen last moved it from where it was at the snap; the pen's width
+     the handwriting's, `snap_width`) and Rust's committed when it is the page's own (`doccheck`:
+     4 of 4: two pen strokes, a Draw tool triangle, a highlighter line). The held eraser and lasso
+     were already Rust's (`documentErase` replays the gesture the hold restarted; `documentSelect`
+     takes the snapped loop).
+     Shape handles applied (in): a shape's handle dragged (a vertex, a handwritten stroke's end)
+     is done again by Rust on its copy as it commits (`documentHandle`: the page's snapping to
+     shapes and the lattice, `build_snap_cache` / `find_snap_kind`, else along 45° from its
+     anchor, crates/shapes `angle_snap`, then `drag_handle`) and Rust's shape committed when it is
+     the page's own (`doccheck`: 2 of 2).
+     Text placement stays the page's: a new box's width comes from the sheet layout, which Rust
+     does not hold.
      The laser drawn by the shells (in): their native ink layer shows the trail and the dot (`d`
      drawings, as the lasso), the page no longer paints an SVG with a glow filter each frame
-     (`--native --only pen`). Still from the page's events; the shells drawing it from their own
-     samples, with Rust mirroring it to the cast, is the step after.
+     (`--native --only pen`). From their own samples (in): a shell with `shellLaser` draws a
+     pen's laser from the Pencil's / stylus's samples on every touch event once the page's `L,1`
+     names the touch a laser (sent at its pointerdown, with the canvas's rect and size, the
+     transform, the look and the trail's time; `L,0` when the tool is put down), and hands each
+     sample to Rust (`opennote_laser`, JNI `laser`), which makes the page's point of it and
+     mirrors it to the cast as `mirrorLaser` did (`the_shells_laser_mirrors_what_the_page_did`:
+     the same packet for the same sample). The page then neither paints nor mirrors a pen's
+     laser; a finger's stays the page's. Built for both shells and checked on the PC (the Rust
+     test, the JNI entry from a JVM, the shell compiled); the drawing itself, its fade and the
+     cast's pointer are still to be confirmed on an iPad and an Android tablet.
 
 ### S3. Text in Rust
 
@@ -147,7 +185,8 @@ replacement has shipped and matched it.
   keyboard (UITextInput on iOS, an InputConnection on Android) for typing, IME, dictation,
   autocorrect, paste.
 - Formulas and TikZ rendered off the hot path (decision 4) into textures, laid out at
-  `MATH_LAYOUT` as today.
+  `MATH_LAYOUT` as today. (in: S1 step 3's pictures, drawn by the page at rest; TikZ on dark
+  paper too, its picture darkened as the page's filter darkens it, blockPictures `darkenTikz`)
 - Steps:
   1. (in) Plain boxes laid out by Rust as WebKit lays them out, line for line (crates/text,
      `--only textlayout`: 308 of 308 boxes, every line start, in WebKit 26.5 and Chromium 156,
@@ -158,7 +197,13 @@ replacement has shipped and matched it.
      (mixed sizes, checkboxes, a marker alone on its line). Padding and background come with
      the drawing.
   3. The devices' fonts: the system's (iOS: CoreText's font files; Android: /system/fonts) given
-     to Rust as the page's font stacks resolve them; checked on the devices.
+     to Rust as the page's font stacks resolve them; checked on the devices. (in, the check on
+     the devices pending) The apps' libraries carry the text engine; crates/text loads the
+     folders the font census found (iOS: /System/Library/Fonts, 263 files, and FontServices;
+     Android: /system/fonts, /product/fonts) with each web view's generic families. Each device
+     checks Rust's layout against WebKit's own (every box near the view, once: where its lines
+     start) and lets Rust draw the boxes after 8 alike and none differing (rustCore
+     `textTrusted`); the crash report carries the counts and any difference.
   4. Drawn by the canvas in place of the pictures of S1 step 3; editing still in the page's
      contenteditable until the input proxy. (4a in) crates/text draws a box as WebKit does
      (`--only textlayout --draw`: ink 0.33 device px from WebKit's on average, as heavy within
@@ -168,6 +213,17 @@ replacement has shipped and matched it.
      crates/canvas picture.rs `Kind::Drawn`): no bitmap from the page, drawn again at the size
      the zoom needs (pinches too); `--native --only nativeblocks`: fit 0.29 % from the page
      (Chromium's whole-px advances make its lines 1.4 % wider), 244 % 0.05 %.
+  5. Caret geometry, selection highlight rects, hit-testing, checkbox hitboxes and rich-text edits in
+     Rust (`crates/text` cursor module + `crates/native` `textHit`, `textCaret`, `textEdit`, wired in
+     `rustCore` & `CanvasPage` checkbox taps on Rust-drawn blocks; unit tests + `nativeblocks` cursor
+     & edit check). Native input proxy (`UITextInput` on iOS, `InputConnection` on Android) to retire
+     `contenteditable` during active typing stays next.
+  6. Pure-Rust PDF rendering (`crates/native/src/pdf_service.rs` via `hayro 0.9.0`: `pdfRegister`,
+     `pdfPicture`, `pdfForget`, wired into `rustCore` & `PdfBackground` with full-page base + crop
+     `sharp` rendering and zero `pdf.js` on normal native notes), extended GPU overlays
+     (`crates/canvas/src/overlay.rs` `RectOverlay`, `HandleOverlay`, `CaretOverlay`), and pure-Rust
+     multi-tool canvas editor (`crates/native/src/editor_service.rs`: `editorConfig`, `editorTouch`,
+     `editorKey`, `editorState`, C ABI `opennote_editor_*`).
 - **Acceptance**: `richtext`, `boxes`, `latexshift` against the page; the owner's notes open and
   look the same as their PDF exports; old notes load unchanged (the stored format does not change).
 

@@ -19,6 +19,88 @@ pub struct OverlaySpec {
     pub snap_dots: Vec<SnapDotOverlay>,
     #[serde(default)]
     pub eraser: Option<EraserOverlay>,
+    #[serde(default)]
+    pub rects: Vec<RectOverlay>,
+    #[serde(default)]
+    pub handles: Vec<HandleOverlay>,
+    #[serde(default)]
+    pub caret: Option<CaretOverlay>,
+}
+
+/// Rectangular frame or fill quad (selection bounds, rotated box, text highlight), in page px.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RectOverlay {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    #[serde(default)]
+    pub angle: f32,
+    #[serde(default = "one_f32")]
+    pub k: f32,
+    #[serde(default)]
+    pub stroke: Option<String>,
+    #[serde(default)]
+    pub stroke_alpha: Option<f32>,
+    #[serde(default)]
+    pub stroke_width: Option<f32>,
+    #[serde(default)]
+    pub dash: Option<[f32; 2]>,
+    #[serde(default)]
+    pub fill: Option<String>,
+    #[serde(default)]
+    pub fill_alpha: Option<f32>,
+}
+
+/// Selection resize, rotate, or shape vertex handle in page px.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HandleOverlay {
+    pub x: f32,
+    pub y: f32,
+    #[serde(default = "default_handle_r")]
+    pub r: f32,
+    #[serde(default = "one_f32")]
+    pub k: f32,
+    #[serde(default)]
+    pub square: bool,
+    #[serde(default)]
+    pub fill: Option<String>,
+    #[serde(default)]
+    pub stroke: Option<String>,
+    #[serde(default)]
+    pub stem_to: Option<[f32; 2]>,
+}
+
+/// Active text caret bar in page px.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CaretOverlay {
+    pub x: f32,
+    pub y: f32,
+    pub h: f32,
+    #[serde(default = "one_f32")]
+    pub k: f32,
+    #[serde(default)]
+    pub color: Option<String>,
+}
+
+fn default_handle_r() -> f32 {
+    5.5
+}
+
+fn rect_corners(x: f32, y: f32, w: f32, h: f32, angle: f32) -> [[f32; 2]; 4] {
+    let corners = [[x, y], [x + w, y], [x + w, y + h], [x, y + h]];
+    if !angle.is_finite() || angle.abs() < 1e-6 {
+        return corners;
+    }
+    let (cx, cy) = (x + w * 0.5, y + h * 0.5);
+    let (s, c) = angle.sin_cos();
+    corners.map(|[px, py]| {
+        let (dx, dy) = (px - cx, py - cy);
+        [cx + dx * c - dy * s, cy + dx * s + dy * c]
+    })
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]
@@ -308,11 +390,31 @@ impl OverlaySpec {
             && self.guides.is_empty()
             && self.snap_dots.is_empty()
             && self.eraser.is_none()
+            && self.rects.is_empty()
+            && self.handles.is_empty()
+            && self.caret.is_none()
     }
 
     /// Builds a GPU-ready `Scene` containing all active HUD primitives.
     pub fn build_scene(&self) -> Scene {
         let mut sc = Scene::default();
+        for rc in &self.rects {
+            if ![rc.x, rc.y, rc.w, rc.h].iter().all(|v| v.is_finite()) || rc.w <= 0.0 || rc.h <= 0.0 {
+                continue;
+            }
+            let k = clamp_k(rc.k);
+            let pts = rect_corners(rc.x, rc.y, rc.w, rc.h, rc.angle);
+            if let Some(hex) = &rc.fill {
+                let col = Rgba::parse(hex, rc.fill_alpha.unwrap_or(0.18).clamp(0.0, 1.0));
+                push_polygon_fill(&mut sc, &pts, col);
+            }
+            if let Some(hex) = &rc.stroke {
+                let col = Rgba::parse(hex, rc.stroke_alpha.unwrap_or(0.95).clamp(0.0, 1.0));
+                let radius = (rc.stroke_width.unwrap_or(1.5) * 0.5 * k).max(0.4);
+                let dash = rc.dash.map(|[a, b]| [a * k, b * k]);
+                push_polyline(&mut sc, &pts, radius, col, true, dash, 0.0);
+            }
+        }
         if let Some(lasso) = &self.lasso {
             let k = clamp_k(lasso.k);
             let hex = lasso.color.as_deref().unwrap_or("#3B82F6");
@@ -357,6 +459,35 @@ impl OverlaySpec {
             let k = clamp_k(er.k);
             let ring = Rgba::new(0.24, 0.28, 0.35, 0.75);
             push_circle_ring(&mut sc, er.x, er.y, er.r.max(1.0), 1.5 * k, ring);
+        }
+        for hd in &self.handles {
+            if !hd.x.is_finite() || !hd.y.is_finite() || !hd.r.is_finite() || hd.r <= 0.0 {
+                continue;
+            }
+            let k = clamp_k(hd.k);
+            let r = hd.r * k;
+            let stroke = Rgba::parse(hd.stroke.as_deref().unwrap_or("#3B82F6"), 1.0);
+            let fill = Rgba::parse(hd.fill.as_deref().unwrap_or("#FFFFFF"), 1.0);
+            if let Some(stem) = hd.stem_to {
+                if finite_pt(stem) {
+                    push_polyline(&mut sc, &[[hd.x, hd.y], stem], (0.75 * k).max(0.4), stroke, false, None, 0.0);
+                }
+            }
+            if hd.square {
+                let sq = [[hd.x - r, hd.y - r], [hd.x + r, hd.y - r], [hd.x + r, hd.y + r], [hd.x - r, hd.y + r]];
+                push_polygon_fill(&mut sc, &sq, fill);
+                push_polyline(&mut sc, &sq, (0.85 * k).max(0.45), stroke, true, None, 0.0);
+            } else {
+                push_disc(&mut sc, hd.x, hd.y, r, fill, 0.0);
+                push_circle_ring(&mut sc, hd.x, hd.y, r, (1.7 * k).max(0.9), stroke);
+            }
+        }
+        if let Some(ct) = &self.caret {
+            if [ct.x, ct.y, ct.h].iter().all(|v| v.is_finite()) && ct.h > 0.0 {
+                let k = clamp_k(ct.k);
+                let col = Rgba::parse(ct.color.as_deref().unwrap_or("#3B82F6"), 1.0);
+                push_polyline(&mut sc, &[[ct.x, ct.y], [ct.x, ct.y + ct.h]], (1.0 * k).max(0.75), col, false, None, 0.0);
+            }
         }
         if let Some(laser) = &self.laser {
             let k = clamp_k(laser.k);

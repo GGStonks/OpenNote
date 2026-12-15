@@ -14,7 +14,7 @@ import { crashLog } from '../services/crashLog';
 import { SampleDensifier } from '../ink/densify';
 import { RecordedSample, penRecorder } from '../ink/penRecorder';
 import { PencilListener, PencilSample, nativePencil } from '../ink/nativePencil';
-import { InkTransform, NativeInk, ShellLine, nativeInkUnit } from '../ink/nativeInk';
+import { InkTransform, LaserLook, NativeInk, ShellLine, nativeInkUnit, shellDrawsLaser, shellLaserBegin, shellLaserEnd } from '../ink/nativeInk';
 import { record } from '../ink/inkRecorder';
 import { tileWork } from '../editor/tileWork';
 import { CONTENT_PLACED, FIT_MARGIN } from '../editor/useViewport';
@@ -27,7 +27,7 @@ import { prewarmTools } from '../editor/prewarm';
 import { ShapeHandle, SnapAdjust, adjustSnappedShape, dragHandle, shapeHandles } from '../editor/shapeEdit';
 import { XY } from '../ink/spline';
 import { haptic } from '../platform';
-import { cameraFeed, canvasFellBack, canvasHealth, deskRgba, documentErase, documentEraseCheck, documentDrawCheck, documentSelect, documentSnapCheck, documentTransform, documentTransformCheck, documentStart, documentStop, fallBackFromNativeCanvas, forgetImage, imageKey, mirrorLaser, rustCanvasImageStatus, rustGetCanvasStats, rustSetCanvasFrame, rustSetCanvasOverlay, rustSetCanvasScene, rustSetCanvasSelection } from '../services/rustCore';
+import { cameraFeed, canvasFellBack, canvasHealth, deskRgba, documentErase, documentEraseCheck, documentDraw, documentDrawCheck, documentHandle, documentPen, documentSnap, documentSelect, documentSnapCheck, documentTransform, documentTransformCheck, documentStart, documentStop, fallBackFromNativeCanvas, forgetImage, imageKey, mirrorLaser, rustCanvasImageStatus, rustGetCanvasStats, rustSetCanvasFrame, rustSetCanvasOverlay, rustSetCanvasScene, rustSetCanvasSelection, rustTextHit } from '../services/rustCore';
 import { useCanvasPageStream, useSheetWindow } from '../services/canvasPages';
 import { GestureBus } from '../editor/gestures';
 import {
@@ -40,7 +40,7 @@ import { ZLayer, zLayers } from '../editor/zorder';
 import { useDragInk, usePinchInk } from '../editor/usePinchInk';
 import { frameRate } from '../services/frameRate';
 import { PdfBackground, PdfPicture } from './PdfBackground';
-import { BlockLayer, BlockPicture, blockBox, blockScale, drawBlock, rustBlock } from '../services/blockPictures';
+import { BlockLayer, BlockPicture, blockBox, blockScale, drawBlock, pictureInk, rustBlock } from '../services/blockPictures';
 
 const NO_IDS: ReadonlySet<string> = new Set();
 /** Lasso selections computed by both Rust and the page, any difference logged (`doc-check`). */
@@ -1233,6 +1233,11 @@ const InkTile = React.memo(function InkTile(props: { eager: boolean; top: number
   );
 });
 
+/** A shell sample as Rust's live session reads it (documentPen): x, y, force, page time, altitude, azimuth. */
+function shellSample(q: PencilSample): number[] {
+  return [q.clientX, q.clientY, q.pressure, q.timeStamp, q.altitudeAngle, q.azimuthAngle];
+}
+
 function stylusAngles(e: PointerEvent): { alt?: number; az?: number } {
   const anyE = e as PointerEvent & { altitudeAngle?: number; azimuthAngle?: number };
   if (e.pointerType !== 'pen') return {};
@@ -1565,9 +1570,12 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
   const blockImages = useRef(new WeakMap<BlockPicture, ImageBlock>());
   const blockInk = (l: BlockLayer) =>
     l.kind === 'text' ? (darkAt(l.block.y) && l.block.color === '#111827' ? '#F3F4F6' : l.block.color) : (l.block.color ?? inkAt(l.block.y + l.block.height / 2));
-  /** What the canvas can draw: not a box being edited, a TikZ drawing only once rendered by TeX and on light paper (dark paper inverts it with a filter). */
+  /** What the canvas can draw: not a box being edited, a TikZ drawing only once rendered by TeX. */
   const blockDrawable = (l: BlockLayer) =>
-    l.kind === 'text' ? l.block.id !== editingTextId : !l.block.isTikz || (!!l.block.tikzSvg && l.block.tikzSvgSource === l.block.latexCode && !darkAt(l.block.y + l.block.height / 2));
+    l.kind === 'text' ? l.block.id !== editingTextId : !l.block.isTikz || (!!l.block.tikzSvg && l.block.tikzSvgSource === l.block.latexCode);
+  /** TikZ on dark paper: the page inverts it with a filter, its picture is darkened the same way. */
+  const darkTikz = (l: BlockLayer) => l.kind !== 'text' && !!l.block.isTikz && darkAt(l.block.y + l.block.height / 2);
+  const picInk = (l: BlockLayer) => pictureInk(blockInk(l), darkTikz(l));
   const blockSpan = (l: BlockLayer): [number, number] => [l.block.y, l.block.y + (l.kind === 'text' ? textHeight(l.block) : l.block.height)];
   const blockNear = (l: BlockLayer) => {
     const [y0, y1] = blockSpan(l);
@@ -1575,7 +1583,7 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
   };
   const blockPicFor = (l: BlockLayer) => {
     const p = blockPics.get(l.block.id);
-    return p && p.src === l.block && p.ink === blockInk(l) && blockDrawable(l) ? p : null;
+    return p && p.src === l.block && p.ink === picInk(l) && blockDrawable(l) ? p : null;
   };
 
   const blockLayersRef = useRef<ZLayer[] | null>(null);
@@ -1666,7 +1674,7 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
     const todo = near.filter((l) => {
       if (!blockDrawable(l)) return false;
       const p = blockPicsRef.current.get(l.block.id);
-      return !(p && p.src === l.block && p.ink === blockInk(l) && (p.anyZoom || Math.abs(Math.log(p.scale / blockScale(l, want, shownHeight(l)))) < 0.1));
+      return !(p && p.src === l.block && p.ink === picInk(l) && (p.anyZoom || Math.abs(Math.log(p.scale / blockScale(l, want, shownHeight(l)))) < 0.1));
     });
     const keep = new Set(near.map((l) => l.block.id));
     const gone = [...blockPicsRef.current.keys()].some((id) => !keep.has(id));
@@ -1688,7 +1696,7 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
         if (!live) break;
         const t1 = performance.now();
         // A text box Rust draws itself where it can (sharp at every zoom), else the web view's bitmap.
-        const pic = (l.kind === 'text' ? await rustBlock(l, blockInk(l), page, shownHeight(l)) : null) ?? (await drawBlock(l, blockInk(l), want, shownHeight(l)));
+        const pic = (l.kind === 'text' ? await rustBlock(l, blockInk(l), page, shownHeight(l)) : null) ?? (await drawBlock(l, blockInk(l), want, shownHeight(l), darkTikz(l)));
         slowest = Math.max(slowest, performance.now() - t1);
         drawn++;
         if (pic) {
@@ -1993,9 +2001,19 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
     /** For Rust's check of a snapped pen stroke: the points the hold snapped, the pen's last sizing. */
     snapN?: number;
     snapPen?: { x: number; y: number };
+    /** The points the hold found the shape in, and where the pen was then (Rust makes the shape again: documentSnap). */
+    snapSource?: Point[];
+    snapPen0?: { x: number; y: number };
     /** For Rust's check of a Draw tool stroke: every sample its tool was fed, and the zoom it began at. */
     smartLog?: Point[];
     smartZoom?: number;
+    /**
+     * A pen or highlighter stroke made of the shell's samples from its first: the placement they
+     * were read with (canvas rect, page size, the stroke's start) and each sample as the shell sent
+     * it (x, y, force, page time, altitude, azimuth). Rust makes the stored points from them
+     * (documentPen, docs/native-editor.md S2 step 2).
+     */
+    shell?: { at: number[]; samples: number[][] };
     holdTimer: ReturnType<typeof setTimeout> | null;
     /** A snapped eraser's erasing along its shape is waiting for the next frame. */
     eraseQueued?: boolean;
@@ -2457,6 +2475,8 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
         const pen = cur.points[cur.points.length - 1];
         cur.adjust = { kind: shape.kind, base: shape.points, closed: shape.closed, pen0: { x: pen.x, y: pen.y }, regular: shape.regular };
         cur.snapN = cur.points.length;
+        cur.snapSource = source;
+        cur.snapPen0 = { x: pen.x, y: pen.y };
         retireInk(cur);
         syncInk(cur);
         if (cur.tool === 'eraser') eraseAlongSnapped(cur);
@@ -2503,9 +2523,22 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
    * `LASER_TRAIL_MS`, nothing saved; sent to the cast's viewers too (mirrorLaser). In the apps it
    * is drawn by the shell's native ink layer (a `d` drawing a frame, as the lasso): WebKit no
    * longer paints an SVG and its glow filter every frame while the pen points. Elsewhere on an SVG
-   * of its own, changed in place each frame (no React render per move).
+   * of its own, changed in place each frame (no React render per move). A shell with `shellLaser`
+   * draws a pen's laser itself, from its own samples, and mirrors it to the cast (nativeInk.ts `L`,
+   * the look below sent with it): the page then draws and mirrors only a finger's.
    */
   const LASER_TRAIL_MS = 300;
+  /** The laser's look, for the page's drawing and the shell's (sizes in page px at zoom 1). */
+  const LASER_LOOK: LaserLook = {
+    trailMs: LASER_TRAIL_MS,
+    trail: 'rgba(239,68,68,0.45)',
+    trailWidth: 5,
+    // The page's drop shadow (4 px of rgba(239,68,68,0.9)), as a halo under the dot.
+    halo: 'rgba(239,68,68,0.3)',
+    haloR: 10,
+    dot: '#ef4444',
+    dotR: 7,
+  };
   const laserSvgRef = useRef<SVGSVGElement>(null);
   const laser = useRef<{ pointerId: number; down: boolean; trail: { x: number; y: number; t: number }[]; raf: number; ink: NativeInk | null; tf: InkTransform | null } | null>(null);
   /** The laser as the shell draws it: the trail, and the dot with its glow while the pen is down. */
@@ -2513,8 +2546,8 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
     ctx.lineCap = 'round';
     ctx.lineJoin = 'round';
     if (trail.length > 1) {
-      ctx.strokeStyle = 'rgba(239,68,68,0.45)';
-      ctx.lineWidth = 5 * k;
+      ctx.strokeStyle = LASER_LOOK.trail;
+      ctx.lineWidth = LASER_LOOK.trailWidth * k;
       ctx.beginPath();
       ctx.moveTo(trail[0].x, trail[0].y);
       for (let i = 1; i < trail.length; i++) ctx.lineTo(trail[i].x, trail[i].y);
@@ -2522,16 +2555,22 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
     }
     const head = trail[trail.length - 1];
     if (!down || !head) return;
-    // The page's drop shadow (4 px of rgba(239,68,68,0.9)), as a halo under the dot.
-    ctx.fillStyle = 'rgba(239,68,68,0.3)';
+    ctx.fillStyle = LASER_LOOK.halo;
     ctx.beginPath();
-    ctx.arc(head.x, head.y, 10 * k, 0, Math.PI * 2);
+    ctx.arc(head.x, head.y, LASER_LOOK.haloR * k, 0, Math.PI * 2);
     ctx.fill();
-    ctx.fillStyle = '#ef4444';
+    ctx.fillStyle = LASER_LOOK.dot;
     ctx.beginPath();
-    ctx.arc(head.x, head.y, 7 * k, 0, Math.PI * 2);
+    ctx.arc(head.x, head.y, LASER_LOOK.dotR * k, 0, Math.PI * 2);
     ctx.fill();
   };
+  // The shell drops its laser once the laser tool is no longer the active tool.
+  const laserTool = tools.tool === 'laser';
+  const wasLaserTool = useRef(laserTool);
+  useEffect(() => {
+    if (wasLaserTool.current && !laserTool && shellDrawsLaser()) shellLaserEnd();
+    wasLaserTool.current = laserTool;
+  }, [laserTool]);
   const paintLaser = () => {
     const L = laser.current, svg = laserSvgRef.current;
     if (!L) return;
@@ -2592,8 +2631,14 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
       if (laser.current) {
         cancelAnimationFrame(laser.current.raf);
         laser.current.ink?.cancel();
+        laser.current = null;
       }
       rectCache.current = null;
+      if (e.pointerType === 'pen' && shellDrawsLaser()) {
+        // The shell draws this pen's laser from its own samples and mirrors it to the cast.
+        shellLaserBegin(canvasRect(), sizeRef.current, inkTransform(), LASER_LOOK, 1 / Math.max(0.3, zoomRef.current));
+        return;
+      }
       laser.current = { pointerId: e.pointerId, down: true, trail: [], raf: 0, ink: NativeInk.available ? new NativeInk() : null, tf: null };
       laserAt(e, true);
       paintLaser();
@@ -2638,6 +2683,14 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
       // drawing layer lies over the boxes, so they never saw the tap.
       const hit = [...(pageRef.current.textBlocks ?? [])].reverse().find((t) => pt.x >= t.x - 6 && pt.x <= t.x + t.width + 6 && pt.y >= t.y - 6 && pt.y <= t.y + textHeight(t) + 6);
       if (hit) {
+        if (nativeBlocks.has(hit.id) && hit.id !== editingTextId) {
+          const curPage = pageRef.current;
+          void rustTextHit(curPage, hit.id, pt.x, pt.y).then((res) => {
+            if (res?.checkboxPara != null) toggleCheck(hit.id, res.checkboxPara);
+            else if (editingTextId !== hit.id) setEditingTextId(hit.id);
+          });
+          return;
+        }
         if (hit.id !== editingTextId) setEditingTextId(hit.id);
         return;
       }
@@ -2977,8 +3030,12 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
       d.dense = new SampleDensifier();
       d.dense.push(pt);
       if (d.rec) d.rec = [recSample(pt, first.pressure, d.start)];
+      const rect = canvasRect();
+      d.shell = { at: [rect.left, rect.top, sizeRef.current.w, rect.width, sizeRef.current.h, rect.height, d.start], samples: [] };
+      d.shell.samples.push(shellSample(first));
       samples = samples.slice(1);
     }
+    if (d.shell) for (const q of samples) d.shell.samples.push(shellSample(q));
     if (!d.nativeSeen && samples.length && d.smart?.mode === 'curve' && d.points.length === 1) {
       // The smart curve is drawn by the ink engine too: it also starts on the shell's first sample.
       const first = samples[0];
@@ -3088,7 +3145,14 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
         ...(sh.closed && opts.fill !== 'none' ? { fill: opts.fill } : {}),
         ...(!sh.closed && opts.arrow ? { arrow: true } : {}),
       };
-      editor.commitPage(page.id, (p) => ({ ...p, strokes: [...p.strokes, stroke] }));
+      // The shape as Rust makes it from the line the hold snapped, committed in place of the page's
+      // when it is the same (S2 step 5).
+      const pid = page.id, src = d.snapSource, pen0 = d.snapPen0, sized = d.snapPen;
+      editor.commitPage(
+        pid,
+        (p) => ({ ...p, strokes: [...p.strokes, stroke] }),
+        src ? (own) => documentSnap(pid, stroke, src, opts.width, sized, own, { sizeWidth: false, pen0 }) : undefined
+      );
       haptic('success');
     } else if (!cancelled && d.smart) {
       const made = smartPenStroke(d.smart, smartOptions(), newId('stroke'));
@@ -3101,8 +3165,15 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
           d.inkTf ??= inkTransform();
           d.ink.drawing(record(d.inkTf, (ctx) => drawLiveStroke(ctx, stroke.points, styleOf(stroke))), d.inkTf);
         }
-        editor.commitPage(page.id, (p) => ({ ...p, strokes: [...p.strokes, stroke] }));
-        if (d.smartLog) documentDrawCheck(page.id, stroke.id, smartOptions(), d.smartZoom ?? zoomRef.current, d.smartLog);
+        // The stroke as Rust makes it from the same samples, committed in place of the page's when
+        // it is the same (S2 step 5).
+        const pid = page.id, samples = d.smartLog, opts = smartOptions(), zoom = d.smartZoom ?? zoomRef.current;
+        editor.commitPage(
+          pid,
+          (p) => ({ ...p, strokes: [...p.strokes, stroke] }),
+          samples && ((own) => documentDraw(pid, stroke, opts, zoom, samples, own)),
+          samples && (() => documentDrawCheck(pid, stroke.id, opts, zoom, samples))
+        );
         if (stroke.closed && d.smart.closing) haptic('success');
       }
     } else if (!cancelled && (d.tool === 'pen' || d.tool === 'highlighter')) {
@@ -3132,8 +3203,18 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
       };
       // The shell shows this very stroke from now: when the page's copy takes over, nothing moves.
       if (d.ink && !d.snapped) d.ink.finish(strokeGeometry(stroke), d.inkTf ?? inkTransform());
-      editor.commitPage(page.id, (p) => ({ ...p, strokes: [...p.strokes, stroke] }));
-      if (d.snapped && d.snapN && d.tool === 'pen' && !d.smart) documentSnapCheck(page.id, stroke.id, d.points.slice(0, d.snapN), style.width, d.snapPen);
+      // A pen stroke snapped by holding: the shape as Rust makes it from the same points, committed
+      // in place of the page's when it is the same (S2 step 5).
+      // A stroke of the shell's own samples: its points as Rust makes them from those samples (the
+      // shell's live session's), committed in place of the page's when they are the same (S2 step 2).
+      const pid = page.id, snapPts = d.snapped && !d.smart ? d.snapSource : undefined, snapPen = d.snapPen, pen = d.tool === 'pen';
+      const shell = !d.snapped ? d.shell : undefined;
+      editor.commitPage(
+        pid,
+        (p) => ({ ...p, strokes: [...p.strokes, stroke] }),
+        snapPts ? (own) => documentSnap(pid, stroke, snapPts, style.width, snapPen, own, { sizeWidth: pen }) : shell ? (own) => documentPen(pid, stroke, shell, own) : undefined,
+        snapPts && pen ? () => documentSnapCheck(pid, stroke.id, snapPts, style.width, snapPen) : undefined
+      );
     } else if (d.tool === 'eraser') {
       const log = eraseLog.current;
       eraseLog.current = null;
@@ -3623,6 +3704,8 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
   const handleDrag = useRef<{
     pointerId: number; orig: Stroke; handle: ShapeHandle; cache: SnapCache | null; sel: Selection; last: Stroke; snapped: boolean; snapDot: { x: number; y: number } | null;
     guideLine?: [XY, XY] | null;
+    /** Snapping as the drag began (Rust redoes the drag: documentHandle), the last pointer place and zoom. */
+    snapOpt: { snap: boolean; grid: number | null }; at?: XY; zoom?: number;
   } | null>(null);
   const [editHandles, setEditHandles] = useState<ShapeHandle[] | null>(null);
 
@@ -3640,7 +3723,7 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
     const grid = tools.shapeGridSnap ? paperGrid(sheetAt(h.y).paperStyle) : null;
     const cache = snapCacheFor(others, tools.shapeSnap, grid);
     if (!isNative && !claimLive()) return;
-    handleDrag.current = { pointerId: e.pointerId, orig: editShape, handle: h, cache, sel: selection, last: editShape, snapped: false, snapDot: null, guideLine: null };
+    handleDrag.current = { pointerId: e.pointerId, orig: editShape, handle: h, cache, sel: selection, last: editShape, snapped: false, snapDot: null, guideLine: null, snapOpt: { snap: tools.shapeSnap, grid } };
     gestures.dragging = true;
     setHiddenIds(new Set([editShape.id]));
     requestRender();
@@ -3651,6 +3734,8 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
     if (!d || e.pointerId !== d.pointerId) return;
     e.stopPropagation();
     const p = pagePoint(e);
+    d.at = p;
+    d.zoom = zoom;
     const snap = d.cache ? findSnapKind(d.cache, p, zoom) : null;
     const shapeSnap = snap?.kind === 'shape' || snap?.kind === 'grid';
     let target = snap?.at ?? p;
@@ -3703,7 +3788,14 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
     gestures.dragging = false;
     if (!cancelled && d.last !== d.orig) {
       const next = d.last;
-      editor.commitPage(page.id, (pg) => ({ ...pg, strokes: pg.strokes.map((s) => (s.id === d.orig.id ? next : s)) }));
+      // The drag as Rust does it on its copy (the same snapping), committed in place of the page's
+      // when it is the same (S2 step 5).
+      const pid = page.id, at = d.at, z = d.zoom ?? zoom;
+      editor.commitPage(
+        pid,
+        (pg) => ({ ...pg, strokes: pg.strokes.map((s) => (s.id === d.orig.id ? next : s)) }),
+        at ? (own) => documentHandle(pid, d.orig.id, d.handle, at, z, d.snapOpt, own) : undefined
+      );
       const b = computeBounds({ ...pageRef.current, strokes: [next] }, d.sel);
       if (b) setSelection({ ...d.sel, bounds: b });
     }
@@ -3944,8 +4036,8 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
       {/* The laser pointer (page px, over everything; painted in place by paintLaser). */}
       {!printMode && (
         <svg ref={laserSvgRef} className="absolute left-0 top-0 pointer-events-none z-30 overflow-visible" width={1} height={1} aria-hidden>
-          <path fill="none" stroke="rgba(239,68,68,0.45)" strokeLinecap="round" strokeLinejoin="round" />
-          <circle fill="#ef4444" style={{ opacity: 0, filter: 'drop-shadow(0 0 4px rgba(239,68,68,0.9))' }} />
+          <path fill="none" stroke={LASER_LOOK.trail} strokeLinecap="round" strokeLinejoin="round" />
+          <circle fill={LASER_LOOK.dot} style={{ opacity: 0, filter: 'drop-shadow(0 0 4px rgba(239,68,68,0.9))' }} />
         </svg>
       )}
 

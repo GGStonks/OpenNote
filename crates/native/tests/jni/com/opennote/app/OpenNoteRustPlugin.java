@@ -15,6 +15,16 @@ public class OpenNoteRustPlugin {
     static native double[] liveUpdate(long h);
     static native double[] liveFinished(long h, String penStyle, double width);
     static native void liveFree(long h);
+    static native double[] laser(double[] params, double x, double y, boolean on);
+    static native boolean editorConfig(String json);
+    static native int editorTouch(int phase, double x, double y, double force, double tMs);
+    static native boolean editorKey(String json);
+    static native boolean editorUndo();
+    static native boolean editorRedo();
+    static native boolean storeOpen(String path);
+    static native String storeListNotes();
+    static native String storeOpenNoteInCanvas(String id, double width, double height, double dpr, boolean darkDesk);
+    static native boolean storeSaveActive();
 
     static byte[] frame(String meta, double[] data) {
         byte[] m = meta.getBytes(StandardCharsets.UTF_8);
@@ -53,7 +63,28 @@ public class OpenNoteRustPlugin {
         System.out.println("live finished: " + (fin == null ? "null" : (fin.length / 3) + " points, first x " + fin[0]) + ", unknown style " + (none == null ? "null" : "a line"));
         boolean liveOk = added && line != null && line.length > 30 && (line.length - 1) % 3 == 0 && line[0] >= 1 && line[1] > 190 && line[1] < 220;
         System.out.println("live: " + (line == null ? "null" : ((line.length - 1) / 3) + " points, " + (int) line[0] + " settled, first x " + line[1]));
-        boolean ok = liveOk && finOk && info.contains("\"geometry\"") && geo.contains("\"strokes\"") && !geo.contains("error") && bad.contains("error");
+        // The laser drawn by the overlay: a sample to the page's point (toPoint), mirrored to the cast
+        // (no cast here); a short params array is a bad call.
+        double[] lp = laser(new double[] { 10, 20, 1000, 500, 2000, 1000 }, 110, 70, true);
+        double[] lbad = laser(new double[] { 10, 20, 1000 }, 110, 70, false);
+        boolean laserOk = lp != null && lp.length == 2 && lp[0] == 200 && lp[1] == 100 && lbad == null;
+        System.out.println("laser: " + (lp == null ? "null" : lp[0] + ", " + lp[1]) + ", bad call " + (lbad == null ? "null" : "a point"));
+        // Pure-Rust SQLite store + native editor + undo/redo over JNI:
+        boolean storeOk = storeOpen(":memory:");
+        String noteJson = "{\"id\":\"jni_n1\",\"title\":\"JNI Test\",\"createdAt\":1,\"updatedAt\":1,\"paperStyle\":\"blank\",\"paperColor\":\"white\",\"pages\":[{\"id\":\"jni_p1\",\"pageNumber\":0,\"strokes\":[],\"latexBlocks\":[]}],\"sheets\":[{\"id\":\"jni_s1\"}]}";
+        String savedMeta = meta(nativeCall("storeSaveNote", frame(noteJson, new double[0])));
+        String listJson = storeListNotes();
+        String openedMeta = storeOpenNoteInCanvas("jni_n1", 800, 1000, 2.0, false);
+        boolean cfgOk = editorConfig("{\"tool\":\"pen\",\"color\":\"#1D1D1F\",\"width\":3.0,\"activePage\":\"jni_p1\"}");
+        int d = editorTouch(0, 120, 120, 0.5, 10);
+        int u = editorTouch(2, 220, 140, 0.0, 25);
+        boolean undoOk = editorUndo();
+        boolean redoOk = editorRedo();
+        boolean persistedOk = storeSaveActive();
+        boolean editorOk = storeOk && savedMeta.contains("\"ok\":true") && listJson.contains("jni_n1")
+                && openedMeta.contains("\"ok\":true") && cfgOk && d == 1 && u == 1 && undoOk && redoOk && persistedOk;
+        System.out.println("native store+editor+undo JNI: " + editorOk);
+        boolean ok = liveOk && finOk && laserOk && editorOk && info.contains("\"geometry\"") && geo.contains("\"strokes\"") && !geo.contains("error") && bad.contains("error");
         System.out.println(ok ? "JNI OK" : "JNI WRONG");
         if (!ok) System.exit(1);
     }

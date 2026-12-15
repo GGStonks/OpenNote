@@ -987,6 +987,54 @@ pub fn status() -> Value {
     })
 }
 
+/// Maps view/web coordinates `(vx, vy)` through the live viewport camera into `(sheet_idx, page_x, page_y, zoom)`.
+pub(crate) fn hit_page_at(vx: f64, vy: f64, is_web: bool) -> Option<(usize, f64, f64, f64)> {
+    with_view(|v| {
+        let lay = v.vp.layout();
+        if lay.sheets.is_empty() {
+            return None;
+        }
+        let (cx, cy) = if is_web { lay.client_of_web(vx, vy) } else { (vx, vy) };
+        let cam = v.vp.camera();
+        let (sx0, sy0, _) = lay.surface_at(cam.x, cam.y, cam.ez);
+        let ez = cam.ez.max(1e-6);
+        let sx = (cx - sx0) / ez;
+        let sy = (cy - sy0) / ez;
+        for (i, sh) in lay.sheets.iter().enumerate() {
+            if sx >= sh[0] && sx <= sh[0] + sh[2] && sy >= sh[1] && sy <= sh[1] + sh[3] {
+                return Some((i, sx - sh[0], sy - sh[1], cam.zoom.max(0.1)));
+            }
+        }
+        None
+    })
+}
+
+/// Projects `(vx, vy)` into an already-selected `sheet_idx`'s page coordinates `(page_x, page_y, zoom)`.
+pub(crate) fn sheet_page_coords(sheet_idx: usize, vx: f64, vy: f64, is_web: bool) -> Option<(f64, f64, f64)> {
+    with_view(|v| {
+        let lay = v.vp.layout();
+        let sh = *lay.sheets.get(sheet_idx)?;
+        let (cx, cy) = if is_web { lay.client_of_web(vx, vy) } else { (vx, vy) };
+        let cam = v.vp.camera();
+        let (sx0, sy0, _) = lay.surface_at(cam.x, cam.y, cam.ez);
+        let ez = cam.ez.max(1e-6);
+        let sx = (cx - sx0) / ez;
+        let sy = (cy - sy0) / ez;
+        Some((sx - sh[0], sy - sh[1], cam.zoom.max(0.1)))
+    })
+}
+
+/// Applies a pure-Rust note layout directly (fit width, camera owned by Rust with zero DOM follow).
+pub(crate) fn set_native_layout(layout: Layout) -> Value {
+    with_view(|v| {
+        flush(v);
+        v.vp.set_layout(layout);
+        v.vp.fit_width(None);
+        v.reset_drawn();
+        camera_value(v)
+    })
+}
+
 // ------------------------------------------------------------------------------------------------
 // The page's bridge methods.
 

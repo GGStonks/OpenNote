@@ -66,6 +66,12 @@ public class OpenNoteInkPlugin extends Plugin {
             public boolean rustInk() {
                 return OpenNoteRustPlugin.LOADED;
             }
+
+            /** The overlay draws the laser from the stylus samples and mirrors it to the cast ("L", Rust). */
+            @JavascriptInterface
+            public boolean shellLaser() {
+                return OpenNoteRustPlugin.LOADED;
+            }
         }, "OpenNoteInk");
         webView.post(() -> {
             ViewGroup parent = (ViewGroup) webView.getParent();
@@ -266,6 +272,16 @@ public class OpenNoteInkPlugin extends Plugin {
 
         void pencilBegan() {
             touchCount = 0;
+            pencilDown = true;
+            // A new touch is the laser only once the page says so ("L,1"); the last one's trail fades.
+            laserOn = false;
+            laserDown = false;
+        }
+
+        /** The stylus leaves the glass: the event's samples are the laser's last ("on" false). */
+        void pencilLifting() {
+            pencilDown = false;
+            if (laserOn) laserDown = false;
         }
 
         void pencilSample(double x, double y, double force, double t) {
@@ -276,6 +292,112 @@ public class OpenNoteInkPlugin extends Plugin {
             touch[touchCount * 4 + 3] = t;
             touchCount++;
             if (live != 0 && !OpenNoteRustPlugin.liveAdd(live, x, y, force, t)) endLive();
+            if (laserOn) laserSample(x, y, t);
+        }
+
+        // The laser pointer ("L", the page's laser tool, CanvasPage drawLaser): a trail fading over
+        // the page's trail time, and while the stylus is down a dot with its halo, drawn here from the
+        // stylus's own samples on every touch event instead of the page's frames. Each sample also
+        // goes to Rust, which turns it into the page's point (toPoint) and mirrors it to the cast as
+        // the page's mirrorLaser did; it is drawn through the page's transform, as its drawing was.
+
+        /** The stylus is on the glass (pencilBegan until pencilLifting). */
+        private boolean pencilDown;
+        /** This touch is the laser (its samples are drawn and mirrored); its stylus is down. */
+        private boolean laserOn, laserDown;
+        /** The page's left, top, w, rw, h, rh (toPoint), and ox, oy, k (page px to view px). */
+        private final double[] laserParams = new double[6];
+        private double laserOx, laserOy, laserK;
+        private final RectF laserClip = new RectF();
+        private double laserMs;
+        private float laserWidth, laserHaloR, laserDotR;
+        private int laserTrailColor, laserHaloColor, laserDotColor;
+        /** The trail: view x, y and the sample's time (s, uptime), oldest first. */
+        private double[] laserPts = new double[3 * 64];
+        private int laserCount;
+        private final Paint laserPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Path laserPath = new Path();
+
+        private void laserSample(double x, double y, double t) {
+            double[] page = OpenNoteRustPlugin.laser(laserParams, x, y, laserDown);
+            if (page == null) return;
+            if ((laserCount + 1) * 3 > laserPts.length) laserPts = java.util.Arrays.copyOf(laserPts, laserPts.length * 2);
+            laserPts[laserCount * 3] = laserOx + page[0] * laserK;
+            laserPts[laserCount * 3 + 1] = laserOy + page[1] * laserK;
+            laserPts[laserCount * 3 + 2] = t;
+            laserCount++;
+        }
+
+        private static int laserColor(String[] f, int i) {
+            return Color.argb(Math.round(Float.parseFloat(f[i + 3]) * 255), Math.round(Float.parseFloat(f[i])), Math.round(Float.parseFloat(f[i + 1])), Math.round(Float.parseFloat(f[i + 2])));
+        }
+
+        /** "L,1": this stylus touch (down, or just lifted) is the laser, from its first sample. */
+        private void laserBegin(String[] f) {
+            for (int i = 0; i < 6; i++) laserParams[i] = Double.parseDouble(f[2 + i]);
+            laserOx = Double.parseDouble(f[8]);
+            laserOy = Double.parseDouble(f[9]);
+            laserK = Double.parseDouble(f[10]);
+            float cx = Float.parseFloat(f[11]), cy = Float.parseFloat(f[12]);
+            laserClip.set(cx, cy, cx + Float.parseFloat(f[13]), cy + Float.parseFloat(f[14]));
+            laserMs = Double.parseDouble(f[15]);
+            laserWidth = Float.parseFloat(f[16]);
+            laserHaloR = Float.parseFloat(f[17]);
+            laserDotR = Float.parseFloat(f[18]);
+            laserTrailColor = laserColor(f, 19);
+            laserHaloColor = laserColor(f, 23);
+            laserDotColor = laserColor(f, 27);
+            // The page's new laser replaces the last (its trail too), from this touch's first sample,
+            // the stylus down at each but the last of a touch that has lifted.
+            laserCount = 0;
+            laserOn = true;
+            for (int i = 0; i < touchCount; i++) {
+                laserDown = pencilDown || i + 1 < touchCount;
+                laserSample(touch[i * 4], touch[i * 4 + 1], touch[i * 4 + 3]);
+            }
+            laserDown = pencilDown;
+        }
+
+        /** "L,0", the laser tool put down: the laser goes at once. */
+        private void laserEnd() {
+            laserOn = false;
+            laserDown = false;
+            laserCount = 0;
+        }
+
+        /** Draws the laser (its trail's old part dropped, the head kept while down); true while it shows. */
+        private boolean drawLaser(Canvas canvas) {
+            double now = SystemClock.uptimeMillis() / 1000.0;
+            int from = 0;
+            while (from < laserCount && (now - laserPts[from * 3 + 2]) * 1000.0 >= laserMs && !(laserDown && from == laserCount - 1)) from++;
+            if (from > 0) {
+                System.arraycopy(laserPts, from * 3, laserPts, 0, (laserCount - from) * 3);
+                laserCount -= from;
+            }
+            if (laserCount == 0) return laserDown;
+            int saved = canvas.save();
+            canvas.clipRect(laserClip);
+            if (laserCount > 1) {
+                laserPath.rewind();
+                laserPath.moveTo((float) laserPts[0], (float) laserPts[1]);
+                for (int i = 1; i < laserCount; i++) laserPath.lineTo((float) laserPts[i * 3], (float) laserPts[i * 3 + 1]);
+                laserPaint.setStyle(Paint.Style.STROKE);
+                laserPaint.setStrokeWidth(laserWidth);
+                laserPaint.setStrokeCap(Paint.Cap.ROUND);
+                laserPaint.setStrokeJoin(Paint.Join.ROUND);
+                laserPaint.setColor(laserTrailColor);
+                canvas.drawPath(laserPath, laserPaint);
+            }
+            if (laserDown) {
+                float hx = (float) laserPts[(laserCount - 1) * 3], hy = (float) laserPts[(laserCount - 1) * 3 + 1];
+                laserPaint.setStyle(Paint.Style.FILL);
+                laserPaint.setColor(laserHaloColor);
+                canvas.drawCircle(hx, hy, laserHaloR, laserPaint);
+                laserPaint.setColor(laserDotColor);
+                canvas.drawCircle(hx, hy, laserDotR, laserPaint);
+            }
+            canvas.restoreToCount(saved);
+            return true;
         }
 
         /**
@@ -301,6 +423,7 @@ public class OpenNoteInkPlugin extends Plugin {
                 liveApply();
                 invalidate();
             }
+            if (laserOn) invalidate();
         }
 
         /**
@@ -424,6 +547,10 @@ public class OpenNoteInkPlugin extends Plugin {
                     generation++;
                     clear();
                     currentId = 0;
+                    break;
+                case "L":
+                    if (f.length >= 31 && "1".equals(f[1])) laserBegin(f);
+                    else laserEnd();
                     break;
                 default:
                     return;
@@ -663,6 +790,18 @@ public class OpenNoteInkPlugin extends Plugin {
 
         @Override
         protected void onDraw(Canvas canvas) {
+            drawInk(canvas);
+            // The laser above the ink, in the WebView's px; drawn again each frame while it shows.
+            webView.getLocationInWindow(wvLoc);
+            getLocationInWindow(myLoc);
+            canvas.save();
+            canvas.translate(wvLoc[0] - myLoc[0], wvLoc[1] - myLoc[1]);
+            boolean laserShows = drawLaser(canvas);
+            canvas.restore();
+            if (laserShows) postInvalidateOnAnimation();
+        }
+
+        private void drawInk(Canvas canvas) {
             if (!active && retired.isEmpty()) return;
             webView.getLocationInWindow(wvLoc);
             getLocationInWindow(myLoc);
@@ -753,6 +892,7 @@ public class OpenNoteInkPlugin extends Plugin {
                 .append(String.format(Locale.ROOT, "%.5f", SystemClock.uptimeMillis() / 1000.0)).append(",[");
         InkOverlay ink = overlay;
         if (phase == 0 && ink != null) ink.pencilBegan();
+        if (phase >= 2 && ink != null) ink.pencilLifting();
         int n = ev.getHistorySize();
         for (int h = 0; h <= n; h++) {
             boolean cur = h == n;

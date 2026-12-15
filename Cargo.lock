@@ -1865,6 +1865,7 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "canvas",
+ "hayro",
  "image",
  "ink",
  "jni",
@@ -1879,6 +1880,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "shapes",
+ "store",
  "text",
  "tokio",
  "ui",

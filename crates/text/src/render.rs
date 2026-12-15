@@ -10,6 +10,7 @@
 //! thickness above it (rounded down: one font at one size was a row off). Glyphs rasterised by
 //! swash (cosmic-text's SwashCache), shapes by zeno.
 
+use crate::cursor::placed_para;
 use crate::{fonts, lay_out_full, parse_color, BoxText, DrawPara, STRIKE, UNDERLINE};
 use cosmic_text::{Color, LayoutGlyph, SwashCache, SwashContent};
 use zeno::{Fill, Mask, Stroke, Style};
@@ -186,63 +187,42 @@ pub fn render(b: &BoxText, scale: f32, origin: (f32, f32)) -> Rendered {
     let lu = |px: f32| (px * 64.0).floor() / 64.0;
     let mut cache = SwashCache::new();
     for d in &draws {
-        let check = d.list.as_deref() == Some("check");
-        let opacity = if check && d.checked { 0.55 } else { 1.0 };
-        let level_ind = d.pad - match d.list.as_deref() {
-            None => 0.0,
-            _ if d.inline > 0.0 => 0.0,
-            Some("bullet") => 1.25 * em,
-            Some(_) => 1.7 * em,
-        };
-        let para_top = pady + d.top;
-        let mut y = para_top + if check { lu(0.18 * em) } else { 0.0 };
-        let room = b.width - d.pad;
-        let align_off = |content: f32| match d.align.as_deref() {
-            Some("center") => (room - content) / 2.0,
-            Some("right") => room - content,
-            _ => 0.0,
-        };
-        let inline_box = d.inline - 0.45 * em;
+        let pp = placed_para(b, d);
+        let opacity = pp.opacity;
         // A marker beside the text (absolutely placed: the paragraph's own first line box).
         if d.list.is_some() && d.inline == 0.0 {
-            if check {
-                let top = para_top + 0.18 * em + (b.line_height * em - 1.1 * em) / 2.0;
-                checkbox(&mut cv, padx + level_ind + 0.15 * em, top, em, d.checked, scale, origin, ink, opacity);
+            if let Some([cx, top, _, _]) = pp.checkbox_visual {
+                checkbox(&mut cv, cx, top, em, d.checked, scale, origin, ink, opacity);
             } else {
                 let w = if d.list.as_deref() == Some("bullet") { em } else { 1.4 * em };
-                marker(&mut cv, &mut cache, d, padx + level_ind, w, y + d.strut.0, scale, origin, ink, opacity);
+                marker(&mut cv, &mut cache, d, padx + pp.level_ind, w, pp.para_top + d.strut.0, scale, origin, ink, opacity);
             }
         }
         // A marker alone on the line above the text.
-        if let Some((up, down)) = d.marker_alone {
-            let x = padx + d.pad + align_off(inline_box);
-            if check {
-                checkbox(&mut cv, x, y + up - 0.9 * em, em, d.checked, scale, origin, ink, opacity);
+        if let Some((up, _down)) = d.marker_alone {
+            let x = padx + d.pad + pp.align_off_inline;
+            let base_y = pp.para_top + if pp.check { lu(0.18 * em) } else { 0.0 };
+            if let Some([cx, cy, _, _]) = pp.checkbox_visual {
+                checkbox(&mut cv, cx, cy, em, d.checked, scale, origin, ink, opacity);
             } else {
-                marker(&mut cv, &mut cache, d, x, inline_box, y + up, scale, origin, ink, opacity);
+                marker(&mut cv, &mut cache, d, x, pp.inline_box, base_y + up, scale, origin, ink, opacity);
             }
-            y += up + down;
         }
-        for (k, line) in d.lines.iter().enumerate() {
-            let baseline = y + line.up;
-            let with_marker = k == 0 && d.inline > 0.0 && d.marker_alone.is_none();
-            let content = line.width + if with_marker { d.inline } else { 0.0 };
-            let x = padx + d.pad + align_off(content);
-            if with_marker {
-                if check {
-                    checkbox(&mut cv, x, baseline - 0.9 * em, em, d.checked, scale, origin, ink, opacity);
+        for (k, pl) in pp.lines.iter().enumerate() {
+            if pl.with_inline_marker && k == 0 {
+                if let Some([cx, cy, _, _]) = pp.checkbox_visual {
+                    checkbox(&mut cv, cx, cy, em, d.checked, scale, origin, ink, opacity);
                 } else {
-                    marker(&mut cv, &mut cache, d, x, inline_box, baseline, scale, origin, ink, opacity);
+                    let mx = pl.content_x - d.inline;
+                    marker(&mut cv, &mut cache, d, mx, pp.inline_box, pl.baseline, scale, origin, ink, opacity);
                 }
             }
-            let tx = x + if with_marker { d.inline } else { 0.0 } - line.x0;
-            let gl: Vec<&LayoutGlyph> = d.glyphs.iter().filter(|g| g.start >= line.start && g.start < line.end).collect();
-            glyphs(&mut cv, &mut cache, &gl, tx, baseline, scale, origin, ink, opacity);
+            let gl: Vec<&LayoutGlyph> = d.glyphs.iter().filter(|g| g.start >= pl.start && g.start < pl.end).collect();
+            glyphs(&mut cv, &mut cache, &gl, pl.tx, pl.baseline, scale, origin, ink, opacity);
             // A ticked checkbox's item is struck through (RICH_TEXT_CSS); a rule runs on over the
             // spaces a wrapped line ends with, as WebKit draws it.
-            let gl_all: Vec<&LayoutGlyph> = d.glyphs.iter().filter(|g| g.start >= line.start && g.start < line.next).collect();
-            decorate(&mut cv, &gl_all, tx, baseline, scale, origin, ink, opacity, check && d.checked);
-            y += line.up + line.down;
+            let gl_all: Vec<&LayoutGlyph> = d.glyphs.iter().filter(|g| g.start >= pl.start && g.start < pl.next).collect();
+            decorate(&mut cv, &gl_all, pl.tx, pl.baseline, scale, origin, ink, opacity, pp.check && d.checked);
         }
     }
     // Straight RGBA out.

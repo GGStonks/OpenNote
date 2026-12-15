@@ -20,6 +20,9 @@
 
 pub mod canvas_service;
 pub mod document_service;
+pub mod editor_service;
+pub mod math_service;
+pub mod store_service;
 #[cfg(any(target_os = "ios", target_os = "macos"))]
 pub use canvas_service::opennote_canvas_attach_layer;
 pub use canvas_service::{
@@ -27,11 +30,16 @@ pub use canvas_service::{
 };
 pub mod live;
 pub mod ota_service;
+pub mod pdf_service;
 pub mod remote_service;
 pub mod viewport_service;
 pub use ota_service::{
     opennote_ota_active_version, opennote_ota_boot_root, opennote_ota_clear, opennote_ota_confirm,
     opennote_ota_free, opennote_ota_install_zip, opennote_ota_mark_booting,
+};
+pub use store_service::{
+    opennote_store_free, opennote_store_list_notes, opennote_store_open,
+    opennote_store_open_note_in_canvas, opennote_store_save_active,
 };
 
 use ink::stroke_geometry;
@@ -157,13 +165,46 @@ pub fn call(method: &str, meta: &str, data: &[u8]) -> Result<(String, Vec<u8>), 
         "documentTransformCheck" => document_service::document_transform_check(meta),
         "documentSnapCheck" => document_service::document_snap_check(meta),
         "documentDrawCheck" => document_service::document_draw_check(meta),
+        "documentDraw" => document_service::document_draw(meta),
+        "documentSnap" => document_service::document_snap(meta),
+        "documentPen" => document_service::document_pen(meta),
+        "documentHandle" => document_service::document_handle(meta),
         "fontCensus" => font_census(meta),
+        "pdfRegister" => pdf_service::pdf_register(meta, data),
+        "pdfPicture" => pdf_service::pdf_picture(meta),
+        "pdfForget" => pdf_service::pdf_forget(meta),
+        "mathPicture" => math_service::math_picture(meta),
+        "editorConfig" => editor_service::editor_config(meta),
+        "editorTouch" => editor_service::editor_touch(meta),
+        "editorKey" => editor_service::editor_key(meta),
+        "editorUndo" => editor_service::editor_undo(meta),
+        "editorRedo" => editor_service::editor_redo(meta),
+        "editorState" => editor_service::editor_state(meta),
+        "storeOpen" => store_service::store_open(meta),
+        "storeListNotes" => store_service::store_list_notes(meta),
+        "storeGetNote" => store_service::store_get_note(meta),
+        "storeSaveNote" => store_service::store_save_note(meta),
+        "storeDeleteNote" => store_service::store_delete_note(meta),
+        "storeSaveFolders" => store_service::store_save_folders(meta),
+        "storeSaveTags" => store_service::store_save_tags(meta),
+        "storePutFile" => store_service::store_put_file(meta, data),
+        "storeGetFile" => store_service::store_get_file(meta),
+        "storeOpenNoteInCanvas" => store_service::store_open_note_in_canvas(meta),
+        "storeSaveActive" => store_service::store_save_active(meta),
         #[cfg(feature = "text")]
         "textLayout" => text_layout(meta),
         #[cfg(feature = "text")]
         "textRender" => text_render(meta),
         #[cfg(feature = "text")]
         "textPicture" => text_picture(meta),
+        #[cfg(feature = "text")]
+        "textCheck" => text_check(meta),
+        #[cfg(feature = "text")]
+        "textHit" => text_hit(meta),
+        #[cfg(feature = "text")]
+        "textCaret" => text_caret(meta),
+        #[cfg(feature = "text")]
+        "textEdit" => text_edit(meta),
         "documentSelect" => document_service::document_select(meta),
         "selectInRect" => select_in_rect(meta),
         "selectInLasso" => select_in_lasso(meta),
@@ -357,7 +398,19 @@ fn font_census(_meta: &str) -> Result<(String, Vec<u8>), String> {
         })
         .filter(|v| v["readable"] == json!(true))
         .collect();
-    Ok((json!({ "dirs": list, "ms": (clock_ms() - t0).round() }).to_string(), Vec::new()))
+    // How the page's font stacks resolve in the text engine's database (its own fonts loaded).
+    #[cfg(feature = "text")]
+    let resolved: serde_json::Map<String, Value> = serde_json::from_str::<Value>(_meta)
+        .ok()
+        .and_then(|m| m.get("stacks").and_then(|s| s.as_array()).cloned())
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|s| s.as_str())
+        .map(|s| (s.to_string(), json!(text::resolve_family(s))))
+        .collect();
+    #[cfg(not(feature = "text"))]
+    let resolved = serde_json::Map::new();
+    Ok((json!({ "dirs": list, "resolved": resolved, "ms": (clock_ms() - t0).round() }).to_string(), Vec::new()))
 }
 
 /// `textRender` (feature `text`, the bench): one box drawn by crates/text at `scale` device px per
@@ -385,9 +438,9 @@ fn text_render(meta: &str) -> Result<(String, Vec<u8>), String> {
 /// `text` feature: the page asks before handing Rust its text boxes).
 fn info() -> String {
     #[allow(unused_mut)]
-    let mut methods = vec!["info", "geometry", "liveReplay", "renderThumbnail", "canvasRender", "canvasScene", "canvasSceneBin", "canvasFrame", "canvasSelection", "canvasOverlay", "canvasImage", "canvasImageStatus", "canvasStats", "canvasForget", "canvasBudget", "viewportLayout", "viewportSet", "viewportCamera", "viewportTouch", "viewportPen", "viewportShown", "viewportTrace", "documentPage", "documentNote", "documentChange", "documentSelect", "documentStatus", "documentEraseCheck", "documentErase", "documentTransform", "documentTransformCheck", "documentSnapCheck", "documentDrawCheck", "fontCensus", "selectInRect", "selectInLasso", "selectionBounds", "transformPageItems", "shapeHandles", "moveShapeHandle", "snapStroke", "uiThemeTokens", "uiLayoutCompute", "uiFormatPill"];
+    let mut methods = vec!["info", "geometry", "liveReplay", "renderThumbnail", "canvasRender", "canvasScene", "canvasSceneBin", "canvasFrame", "canvasSelection", "canvasOverlay", "canvasImage", "canvasImageStatus", "canvasStats", "canvasForget", "canvasBudget", "viewportLayout", "viewportSet", "viewportCamera", "viewportTouch", "viewportPen", "viewportShown", "viewportTrace", "documentPage", "documentNote", "documentChange", "documentSelect", "documentStatus", "documentEraseCheck", "documentErase", "documentTransform", "documentTransformCheck", "documentSnapCheck", "documentDrawCheck", "documentDraw", "documentSnap", "documentPen", "documentHandle", "fontCensus", "pdfRegister", "pdfPicture", "pdfForget", "mathPicture", "editorConfig", "editorTouch", "editorKey", "editorUndo", "editorRedo", "editorState", "storeOpen", "storeListNotes", "storeGetNote", "storeSaveNote", "storeDeleteNote", "storeSaveFolders", "storeSaveTags", "storePutFile", "storeGetFile", "storeOpenNoteInCanvas", "storeSaveActive", "selectInRect", "selectInLasso", "selectionBounds", "transformPageItems", "shapeHandles", "moveShapeHandle", "snapStroke", "uiThemeTokens", "uiLayoutCompute", "uiFormatPill"];
     #[cfg(feature = "text")]
-    methods.push("textPicture");
+    methods.extend(["textPicture", "textCheck", "textHit", "textCaret", "textEdit"]);
     json!({ "version": VERSION, "methods": methods }).to_string()
 }
 
@@ -399,9 +452,51 @@ fn info() -> String {
 /// in, the CSS stacks of the typefaces it uses (TEXT_FONTS). Replies `{ ok, height }` (the
 /// box's height as laid out, page px), `{ ok: false }` when the copy lacks it.
 #[cfg(feature = "text")]
+pub(crate) fn insert_text_picture(
+    key: u64,
+    t: &model::TextBlock,
+    ink: &str,
+    bx: [f64; 4],
+    fonts: &std::collections::HashMap<String, String>,
+) -> Result<f32, String> {
+    use std::hash::{Hash, Hasher};
+    let b = box_text(t, ink, fonts);
+    let [x, y, w, h] = bx;
+    if !(w >= 1.0 && h >= 1.0 && w.is_finite() && h.is_finite()) {
+        return Err(format!("textPicture: a box of {w} x {h}"));
+    }
+    let height = text::lay_out(&b).height + 2.0 * b.padding.map_or(0.0, |p| p[1]);
+    let hash = {
+        let mut hs = std::collections::hash_map::DefaultHasher::new();
+        ("textPicture", serde_json::to_string(&t).unwrap_or_default(), ink, bx.map(f64::to_bits), serde_json::to_string(&b.family).unwrap_or_default()).hash(&mut hs);
+        hs.finish()
+    };
+    let at = ((t.x - x) as f32, (t.y - y) as f32);
+    let (wu, hu) = (w.ceil() as u32, h.ceil() as u32);
+    let draw = canvas::picture::Drawer(std::sync::Arc::new(move |size: canvas::picture::Size| {
+        let scale = size.w as f32 / wu as f32;
+        let img = text::render(&b, scale, (at.0 * scale, at.1 * scale));
+        let mut rgba = vec![0u8; (size.w * size.h * 4) as usize];
+        for row in 0..img.height.min(size.h) {
+            for col in 0..img.width.min(size.w) {
+                let i = ((row * img.width + col) * 4) as usize;
+                let o = ((row * size.w + col) * 4) as usize;
+                let a = u16::from(img.rgba[i + 3]);
+                for c in 0..3 {
+                    rgba[o + c] = ((u16::from(img.rgba[i + c]) * a + 127) / 255) as u8;
+                }
+                rgba[o + 3] = a as u8;
+            }
+        }
+        Ok(canvas::picture::Level { w: size.w, h: size.h, rgba })
+    }));
+    canvas_service::library().insert_drawn(key, wu, hu, hash, draw);
+    Ok(height)
+}
+
+#[cfg(feature = "text")]
 fn text_picture(meta: &str) -> Result<(String, Vec<u8>), String> {
     use std::collections::HashMap;
-    use std::hash::{Hash, Hasher};
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct Req {
@@ -418,38 +513,7 @@ fn text_picture(meta: &str) -> Result<(String, Vec<u8>), String> {
     let Some(t) = document_service::text_block(&r.page_id, &r.id) else {
         return Ok((json!({ "ok": false }).to_string(), Vec::new()));
     };
-    let b = box_text(&t, &r.ink, &r.fonts);
-    let [x, y, w, h] = r.bx;
-    if !(w >= 1.0 && h >= 1.0 && w.is_finite() && h.is_finite()) {
-        return Err(format!("textPicture: a box of {w} x {h}"));
-    }
-    let height = text::lay_out(&b).height + 2.0 * b.padding.map_or(0.0, |p| p[1]);
-    let hash = {
-        let mut hs = std::collections::hash_map::DefaultHasher::new();
-        ("textPicture", serde_json::to_string(&t).unwrap_or_default(), &r.ink, r.bx.map(f64::to_bits), serde_json::to_string(&b.family).unwrap_or_default()).hash(&mut hs);
-        hs.finish()
-    };
-    let at = ((t.x - x) as f32, (t.y - y) as f32);
-    let (wu, hu) = (w.ceil() as u32, h.ceil() as u32);
-    let draw = canvas::picture::Drawer(std::sync::Arc::new(move |size: canvas::picture::Size| {
-        let scale = size.w as f32 / wu as f32;
-        let img = text::render(&b, scale, (at.0 * scale, at.1 * scale));
-        // Into the picture's size, premultiplied (the box's corner already where it lies in it).
-        let mut rgba = vec![0u8; (size.w * size.h * 4) as usize];
-        for row in 0..img.height.min(size.h) {
-            for col in 0..img.width.min(size.w) {
-                let i = ((row * img.width + col) * 4) as usize;
-                let o = ((row * size.w + col) * 4) as usize;
-                let a = u16::from(img.rgba[i + 3]);
-                for c in 0..3 {
-                    rgba[o + c] = ((u16::from(img.rgba[i + c]) * a + 127) / 255) as u8;
-                }
-                rgba[o + 3] = a as u8;
-            }
-        }
-        Ok(canvas::picture::Level { w: size.w, h: size.h, rgba })
-    }));
-    canvas_service::library().insert_drawn(r.key, wu, hu, hash, draw);
+    let height = insert_text_picture(r.key, &t, &r.ink, r.bx, &r.fonts)?;
     Ok((json!({ "ok": true, "height": height }).to_string(), Vec::new()))
 }
 
@@ -457,7 +521,7 @@ fn text_picture(meta: &str) -> Result<(String, Vec<u8>), String> {
 /// `textCss`): the stacks of its typefaces resolved in the font database, lines wrapping inside
 /// its padding, 1.35 its line height unless its own, its ink in `ink`.
 #[cfg(feature = "text")]
-fn box_text(t: &model::TextBlock, ink: &str, fonts: &std::collections::HashMap<String, String>) -> text::BoxText {
+pub(crate) fn box_text(t: &model::TextBlock, ink: &str, fonts: &std::collections::HashMap<String, String>) -> text::BoxText {
     let family = |id: Option<&str>| text::resolve_family(fonts.get(id.unwrap_or("sans")).map_or("sans-serif", String::as_str));
     let padding = t.padding.map(|p| [p[0] as f32, p[1] as f32]);
     text::BoxText {
@@ -504,6 +568,220 @@ fn box_text(t: &model::TextBlock, ink: &str, fonts: &std::collections::HashMap<S
         underline: t.underline == Some(true),
         strike: t.strike == Some(true),
     }
+}
+
+/// `textCheck` (feature `text`; docs/native-editor.md S3 step 3): a text box of Rust's copy laid
+/// out by crates/text with the device's fonts, against where WebKit started its lines (the page
+/// measures its own element). Meta `{ pageId, id, fonts, lines }` (`lines`: per paragraph, each
+/// line's first character as a UTF-16 offset); replies `{ same, rust, font }`, or `{ held: false }`
+/// when the copy lacks the box.
+#[cfg(feature = "text")]
+fn text_check(meta: &str) -> Result<(String, Vec<u8>), String> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Req {
+        page_id: String,
+        id: String,
+        #[serde(default)]
+        fonts: std::collections::HashMap<String, String>,
+        lines: Vec<Vec<usize>>,
+    }
+    let r: Req = serde_json::from_str(meta).map_err(|e| format!("textCheck request: {e}"))?;
+    let Some(t) = document_service::text_block(&r.page_id, &r.id) else {
+        return Ok((json!({ "held": false }).to_string(), Vec::new()));
+    };
+    let laid = text::lay_out(&box_text(&t, "#000", &r.fonts));
+    Ok((json!({ "same": laid.lines == r.lines, "rust": laid.lines, "font": laid.font }).to_string(), Vec::new()))
+}
+
+#[cfg(feature = "text")]
+fn box_local_coords(t: &model::TextBlock, b: &text::BoxText, x_page: f32, y_page: f32) -> (f32, f32) {
+    let rot = t.rotation.unwrap_or(0.0) as f32;
+    let lx = x_page - t.x as f32;
+    let ly = y_page - t.y as f32;
+    if rot.abs() < 1e-4 {
+        return (lx, ly);
+    }
+    let [_, pady] = b.padding.unwrap_or([0.0, 0.0]);
+    let h = t.height.unwrap_or_else(|| f64::from(text::lay_out(b).height + 2.0 * pady)) as f32;
+    let cx = t.width as f32 * 0.5;
+    let cy = h * 0.5;
+    let rad = -rot.to_radians();
+    let (s, c) = rad.sin_cos();
+    let dx = lx - cx;
+    let dy = ly - cy;
+    (cx + dx * c - dy * s, cy + dx * s + dy * c)
+}
+
+/// `textHit` (feature `text`; docs/native-editor.md S3 step 5): hit-tests a text box of Rust's
+/// copy at page coordinates `(x, y)` (inverse-rotating around the box centre when rotated).
+/// Meta `{ pageId, id, x, y, fonts }`; replies `{ ok, held, offset, para, line, trailing, checkboxPara }`.
+#[cfg(feature = "text")]
+fn text_hit(meta: &str) -> Result<(String, Vec<u8>), String> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Req {
+        page_id: String,
+        id: String,
+        x: f32,
+        y: f32,
+        #[serde(default)]
+        fonts: std::collections::HashMap<String, String>,
+    }
+    let r: Req = serde_json::from_str(meta).map_err(|e| format!("textHit request: {e}"))?;
+    let Some(t) = document_service::text_block(&r.page_id, &r.id) else {
+        return Ok((json!({ "ok": false, "held": false }).to_string(), Vec::new()));
+    };
+    let b = box_text(&t, "#000", &r.fonts);
+    let (lx, ly) = box_local_coords(&t, &b, r.x, r.y);
+    let hit = text::hit_test(&b, lx, ly);
+    Ok((
+        json!({
+            "ok": true,
+            "held": true,
+            "offset": hit.offset,
+            "para": hit.para,
+            "line": hit.line,
+            "trailing": hit.trailing,
+            "checkboxPara": hit.checkbox_para
+        })
+        .to_string(),
+        Vec::new(),
+    ))
+}
+
+/// `textCaret` (feature `text`; docs/native-editor.md S3 step 5): computes box-local CSS caret and
+/// selection highlight rectangles for a text box of Rust's copy.
+/// Meta `{ pageId, id, offset, start?, end?, fonts }`.
+#[cfg(feature = "text")]
+fn text_caret(meta: &str) -> Result<(String, Vec<u8>), String> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Req {
+        page_id: String,
+        id: String,
+        offset: usize,
+        start: Option<usize>,
+        end: Option<usize>,
+        #[serde(default)]
+        fonts: std::collections::HashMap<String, String>,
+    }
+    let r: Req = serde_json::from_str(meta).map_err(|e| format!("textCaret request: {e}"))?;
+    let Some(t) = document_service::text_block(&r.page_id, &r.id) else {
+        return Ok((json!({ "ok": false, "held": false }).to_string(), Vec::new()));
+    };
+    let b = box_text(&t, "#000", &r.fonts);
+    let caret = text::caret_rect(&b, r.offset);
+    let rects = match (r.start, r.end) {
+        (Some(s), Some(e)) => text::selection_rects(&b, s, e),
+        _ => Vec::new(),
+    };
+    Ok((json!({ "ok": true, "held": true, "caret": caret, "rects": rects }).to_string(), Vec::new()))
+}
+
+/// `textEdit` (feature `text`; docs/native-editor.md S3 step 5): applies a rich-text range edit,
+/// caret movement, or checkbox toggle on Rust's copy of a text box and returns canonical updated
+/// `{ text, spans, paras, caret, goalX, rects, height }` for commit via `documentChange`.
+#[cfg(feature = "text")]
+fn text_edit(meta: &str) -> Result<(String, Vec<u8>), String> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Req {
+        page_id: String,
+        id: String,
+        start: usize,
+        end: usize,
+        #[serde(default)]
+        insert: Option<String>,
+        #[serde(default)]
+        move_dir: Option<text::MoveDir>,
+        #[serde(default)]
+        goal_x: Option<f32>,
+        #[serde(default)]
+        toggle_check: Option<usize>,
+        #[serde(default)]
+        fonts: std::collections::HashMap<String, String>,
+    }
+    let r: Req = serde_json::from_str(meta).map_err(|e| format!("textEdit request: {e}"))?;
+    let Some(t) = document_service::text_block(&r.page_id, &r.id) else {
+        return Ok((json!({ "ok": false, "held": false }).to_string(), Vec::new()));
+    };
+    // Preserve raw font IDs (e.g. "sans", "serif", "mono") across span adjustment, then shape with resolved stacks.
+    let mut raw_box = box_text(&t, "#000", &r.fonts);
+    for (sp, orig) in raw_box.spans.iter_mut().zip(t.spans.iter().flatten()) {
+        sp.family = orig.font.clone();
+    }
+    let mut caret = r.start;
+    let mut goal_x = r.goal_x;
+    if let Some(p_idx) = r.toggle_check {
+        let _ = text::toggle_checkbox(&mut raw_box, p_idx);
+    }
+    if let Some(ins) = &r.insert {
+        caret = text::replace_range(&mut raw_box, r.start, r.end, ins);
+        goal_x = None;
+    }
+    let mut shaped = raw_box.clone();
+    shaped.spans = raw_box
+        .spans
+        .iter()
+        .map(|sp| text::SpanStyle {
+            family: sp.family.as_deref().map(|f| text::resolve_family(r.fonts.get(f).map_or("sans-serif", String::as_str))),
+            ..sp.clone()
+        })
+        .collect();
+    if let Some(dir) = r.move_dir {
+        let (next_c, next_gx) = text::move_caret(&shaped, caret, dir, goal_x);
+        caret = next_c;
+        goal_x = next_gx;
+    }
+    let laid = text::lay_out(&shaped);
+    let height = laid.height + 2.0 * shaped.padding.map_or(0.0, |p| p[1]);
+    let caret_rect = text::caret_rect(&shaped, caret);
+    let spans: Vec<Value> = raw_box
+        .spans
+        .iter()
+        .map(|sp| {
+            json!({
+                "start": sp.start,
+                "end": sp.end,
+                "bold": sp.bold,
+                "italic": sp.italic,
+                "size": sp.size,
+                "font": sp.family,
+                "color": sp.color,
+                "underline": sp.underline,
+                "strike": sp.strike,
+            })
+        })
+        .collect();
+    let paras: Vec<Value> = raw_box
+        .paras
+        .iter()
+        .map(|p| {
+            json!({
+                "list": p.list,
+                "level": p.level,
+                "checked": p.checked,
+                "num": p.num,
+                "align": p.align,
+            })
+        })
+        .collect();
+    Ok((
+        json!({
+            "ok": true,
+            "held": true,
+            "text": raw_box.text,
+            "spans": spans,
+            "paras": paras,
+            "caret": caret,
+            "goalX": goal_x,
+            "caretRect": caret_rect,
+            "height": height,
+        })
+        .to_string(),
+        Vec::new(),
+    ))
 }
 
 /// `textLayout` (feature `text`, the bench's stand-in shell): where each box's lines start, laid
@@ -1039,6 +1317,38 @@ pub unsafe extern "C" fn opennote_live_free(h: *mut LiveHandle) {
     }
 }
 
+/// The laser the shell draws from its own pen samples (the page's `L` message): one sample (x, y
+/// as the shell sends them to the page, client px), `params` (6) the page's left, top, w, rw, h, rh
+/// for the gesture; `on` while the pen is down. Mirrored to the cast as the page's `mirrorLaser`
+/// was (remote_service `laser_from_shell`); the sample's page point written to `out` (2 f64, may
+/// be null). False on a bad call.
+///
+/// # Safety
+/// `params` must be valid for `n` f64; `out`, when not null, writable for 2 f64.
+#[no_mangle]
+pub unsafe extern "C" fn opennote_laser(
+    params: *const f64,
+    n: usize,
+    x: f64,
+    y: f64,
+    on: bool,
+    out: *mut f64,
+) -> bool {
+    if params.is_null() || n < 6 {
+        return false;
+    }
+    let v = std::slice::from_raw_parts(params, 6);
+    let p = [v[0], v[1], v[2], v[3], v[4], v[5]];
+    let Ok((px, py)) = catch_unwind(|| remote_service::laser_from_shell(&p, x, y, on)) else {
+        return false;
+    };
+    if !out.is_null() {
+        *out = px;
+        *out.add(1) = py;
+    }
+    true
+}
+
 /// The shells' crash file (iOS ONInstallCrashCapture, Android OpenNoteCrashCapture): a Rust panic is appended there with its
 /// thread, message, place and backtrace, before it unwinds or aborts, and the next start puts it
 /// in the crash report. Panics `catch_unwind` stops are written too.
@@ -1077,6 +1387,84 @@ pub unsafe extern "C" fn opennote_set_crash_file(path: *const std::os::raw::c_ch
         }
         prev(info);
     }));
+}
+
+// Pure-Rust canvas editor C ABI (iOS/macOS shells drive tools directly with zero JS).
+
+/// Updates the active tool configuration (`EditorConfig` JSON).
+///
+/// # Safety
+/// `json_ptr` must be a valid NUL-terminated UTF-8 C string.
+#[no_mangle]
+pub unsafe extern "C" fn opennote_editor_config(json_ptr: *const std::os::raw::c_char) -> bool {
+    if json_ptr.is_null() {
+        return false;
+    }
+    let Ok(s) = std::ffi::CStr::from_ptr(json_ptr).to_str() else {
+        return false;
+    };
+    catch_unwind(AssertUnwindSafe(|| editor_service::editor_config(s).is_ok()))
+        .unwrap_or(false)
+}
+
+/// Sends a pointer/stylus event (`phase`: 0 down, 1 move, 2 up, 3 cancel) directly into Rust's
+/// editor loop. Returns `-1` on error, or `1` when handled (`0` when pass-through).
+///
+/// # Safety
+/// No raw buffers required; safe to call from shell UI threads.
+#[no_mangle]
+pub unsafe extern "C" fn opennote_editor_touch(
+    phase: i32,
+    x: f64,
+    y: f64,
+    force: f64,
+    t_ms: f64,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        editor_service::editor_touch_raw(phase, x, y, force, t_ms, true)
+    }))
+    .unwrap_or(-1)
+}
+
+/// Applies keyboard / text editing action (`insert`, `backspace`, `delete`, `moveDir`) directly.
+///
+/// # Safety
+/// `json_ptr` must be a valid NUL-terminated UTF-8 C string.
+#[no_mangle]
+pub unsafe extern "C" fn opennote_editor_key(json_ptr: *const std::os::raw::c_char) -> bool {
+    if json_ptr.is_null() {
+        return false;
+    }
+    let Ok(s) = std::ffi::CStr::from_ptr(json_ptr).to_str() else {
+        return false;
+    };
+    catch_unwind(AssertUnwindSafe(|| editor_service::editor_key(s).is_ok())).unwrap_or(false)
+}
+
+/// Undoes the last native editor mutation (`opennote_editor_undo`).
+#[no_mangle]
+pub extern "C" fn opennote_editor_undo() -> bool {
+    catch_unwind(AssertUnwindSafe(|| {
+        editor_service::editor_undo("{}")
+            .ok()
+            .and_then(|(s, _)| serde_json::from_str::<Value>(&s).ok())
+            .and_then(|v| v["ok"].as_bool())
+            .unwrap_or(false)
+    }))
+    .unwrap_or(false)
+}
+
+/// Redoes the last undone native editor mutation (`opennote_editor_redo`).
+#[no_mangle]
+pub extern "C" fn opennote_editor_redo() -> bool {
+    catch_unwind(AssertUnwindSafe(|| {
+        editor_service::editor_redo("{}")
+            .ok()
+            .and_then(|(s, _)| serde_json::from_str::<Value>(&s).ok())
+            .and_then(|v| v["ok"].as_bool())
+            .unwrap_or(false)
+    }))
+    .unwrap_or(false)
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -1186,6 +1574,138 @@ mod android {
         h: jlong,
     ) {
         unsafe { super::opennote_live_free(h as *mut super::LiveHandle) }
+    }
+
+    /// The laser drawn by InkOverlay from its own stylus samples (opennote_laser): `params` the
+    /// page's left, top, w, rw, h, rh; returns the sample's page point [x, y], null on a bad call.
+    #[no_mangle]
+    pub extern "system" fn Java_com_opennote_app_OpenNoteRustPlugin_laser<'l>(
+        env: JNIEnv<'l>,
+        _class: JClass<'l>,
+        params: JDoubleArray<'l>,
+        x: jdouble,
+        y: jdouble,
+        on: jboolean,
+    ) -> jdoubleArray {
+        let mut p = [0.0; 6];
+        if env.get_array_length(&params).unwrap_or(0) < 6
+            || env.get_double_array_region(&params, 0, &mut p).is_err()
+        {
+            return std::ptr::null_mut();
+        }
+        let mut out = [0.0; 2];
+        if !unsafe { super::opennote_laser(p.as_ptr(), 6, x, y, on != JNI_FALSE, out.as_mut_ptr()) } {
+            return std::ptr::null_mut();
+        }
+        let Ok(arr) = env.new_double_array(2) else {
+            return std::ptr::null_mut();
+        };
+        if env.set_double_array_region(&arr, 0, &out).is_err() {
+            return std::ptr::null_mut();
+        }
+        arr.into_raw()
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_com_opennote_app_OpenNoteRustPlugin_editorConfig<'l>(
+        mut env: JNIEnv<'l>,
+        _class: JClass<'l>,
+        json: JString<'l>,
+    ) -> jboolean {
+        let s: String = env.get_string(&json).map(Into::into).unwrap_or_default();
+        if super::editor_service::editor_config(&s).is_ok() { JNI_TRUE } else { JNI_FALSE }
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_com_opennote_app_OpenNoteRustPlugin_editorTouch<'l>(
+        _env: JNIEnv<'l>,
+        _class: JClass<'l>,
+        phase: jni::sys::jint,
+        x: jdouble,
+        y: jdouble,
+        force: jdouble,
+        t_ms: jdouble,
+    ) -> jni::sys::jint {
+        unsafe { super::opennote_editor_touch(phase, x, y, force, t_ms) }
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_com_opennote_app_OpenNoteRustPlugin_editorKey<'l>(
+        mut env: JNIEnv<'l>,
+        _class: JClass<'l>,
+        json: JString<'l>,
+    ) -> jboolean {
+        let s: String = env.get_string(&json).map(Into::into).unwrap_or_default();
+        if super::editor_service::editor_key(&s).is_ok() { JNI_TRUE } else { JNI_FALSE }
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_com_opennote_app_OpenNoteRustPlugin_editorUndo<'l>(
+        _env: JNIEnv<'l>,
+        _class: JClass<'l>,
+    ) -> jboolean {
+        if super::opennote_editor_undo() { JNI_TRUE } else { JNI_FALSE }
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_com_opennote_app_OpenNoteRustPlugin_editorRedo<'l>(
+        _env: JNIEnv<'l>,
+        _class: JClass<'l>,
+    ) -> jboolean {
+        if super::opennote_editor_redo() { JNI_TRUE } else { JNI_FALSE }
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_com_opennote_app_OpenNoteRustPlugin_storeOpen<'l>(
+        mut env: JNIEnv<'l>,
+        _class: JClass<'l>,
+        path: JString<'l>,
+    ) -> jboolean {
+        let p: String = env.get_string(&path).map(Into::into).unwrap_or_default();
+        let req = serde_json::json!({ "path": p }).to_string();
+        if super::store_service::store_open(&req).is_ok() { JNI_TRUE } else { JNI_FALSE }
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_com_opennote_app_OpenNoteRustPlugin_storeListNotes<'l>(
+        env: JNIEnv<'l>,
+        _class: JClass<'l>,
+    ) -> jni::sys::jstring {
+        let s = super::store_service::store_list_notes("{}").map(|(m, _)| m).unwrap_or_default();
+        env.new_string(s).map_or(std::ptr::null_mut(), |js| js.into_raw())
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_com_opennote_app_OpenNoteRustPlugin_storeOpenNoteInCanvas<'l>(
+        mut env: JNIEnv<'l>,
+        _class: JClass<'l>,
+        id: JString<'l>,
+        width: jdouble,
+        height: jdouble,
+        dpr: jdouble,
+        dark_desk: jboolean,
+    ) -> jni::sys::jstring {
+        let id: String = env.get_string(&id).map(Into::into).unwrap_or_default();
+        let req = serde_json::json!({
+            "id": id,
+            "width": width,
+            "height": height,
+            "dpr": dpr,
+            "darkDesk": dark_desk != JNI_FALSE
+        })
+        .to_string();
+        let s = super::store_service::store_open_note_in_canvas(&req)
+            .map(|(m, _)| m)
+            .unwrap_or_else(|e| serde_json::json!({ "ok": false, "error": e }).to_string());
+        env.new_string(s).map_or(std::ptr::null_mut(), |js| js.into_raw())
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_com_opennote_app_OpenNoteRustPlugin_storeSaveActive<'l>(
+        _env: JNIEnv<'l>,
+        _class: JClass<'l>,
+    ) -> jboolean {
+        if super::opennote_store_save_active() { JNI_TRUE } else { JNI_FALSE }
     }
 
     #[no_mangle]
@@ -1418,6 +1938,19 @@ mod android {
         _class: JClass<'l>,
     ) -> jboolean {
         if catch_unwind(crate::viewport_service::busy).unwrap_or(false) {
+            JNI_TRUE
+        } else {
+            JNI_FALSE
+        }
+    }
+
+    /// True only when viewport_service has a new camera update pending for the page mirror.
+    #[no_mangle]
+    pub extern "system" fn Java_com_opennote_app_OpenNoteRustPlugin_viewportHasPush<'l>(
+        _env: JNIEnv<'l>,
+        _class: JClass<'l>,
+    ) -> jboolean {
+        if catch_unwind(|| crate::viewport_service::has_push(crate::clock_ms())).unwrap_or(false) {
             JNI_TRUE
         } else {
             JNI_FALSE

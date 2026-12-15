@@ -131,6 +131,41 @@ public class MainActivity extends BridgeActivity {
     private boolean pagePainted;
     private ImageView launchLogo;
     private SurfaceView rustCanvasSurface;
+    private OpenNoteNativeChrome nativeChrome;
+    private boolean nativeEditorActive = false;
+    private int nativePointerId = -1;
+
+    public void setNativeEditorMode(boolean active, String noteId) {
+        WebView web = getBridge() != null ? getBridge().getWebView() : null;
+        if (rustCanvasSurface == null || nativeChrome == null) return;
+        if (active) {
+            if (noteId != null && !noteId.isEmpty()) {
+                float density = getResources().getDisplayMetrics().density;
+                View root = findViewById(android.R.id.content);
+                double w = root != null ? root.getWidth() / density : 800.0;
+                double h = root != null ? root.getHeight() / density : 1000.0;
+                int night = getResources().getConfiguration().uiMode & android.content.res.Configuration.UI_MODE_NIGHT_MASK;
+                boolean dark = night == android.content.res.Configuration.UI_MODE_NIGHT_YES;
+                String res = OpenNoteRustPlugin.storeOpenNoteInCanvas(noteId, w, h, density, dark);
+                try {
+                    org.json.JSONObject info = new org.json.JSONObject(res);
+                    if (info.has("title")) nativeChrome.setTitleText(info.getString("title"));
+                } catch (Throwable ignored) {}
+            }
+            nativeEditorActive = true;
+            OpenNoteRustPlugin.nativeEditorActive = true;
+            if (web != null) web.setVisibility(View.GONE);
+            if (OpenNoteInkPlugin.overlay != null) OpenNoteInkPlugin.overlay.setVisibility(View.GONE);
+            nativeChrome.setVisibility(View.VISIBLE);
+        } else {
+            nativeEditorActive = false;
+            OpenNoteRustPlugin.nativeEditorActive = false;
+            nativePointerId = -1;
+            nativeChrome.setVisibility(View.GONE);
+            if (OpenNoteInkPlugin.overlay != null) OpenNoteInkPlugin.overlay.setVisibility(View.VISIBLE);
+            if (web != null) web.setVisibility(View.VISIBLE);
+        }
+    }
 
     /**
      * Until the page has painted, the screen is the launch screen of the app's own theme: its colour
@@ -172,6 +207,9 @@ public class MainActivity extends BridgeActivity {
             if (root != null) {
                 root.addView(surfaceView, 0, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
                 rustCanvasSurface = surfaceView;
+                nativeChrome = new OpenNoteNativeChrome(this, () -> setNativeEditorMode(false, null));
+                nativeChrome.setVisibility(View.GONE);
+                root.addView(nativeChrome, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
                 preferFastestMode();
             }
         }
@@ -212,14 +250,59 @@ public class MainActivity extends BridgeActivity {
         launchColors();
     }
 
-    /** Native live ink: the stylus's newest position reaches the ink overlay before the WebView. */
+    /** Native live ink / pure-Rust editor pointer routing. */
     @Override
     public boolean dispatchTouchEvent(MotionEvent ev) {
+        if (nativeEditorActive && rustCanvasSurface != null) {
+            OpenNoteRustPlugin.onTouch(ev, rustCanvasSurface);
+            if (forwardNativeEditorMotion(ev)) {
+                return true;
+            }
+            return super.dispatchTouchEvent(ev);
+        }
         OpenNoteRustPlugin.onPen(ev, getBridge() != null ? getBridge().getWebView() : null);
         OpenNoteInkPlugin.onTouch(ev);
         // Fingers to the Rust camera (native canvas only), after the stylus is known.
         if (rustCanvasSurface != null) OpenNoteRustPlugin.onTouch(ev, getBridge() != null ? getBridge().getWebView() : null);
         return super.dispatchTouchEvent(ev);
+    }
+
+    private boolean forwardNativeEditorMotion(MotionEvent ev) {
+        if (nativeChrome != null && ev.getActionMasked() == MotionEvent.ACTION_DOWN
+                && nativeChrome.isPointInsideChrome(ev.getRawX(), ev.getRawY())) {
+            return false;
+        }
+        int action = ev.getActionMasked();
+        int idx = ev.getActionIndex();
+        float density = getResources().getDisplayMetrics().density;
+        int phase = -1;
+        if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN) {
+            if (nativePointerId >= 0 || ev.getPointerCount() > 1 && ev.getToolType(idx) != MotionEvent.TOOL_TYPE_STYLUS) return false;
+            nativePointerId = ev.getPointerId(idx);
+            phase = 0;
+        } else if (action == MotionEvent.ACTION_MOVE) {
+            phase = 1;
+        } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_POINTER_UP) {
+            if (ev.getPointerId(idx) == nativePointerId) phase = 2;
+        } else if (action == MotionEvent.ACTION_CANCEL) {
+            phase = 3;
+        }
+        if (phase < 0 || nativePointerId < 0) return false;
+        int pIdx = ev.findPointerIndex(nativePointerId);
+        if (pIdx < 0) {
+            nativePointerId = -1;
+            return false;
+        }
+        if (phase == 1) {
+            for (int h = 0; h < ev.getHistorySize(); h++) {
+                OpenNoteRustPlugin.editorTouch(1, ev.getHistoricalX(pIdx, h) / density, ev.getHistoricalY(pIdx, h) / density,
+                        ev.getHistoricalPressure(pIdx, h), (double) ev.getHistoricalEventTime(h));
+            }
+        }
+        OpenNoteRustPlugin.editorTouch(phase, ev.getX(pIdx) / density, ev.getY(pIdx) / density,
+                ev.getPressure(pIdx), (double) ev.getEventTime());
+        if (phase >= 2) nativePointerId = -1;
+        return true;
     }
 
     /**

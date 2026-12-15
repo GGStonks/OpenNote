@@ -2,7 +2,9 @@
 //! line must be the TypeScript app's live line (bench/rust-ref/ink.json, `live`) at the stroke's
 //! middle and last sample, to 1e-4 px. Identity placement (page px = view px), so this checks the
 //! session's own steps (time, pressure, first sample, densifier, model, the update's split into
-//! settled and rest); crates/ink/tests/reference.rs checks the model itself.
+//! settled and rest); crates/ink/tests/reference.rs checks the model itself. Again zoomed in 4x
+//! (view px = 4 page px): the session's points are the page's at every zoom (a Rust-only resting
+//! threshold scaled by the zoom, 2026-11-21, kept samples the page drops past 175 %).
 use opennote_native::{
     opennote_live_add, opennote_live_free, opennote_live_new, opennote_live_update,
 };
@@ -24,6 +26,7 @@ fn live_session_draws_the_typescript_live_line() {
             .collect()
     };
     let (mut compared, mut bad) = (0, Vec::new());
+    for zoom in [1.0, 4.0] {
     for r in refs["strokes"].as_array().unwrap() {
         if !r["realPressure"].as_bool().unwrap() {
             continue; // shells only send the Pencil's force
@@ -36,21 +39,21 @@ fn live_session_draws_the_typescript_live_line() {
             0.0,
             0.0,
             1.0,
+            zoom,
             1.0,
-            1.0,
-            1.0,
+            zoom,
             0.0,
             (t0 / 1000.0) * 1000.0,
             0.0,
             0.0,
-            1.0,
+            zoom,
             width,
             1.0,
         ];
         let h = unsafe { opennote_live_new(params.as_ptr(), params.len()) };
         let mut line: Vec<[f64; 3]> = Vec::new();
         for (k, s) in samples.iter().enumerate() {
-            assert!(unsafe { opennote_live_add(h, s[0], s[1], s[3], s[2] / 1000.0) });
+            assert!(unsafe { opennote_live_add(h, s[0] * zoom, s[1] * zoom, s[3], s[2] / 1000.0) });
             let (mut fresh, mut n) = (0usize, 0usize);
             let p = unsafe { opennote_live_update(h, &mut fresh, &mut n) };
             let pts = unsafe { std::slice::from_raw_parts(p, n * 3) };
@@ -82,11 +85,11 @@ fn live_session_draws_the_typescript_live_line() {
                     })
                     .collect();
                 let got: Vec<(f64, f64, f64)> =
-                    line.iter().map(|q| (q[0], q[1], q[2].abs())).collect();
+                    line.iter().map(|q| (q[0] / zoom, q[1] / zoom, q[2].abs() / zoom)).collect();
                 compared += 1;
                 if got.len() != want.len() {
                     bad.push(format!(
-                        "{} @{k}: {} points, want {}",
+                        "{} x{zoom} @{k}: {} points, want {}",
                         r["id"],
                         got.len(),
                         want.len()
@@ -95,7 +98,7 @@ fn live_session_draws_the_typescript_live_line() {
                     (g.0 - w.0).abs() > 1e-4 || (g.1 - w.1).abs() > 1e-4 || (g.2 - w.2).abs() > 1e-4
                 }) {
                     bad.push(format!(
-                        "{} @{k}: point {i} {:?}, want {:?}",
+                        "{} x{zoom} @{k}: point {i} {:?}, want {:?}",
                         r["id"], got[i], want[i]
                     ));
                 }
@@ -103,7 +106,8 @@ fn live_session_draws_the_typescript_live_line() {
         }
         unsafe { opennote_live_free(h) };
     }
-    assert!(compared >= 40, "only {compared} lines compared");
+    }
+    assert!(compared >= 80, "only {compared} lines compared");
     assert!(
         bad.is_empty(),
         "{} differences:\n{}",

@@ -9,8 +9,9 @@ edition = "2021"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [dependencies]
-# Text laid out by Rust (docs/native-editor.md S3): only in the bench's stand-in shell for now
-# (`--features text`), not in the apps until the text engine draws there.
+# Text laid out and drawn by Rust (docs/native-editor.md S3): in the apps (scripts/build-rust.sh)
+# and the bench's stand-in shell. The apps draw text boxes with it once the device's own check
+# found its lines WebKit's (rustCore `textTrusted`).
 text = { path = "../text", optional = true }
 canvas = { path = "../canvas" }
 viewport = { path = "../viewport" }
@@ -19,6 +20,7 @@ model = { path = "../model" }
 nib = { path = "../nib" }
 renderer = { path = "../renderer" }
 shapes = { path = "../shapes" }
+store = { path = "../store" }
 ui = { path = "../ui" }
 opennote-remote = { path = "../remote" }
 tokio = { version = "1.40", features = ["rt-multi-thread", "sync"] }
@@ -27,6 +29,7 @@ serde_json = "1.0"
 qrcode = { version = "0.14", default-features = false }
 sha2 = { version = "0.10.9", default-features = false, features = ["std"] }
 zip = { version = "2.6.1", default-features = false, features = ["deflate"] }
+hayro = "0.9.0"
 
 # The shells' monotonic clock (lib.rs clock_ms).
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]

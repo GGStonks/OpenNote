@@ -67,8 +67,9 @@ fn js_round(x: f64) -> f64 {
 
 impl Live {
     pub fn new(p: LiveParams) -> Self {
-        let mut dense = SampleDensifier::new();
-        dense.set_zoom(p.k);
+        // The page's densifier (densify.ts) rests at STILL_PX at every zoom: the session's points
+        // are the stored stroke's, point for point.
+        let dense = SampleDensifier::new();
         Live {
             p,
             started: false,
@@ -87,13 +88,20 @@ impl Live {
 
     /// A shell sample: position in view points / CSS px, force as sent (unclamped), time in s.
     pub fn add(&mut self, x: f64, y: f64, force: f64, t: f64) {
+        self.add_at(x, y, force, self.page_time(t), None);
+    }
+
+    /// A shell sample at its time on the page's clock (`page_ms`, as nativePencil stamped it), with
+    /// the Pencil's altitude and azimuth when known (the stored stroke keeps them).
+    pub fn add_at(&mut self, x: f64, y: f64, force: f64, page_ms: f64, angles: Option<(f64, f64)>) {
         let force = force.clamp(0.0, 1.0);
         let pt = Point {
             x: ((x - self.p.left) * self.p.w) / self.p.rw,
             y: ((y - self.p.top) * self.p.h) / self.p.rh,
             pressure: if force > 0.0 { force } else { 0.0 },
-            t: Some(js_round((self.page_time(t) - self.p.start) * 10.0) / 10.0),
-            ..Default::default()
+            t: Some(js_round((page_ms - self.p.start) * 10.0) / 10.0),
+            alt: angles.map(|a| a.0),
+            az: angles.map(|a| a.1),
         };
         if force > 0.0 && force != 0.5 {
             self.real = true;

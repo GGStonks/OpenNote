@@ -2338,6 +2338,17 @@ if (ONLY.has('nativeblocks')) {
   });
   const cpage = await ctx.newPage();
   let fails = 0;
+  // The device's own check (S3 step 3): unforced, the page draws the boxes and Rust's layout of
+  // each is checked against the page's element (here Chromium with this PC's fonts); then Rust
+  // draws them (forced) for the comparison below.
+  await page.evaluate(() => { localStorage.removeItem('opennote_text_check_v1'); localStorage.removeItem('opennote_rust_text'); });
+  await openAt(views[0], false, () => rust('canvasSnapshot', framed({})));
+  for (let t = 0; t < 3000; t += 300) { await rust('canvasSnapshot', framed({})); await sleep(300); }
+  const tc = await page.evaluate(() => JSON.parse(localStorage.getItem('opennote_text_check_v1') || 'null'));
+  const tcOk = !!tc && tc.same + tc.differ > 0;
+  console.log(`nativeblocks text check: ${tc?.same ?? 0} boxes laid out by Rust as the page's element, ${tc?.differ ?? 0} differing${tc?.last ? ` (${tc.last})` : ''}${tcOk ? '  ok' : '  FAIL (no box checked)'}`);
+  if (!tcOk) fails++;
+  await page.evaluate(() => localStorage.setItem('opennote_rust_text', '1'));
   for (let vi = 0; vi < views.length; vi++) {
     const v = views[vi];
     await openAt(v, true, () => rust('canvasSnapshot', framed({})));
@@ -2378,6 +2389,20 @@ if (ONLY.has('nativeblocks')) {
     console.log(`nativeblocks ${v.name.padEnd(8)} ${String(v.zoomShown).padStart(4)}% mean abs difference ${res.mad.toFixed(2)} (${((100 * res.mad) / 255).toFixed(2)}%) over ${res.n} px, dark px canvas ${res.inkA} page ${res.inkB}${missing ? ', MISSING' : ''}, blocks shown by the page ${byPage}, pictures failed ${failed}${bad ? '  FAIL' : ''}`);
   }
   const stats = meta(await rust('canvasStats', framed({})));
+  // Verify S3 step 5 (textHit, textCaret, textEdit) on Rust's copy of Blocks note.
+  const fonts = { sans: 'sans-serif', serif: 'serif', mono: 'monospace' };
+  const cRes = meta(await rust('textCaret', framed({ pageId: 'page_blocks', id: 'tb_plain', offset: 6, start: 0, end: 10, fonts })));
+  const hRes = cRes.ok
+    ? meta(await rust('textHit', framed({ pageId: 'page_blocks', id: 'tb_plain', x: 60 + cRes.caret.x, y: 160 + cRes.caret.y + cRes.caret.height * 0.5, fonts })))
+    : { ok: false };
+  const cbCaret = meta(await rust('textCaret', framed({ pageId: 'page_blocks', id: 'tb_list', offset: 24, fonts })));
+  const cbHit = cbCaret.ok
+    ? meta(await rust('textHit', framed({ pageId: 'page_blocks', id: 'tb_list', x: 420 + 10, y: 150 + cbCaret.caret.y + cbCaret.caret.height * 0.5, fonts })))
+    : { ok: false };
+  const eRes = meta(await rust('textEdit', framed({ pageId: 'page_blocks', id: 'tb_list', start: 4, end: 4, insert: 'er', toggleCheck: 2, fonts })));
+  const teOk = cRes.ok && hRes.ok && hRes.offset === 6 && cbHit.checkboxPara === 2 && eRes.ok && eRes.text.startsWith('Bolder heading') && eRes.paras?.[2]?.checked === false;
+  console.log(`nativeblocks text cursor & edit: caret->hit offset=${hRes.offset}, checkboxPara=${cbHit.checkboxPara}, edit ok=${Boolean(teOk)}${teOk ? '  ok' : '  FAIL'}`);
+  if (!teOk) fails++;
   console.log(`nativeblocks canvas pictures ${JSON.stringify(stats.pictures)}, errors ${stats.errors}${fails || stats.errors ? '  FAIL' : '  ok'}`);
   if (fails || stats.errors) process.exitCode = 1;
   await cpage.close();
@@ -2457,6 +2482,33 @@ if (ONLY.has('doccheck')) {
     await page.mouse.up();
     await sleep(300);
   }
+  // A pen and a highlighter stroke of the shell's own samples (window.__opennotePencil, 240 Hz,
+  // with the web view's pen events), as on the iPad: their stored points made by Rust from those
+  // samples (documentPen, S2 step 2).
+  const shellStroke = async (y0) => {
+    const T = 320, t0 = await page.evaluate(() => performance.now());
+    const at = (ms) => [cx - 160 + 320 * (ms / T), y0 + 30 * Math.sin(ms / 45)];
+    const sample = (ms) => { const [x, y] = at(ms); return [+x.toFixed(3), +y.toFixed(3), +(0.25 + 0.2 * Math.sin(ms / 30) ** 2).toFixed(4), +((t0 + ms) / 1000).toFixed(5), 1.2, 0.5]; };
+    await page.evaluate(([d, now]) => window.__opennotePencil(0, now, d, []), [sample(0), t0 / 1000]);
+    await mouse('mousePressed', ...at(0), 0.4);
+    let last = 0;
+    for (let ms = 16; ms <= T; ms += 16) {
+      await sleep(16);
+      const batch = [];
+      for (let m = last + 4; m <= ms; m += 4) batch.push(...sample(m));
+      await page.evaluate(([d, now]) => window.__opennotePencil(1, now, d, []), [batch, (t0 + ms) / 1000]);
+      last = ms;
+      await mouse('mouseMoved', ...at(ms), 0.4);
+    }
+    const [lx, ly] = at(T);
+    await page.evaluate(([d, now]) => window.__opennotePencil(2, now, d, []), [[lx, ly, 0, (t0 + T + 4) / 1000, 1.2, 0.5], (t0 + T + 4) / 1000]);
+    await mouse('mouseReleased', lx, ly, 0);
+    await sleep(500);
+  };
+  await shellStroke(cy - 120);
+  await page.click('[title^="Highlighter"]');
+  await shellStroke(cy - 60);
+  await page.click('[title^="Pen"]');
   // Two strokes snapped by holding the pen (S2 step 5): a line held, then sized by the pen moving
   // on; a triangle held and lifted. Each made again by Rust from the points the hold snapped.
   const held = async (pts, after = []) => {
@@ -2472,6 +2524,27 @@ if (ONLY.has('doccheck')) {
   const tri = [[cx + 120, cy + 160], [cx + 220, cy + 330], [cx + 20, cy + 330], [cx + 120, cy + 160]];
   await grab();
   await held(tri.slice(1).flatMap((q, k) => Array.from({ length: 14 }, (_, i) => [tri[k][0] + ((q[0] - tri[k][0]) * (i + 1)) / 14, tri[k][1] + ((q[1] - tri[k][1]) * (i + 1)) / 14])));
+  // Two shape handles dragged (S2 step 5): the held line's far end, and the end of the shell's pen
+  // stroke (a handwritten stroke's end handle); each drag done again by Rust on its copy.
+  const dragHandleAt = async (tap, role) => {
+    await page.click('[title^="Lasso"]');
+    await page.mouse.click(...tap);
+    await sleep(500);
+    const hs = await page.evaluate((r) => [...document.querySelectorAll(`[data-shape-handle="${r}"]`)].map((e) => { const b = e.getBoundingClientRect(); return [b.left + b.width / 2, b.top + b.height / 2]; }), role);
+    const h = hs[hs.length - 1];
+    if (h) {
+      await page.mouse.move(...h);
+      await page.mouse.down();
+      for (let i = 1; i <= 10; i++) { await page.mouse.move(h[0] + 3 * i, h[1] - 4 * i); await sleep(16); }
+      await page.mouse.up();
+      await sleep(500);
+    }
+    await page.keyboard.press('Escape');
+    await sleep(150);
+    await page.click('[title^="Pen"]');
+    return hs.length;
+  };
+  const handlesShown = [await dragHandleAt([cx - 59, cy + 200], 'vertex'), await dragHandleAt([cx, cy - 120 + 30 * Math.sin(160 / 45)], 'end')];
   // The Draw tool (S2 step 5): a curve from the triangle's corner along its base (retraced) and
   // away, a closed loop, a line and an ellipse; each made again by Rust from the samples its tool
   // was fed, snapping to the page as it was.
@@ -2498,6 +2571,13 @@ if (ONLY.has('doccheck')) {
   await stroke(Array.from({ length: 20 }, (_, i) => [cx + 20 + i * 6, cy + 330 - i * 9.3]));
   await drawMode('Ellipse');
   await stroke(Array.from({ length: 16 }, (_, i) => [cx + 300 + i * 4, cy + 240 + i * 3]));
+  // Held to snap with the Draw tool (a rough triangle) and the highlighter (a wobbly line): each
+  // shape made again by Rust from the line the hold snapped (documentSnap).
+  await drawMode('Curve');
+  const tri2 = [[cx - 320, cy - 160], [cx - 260, cy - 260], [cx - 200, cy - 160], [cx - 320, cy - 160]];
+  await held(tri2.slice(1).flatMap((q, k) => Array.from({ length: 12 }, (_, i) => [tri2[k][0] + ((q[0] - tri2[k][0]) * (i + 1)) / 12 + (i % 2) * 0.8, tri2[k][1] + ((q[1] - tri2[k][1]) * (i + 1)) / 12])));
+  await page.click('[title^="Highlighter"]');
+  await held(Array.from({ length: 25 }, (_, i) => [cx + 150 + i * 6, cy - 200 + (i % 2) * 0.7]));
   await page.click('[title^="Pen"]');
   await page.click('[title^="Lasso"]');
   for (const l of lassos) await lasso(...l);
@@ -2558,7 +2638,7 @@ if (ONLY.has('doccheck')) {
     el.blur();
   });
   await sleep(300);
-  const steps = 17;
+  const steps = 23;
   for (let i = 0; i < steps; i++) { await page.keyboard.press('Control+z'); await sleep(250); }
   for (let i = 0; i < steps; i++) { await page.keyboard.press('Control+Shift+z'); await sleep(250); }
   await sleep(600);
@@ -2567,8 +2647,9 @@ if (ONLY.has('doccheck')) {
   // of thousands of erased pieces brought back).
   const stb = await rust('documentStatus', framed({}));
   const st = JSON.parse(stb.subarray(4, 4 + stb.readUInt32LE(0)).toString());
-  // 3 strokes, 2 snapped, 4 drawn, the two erases, the move, the resize, the stretch, the turn,
-  // the bookmark, the title: 17 steps, each undone and redone.
+  // 3 strokes, 2 of the shell's samples, 2 snapped, 2 handle drags, 4 drawn, 2 held with the Draw
+  // tool and the highlighter, the two erases, the move, the resize, the stretch, the turn, the
+  // bookmark, the title: 23 steps, each undone and redone.
   const histOk = !!box && !transformsMissing && st.checks === 2 * steps && st.undo === steps && st.differ === 0 && st.redo === 0 && !st.gesture;
   console.log(`doccheck history: ${st.checks} undo / redo done by Rust and checked against the page (ids in order), ${st.differ} differing; ${st.undo} steps held, redo ${st.redo}${histOk ? '  ok' : '  FAIL'}`);
   if (!histOk) process.exitCode = 1;
@@ -2602,17 +2683,37 @@ if (ONLY.has('doccheck')) {
   console.log(`doccheck transforms applied: ${ta?.same} of the transforms Rust's (the page's own, items made anew within 1e-6), ${ta?.differ} differing${ta?.last ? ` (${ta.last})` : ''}, ${ta?.late} late; longest wait ${ta?.ms} ms${taOk ? '  ok' : '  FAIL'}`);
   if (!taOk) process.exitCode = 1;
   // The two held strokes, snapped by the page and made again by Rust (crates/shapes).
-  const snaps = crumbs.filter((c) => c.kind === 'doc-snap');
+  const snaps = crumbs.filter((c) => c.kind === 'doc-snap' && 'same' in c);
   const snapOk = st.snapChecks === 2 && st.snapDiffer === 0;
   console.log(`doccheck snaps: ${st.snapChecks} held strokes made again by Rust (${snaps.map((c) => `${c.shape} from ${c.points} points${c.sized ? ', sized' : ''}`).join('; ')}), ${st.snapDiffer} differing${snapOk ? '  ok' : '  FAIL'}`);
   for (const c of snaps.filter((x) => !x.same)) console.log('doccheck snap differs', c.diff);
   if (!snapOk) process.exitCode = 1;
+  // The shell's pen and highlighter strokes, their points as Rust made them (documentPen).
+  const pa = await page.evaluate(() => window.__opennoteDocPen ?? null);
+  const paOk = pa && pa.same === 2 && pa.differ === 0 && pa.late === 0;
+  console.log(`doccheck shell strokes applied: ${pa?.same} of the pen and highlighter strokes of the shell's samples stored as Rust made them (the page's own within 1e-6), ${pa?.differ} differing${pa?.last ? ` (${pa.last})` : ''}, ${pa?.late} late; longest wait ${pa?.ms} ms${paOk ? '  ok' : '  FAIL'}`);
+  if (!paOk) process.exitCode = 1;
+  // The two handle drags as Rust did them (documentHandle), committed in place of the page's own.
+  const ha = await page.evaluate(() => window.__opennoteDocHandle ?? null);
+  const haOk = ha && ha.same === 2 && ha.differ === 0 && ha.late === 0;
+  console.log(`doccheck handles applied: ${ha?.same} of the shape handle drags Rust's (handles shown ${handlesShown.join(', ')}; the page's own within 1e-6), ${ha?.differ} differing${ha?.last ? ` (${ha.last})` : ''}, ${ha?.late} late; longest wait ${ha?.ms} ms${haOk ? '  ok' : '  FAIL'}`);
+  if (!haOk) process.exitCode = 1;
+  // Each held stroke as Rust made it (documentSnap), committed in place of the page's own.
+  const sa = await page.evaluate(() => window.__opennoteDocSnap ?? null);
+  const saOk = sa && sa.same === 4 && sa.differ === 0 && sa.late === 0;
+  console.log(`doccheck snaps applied: ${sa?.same} of the held strokes Rust's (2 pen, the Draw tool, the highlighter) (the page's own within 1e-6), ${sa?.differ} differing${sa?.last ? ` (${sa.last})` : ''}, ${sa?.late} late; longest wait ${sa?.ms} ms${saOk ? '  ok' : '  FAIL'}`);
+  if (!saOk) process.exitCode = 1;
   // The four Draw tool strokes, made again by Rust (crates/shapes draw_tool).
-  const draws = crumbs.filter((c) => c.kind === 'doc-draw');
+  const draws = crumbs.filter((c) => c.kind === 'doc-draw' && 'same' in c);
   const drawOk = st.drawChecks === 4 && st.drawDiffer === 0;
   console.log(`doccheck draw tool: ${st.drawChecks} strokes made again by Rust (${draws.map((c) => `${c.shape} from ${c.samples} samples`).join('; ')}), ${st.drawDiffer} differing${drawOk ? '  ok' : '  FAIL'}`);
   for (const c of draws.filter((x) => !x.same)) console.log('doccheck draw differs', c.diff);
   if (!drawOk) process.exitCode = 1;
+  // Each Draw stroke as Rust made it (documentDraw), committed in place of the page's own.
+  const da = await page.evaluate(() => window.__opennoteDocDraw ?? null);
+  const daOk = da && da.same === 4 && da.differ === 0 && da.late === 0;
+  console.log(`doccheck draw tool applied: ${da?.same} of the Draw strokes Rust's (the page's own within 1e-6), ${da?.differ} differing${da?.last ? ` (${da.last})` : ''}, ${da?.late} late; longest wait ${da?.ms} ms${daOk ? '  ok' : '  FAIL'}`);
+  if (!daOk) process.exitCode = 1;
   const checks = crumbs.filter((c) => c.kind === 'doc-check');
   const differ = checks.filter((c) => !c.same);
   const unanswered = checks.filter((c) => c.rust === null).length;

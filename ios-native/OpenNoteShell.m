@@ -161,6 +161,8 @@ static UIColor *ONLaunchColor(void) {
 - (void)pencilSampleX:(double)x y:(double)y force:(double)force time:(double)t;
 - (void)pencilBatchDone;
 - (void)pencilEnded;
+// The Pencil leaves the glass (the event's samples are the laser's last, "on" false).
+- (void)pencilLifting;
 @end
 
 // The Rust camera (crates/native viewport_service.rs): fingers in, the camera out for the page.
@@ -182,6 +184,24 @@ extern bool opennote_ota_mark_booting(const char *ota_dir, const char *version);
 extern void opennote_ota_clear(const char *ota_dir);
 extern char *opennote_ota_active_version(const char *ota_dir, const char *native_ver);
 extern void opennote_ota_free(char *p);
+
+extern bool opennote_editor_config(const char *json_ptr);
+extern int32_t opennote_editor_touch(int32_t phase, double x, double y, double force, double t_ms);
+extern bool opennote_editor_key(const char *json_ptr);
+extern bool opennote_editor_undo(void);
+extern bool opennote_editor_redo(void);
+
+extern bool opennote_store_open(const char *path_ptr);
+extern char *opennote_store_list_notes(void);
+extern char *opennote_store_open_note_in_canvas(const char *id_ptr, double width, double height, double dpr, bool dark_desk);
+extern bool opennote_store_save_active(void);
+extern void opennote_store_free(char *p);
+
+static NSString *ONStorePath(void) {
+    NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject
+        ?: NSTemporaryDirectory();
+    return [docs stringByAppendingPathComponent:@"opennote.sqlite"];
+}
 
 static NSString *ONOtaDir(void) {
     NSString *appSupport = NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory, NSUserDomainMask, YES).firstObject
@@ -214,6 +234,8 @@ static void ONPushCamera(void) {
 }
 /** Set by the canvas thread, cleared on the main thread: one dispatch per push at most. */
 static atomic_bool gCameraPushQueued;
+/** True while the pure-Rust UIKit/Metal native editor owns input & chrome (zero WebKit). */
+static atomic_bool gNativeEditorActive;
 
 #pragma mark - 240 Hz Apple Pencil samples
 
@@ -223,16 +245,20 @@ static atomic_bool gCameraPushQueued;
 // pointerdown, ~10 ms later): the recognizer stopped receiving samples and every stroke was cut
 // off after its first few milliseconds.
 @class ONRustCanvasView;
+@class ONNativeChromeView;
 
 @interface ONWindow : UIWindow
 @property (nonatomic, weak) WKWebView *webView;
 @property (nonatomic, strong) ONFrameRateBooster *booster;
 @property (nonatomic, weak) ONInkView *inkView;
 @property (nonatomic, weak) ONRustCanvasView *rustCanvasView;
+@property (nonatomic, weak) ONNativeChromeView *nativeChromeView;
+@property (nonatomic, assign) BOOL nativeEditorActive;
 @end
 
 @implementation ONWindow {
     __weak UITouch *_pencil;
+    __weak UITouch *_nativeFinger;
 }
 
 // A number as the page reads it: printed as ONAppendTouch prints it, parsed back.
@@ -252,10 +278,69 @@ static void ONAppendTouch(NSMutableString *js, UITouch *t, UIView *view) {
 - (void)sendEvent:(UIEvent *)event {
     if (event.type == UIEventTypeTouches) {
         [self.booster poke];
+        if (self.nativeEditorActive && self.rustCanvasView) {
+            [self forwardNativeEditorTouches:event];
+            [self forwardFingers:event];
+            [super sendEvent:event];
+            return;
+        }
         if (self.webView) [self forwardPencil:event];
         if (self.webView && self.rustCanvasView) [self forwardFingers:event];
     }
     [super sendEvent:event];
+}
+
+// Pure-Rust canvas input (zero WKWebView): routes Apple Pencil (and single-finger draw/select
+// when no pinch is active and outside Liquid Glass chrome controls) straight to opennote_editor_touch.
+- (void)forwardNativeEditorTouches:(UIEvent *)event {
+    UIView *canvas = (UIView *)self.rustCanvasView;
+    if (!canvas) return;
+    UIView *chrome = (UIView *)self.nativeChromeView;
+    NSInteger directCount = 0;
+    for (UITouch *t in event.allTouches) {
+        if (t.type == UITouchTypeDirect && t.phase != UITouchPhaseEnded && t.phase != UITouchPhaseCancelled) {
+            directCount++;
+        }
+    }
+    for (UITouch *touch in event.allTouches) {
+        BOOL isPencil = touch.type == UITouchTypePencil;
+        if (!isPencil && touch.type != UITouchTypeDirect) continue;
+        int phase;
+        switch (touch.phase) {
+            case UITouchPhaseBegan: phase = 0; break;
+            case UITouchPhaseMoved: phase = 1; break;
+            case UITouchPhaseEnded: phase = 2; break;
+            case UITouchPhaseCancelled: phase = 3; break;
+            default: continue;
+        }
+        if (phase == 0) {
+            UIView *hit = touch.view ?: [self hitTest:[touch locationInView:self] withEvent:event];
+            if (chrome && [hit isDescendantOfView:chrome]) continue;
+            CGPoint pt = [touch locationInView:canvas];
+            if (!CGRectContainsPoint(canvas.bounds, pt)) continue;
+            if (isPencil) {
+                _pencil = touch;
+            } else {
+                if (_pencil || directCount > 1) continue;
+                _nativeFinger = touch;
+            }
+        } else if (isPencil) {
+            if (touch != _pencil) continue;
+        } else {
+            if (touch != _nativeFinger) continue;
+        }
+        NSArray<UITouch *> *samples = (phase == 1) ? [event coalescedTouchesForTouch:touch] : nil;
+        if (!samples.count) samples = @[ touch ];
+        for (UITouch *c in samples) {
+            CGPoint p = [c preciseLocationInView:canvas];
+            CGFloat maxF = c.maximumPossibleForce > 0 ? c.maximumPossibleForce : 1.0;
+            opennote_editor_touch(phase, p.x, p.y, c.force / maxF, c.timestamp * 1000.0);
+        }
+        if (phase >= 2) {
+            if (isPencil) _pencil = nil;
+            else _nativeFinger = nil;
+        }
+    }
 }
 
 // Fingers to the Rust camera (ADR-006 / ADR-010), before the web view and every gesture recognizer:
@@ -263,7 +348,11 @@ static void ONAppendTouch(NSMutableString *js, UITouch *t, UIView *view) {
 // over the note and moves the camera (one finger in stylus-only mode, or two fingers).
 // A finger landing while the Pencil writes is the hand resting.
 - (void)forwardFingers:(UIEvent *)event {
-    WKWebView *view = self.webView;
+    UIView *coordView = (self.nativeEditorActive && self.rustCanvasView)
+        ? (UIView *)self.rustCanvasView
+        : (UIView *)self.webView;
+    if (!coordView) return;
+    UIView *chrome = (UIView *)self.nativeChromeView;
     // Every finger of the event at once, each sample with its own time (UITouch.timestamp, the
     // clock Rust and the display link share) and the coalesced ones between events: the camera is
     // resampled at each display frame's time, so the main thread's delivery jitter never shows.
@@ -282,14 +371,19 @@ static void ONAppendTouch(NSMutableString *js, UITouch *t, UIView *view) {
         if (phase == 0) {
             if (_pencil) continue;
             UIView *hit = touch.view ?: [self hitTest:[touch locationInView:self] withEvent:event];
-            if (![hit isDescendantOfView:view] && ![hit isDescendantOfView:(UIView *)self.rustCanvasView]) continue;
+            if (self.nativeEditorActive) {
+                if (chrome && [hit isDescendantOfView:chrome]) continue;
+                if (!CGRectContainsPoint(coordView.bounds, [touch locationInView:coordView])) continue;
+            } else if (![hit isDescendantOfView:self.webView] && ![hit isDescendantOfView:(UIView *)self.rustCanvasView]) {
+                continue;
+            }
         }
         double ident = (double)(int64_t)(uintptr_t)(__bridge void *)touch;
         NSArray<UITouch *> *samples = phase == 1 ? [event coalescedTouchesForTouch:touch] : nil;
         if (samples.count == 0) samples = @[touch];
         for (UITouch *c in samples) {
             if (n >= 64) break;
-            CGPoint p = [c preciseLocationInView:view];
+            CGPoint p = [c preciseLocationInView:coordView];
             buf[5 * n] = ident;
             buf[5 * n + 1] = phase;
             buf[5 * n + 2] = p.x;
@@ -339,6 +433,7 @@ static void ONAppendTouch(NSMutableString *js, UITouch *t, UIView *view) {
         // The same samples, as the page reads them, to the native live ink (Rust, "r").
         ONInkView *liveInk = self.inkView;
         if (phase == 0) [liveInk pencilBegan];
+        if (phase >= 2) [liveInk pencilLifting];
         for (UITouch *t in samples) {
             CGPoint p = [t preciseLocationInView:view];
             CGFloat maxForce = t.maximumPossibleForce > 0 ? t.maximumPossibleForce : 1;
@@ -401,6 +496,8 @@ extern bool opennote_live_add(LiveHandle *h, double x, double y, double force, d
 extern const double *opennote_live_update(LiveHandle *h, size_t *fresh, size_t *n);
 extern void opennote_live_free(LiveHandle *h);
 extern const double *opennote_live_finished(LiveHandle *h, const char *pen_style, double width, size_t *n);
+// The laser drawn here from the Pencil's samples ("L"), mirrored to the cast (crates/native lib.rs).
+extern bool opennote_laser(const double *params, size_t n, double x, double y, bool on, double *out);
 
 // Native GPU Canvas (crates/canvas, crates/native canvas_service.rs). The library owns the canvas:
 // the shell holds no handle, only whether it is attached.
@@ -845,7 +942,22 @@ static void ONArc(CGMutablePathRef p, CGFloat cx, CGFloat cy, CGFloat r, CGFloat
     /** The pen's style and stored width from "r" (nil: the page's "f" ends the stroke). */
     NSString *_finishStyle;
     double _finishWidth;
+    /** The Pencil is on the glass (pencilBegan until pencilLifting). */
+    BOOL _pencilDown;
+    // The laser ("L"): drawn from the Pencil's own samples once the page says the touch is one.
+    CALayer *_laserClip;
+    CAShapeLayer *_laserTrail, *_laserHalo, *_laserDot;
+    CADisplayLink *_laserLink;
+    /** The trail: view x, y and the sample's time (s), oldest first. */
+    NSMutableData *_laserPts;
+    /** This touch is the laser (its samples are drawn and mirrored); its pen is down. */
+    BOOL _laserOn, _laserDown;
+    /** The page's left, top, w, rw, h, rh (toPoint) and ox, oy, k (page px to view units). */
+    double _laserParams[6], _laserTf[3];
+    double _laserMs, _laserHaloR, _laserDotR;
 }
+
+typedef struct { double x, y, t; } ONLaserPt;
 
 /**
  * A finished stroke stays this long after the page says its own copy is drawn ("e"): that copy
@@ -868,6 +980,21 @@ static const double kInkHoldSeconds = 0.06;
         _retired = [NSMutableDictionary dictionary];
         _settled = [NSMutableData data];
         _tailPts = [NSMutableData data];
+        // The laser above the ink and drawings, clipped to the page's ink area.
+        _laserPts = [NSMutableData data];
+        _laserClip = [CALayer layer];
+        _laserClip.masksToBounds = YES;
+        _laserTrail = [CAShapeLayer layer];
+        _laserTrail.fillColor = NULL;
+        _laserTrail.lineCap = kCALineCapRound;
+        _laserTrail.lineJoin = kCALineJoinRound;
+        _laserHalo = [CAShapeLayer layer];
+        _laserDot = [CAShapeLayer layer];
+        for (CAShapeLayer *l in @[ _laserTrail, _laserHalo, _laserDot ]) {
+            l.contentsScale = UIScreen.mainScreen.scale;
+            [_laserClip addSublayer:l];
+        }
+        [self.layer addSublayer:_laserClip];
     }
     return self;
 }
@@ -885,6 +1012,15 @@ static const double kInkHoldSeconds = 0.06;
 - (void)pencilBegan {
     if (!_touch) _touch = [NSMutableData data];
     _touch.length = 0;
+    _pencilDown = YES;
+    // A new touch is the laser only once the page says so ("L,1"); the last one's trail fades.
+    _laserOn = NO;
+    _laserDown = NO;
+}
+
+- (void)pencilLifting {
+    _pencilDown = NO;
+    if (_laserOn) _laserDown = NO;
 }
 
 - (void)pencilSampleX:(double)x y:(double)y force:(double)force time:(double)t {
@@ -892,6 +1028,109 @@ static const double kInkHoldSeconds = 0.06;
     double s[4] = { x, y, force, t };
     [_touch appendBytes:s length:sizeof s];
     if (_live && !opennote_live_add(_live, x, y, force, t)) [self endLive];
+    if (_laserOn) [self laserSampleX:x y:y time:t];
+}
+
+#pragma mark Laser
+
+/**
+ * The laser pointer ("L", the page's laser tool, CanvasPage drawLaser): a trail fading over the
+ * page's trail time, and while the Pencil is down a dot with its halo, drawn here from the Pencil's
+ * own samples on every touch event instead of the page's frames. Each sample also goes to Rust,
+ * which turns it into the page's point (toPoint) and mirrors it to the cast as the page's
+ * mirrorLaser did (opennote_laser); it is drawn through the page's transform, as its drawing was.
+ */
+- (void)laserSampleX:(double)x y:(double)y time:(double)t {
+    double page[2];
+    if (!opennote_laser(_laserParams, 6, x, y, _laserDown, page)) return;
+    ONLaserPt p = { _laserTf[0] + page[0] * _laserTf[2], _laserTf[1] + page[1] * _laserTf[2], t };
+    [_laserPts appendBytes:&p length:sizeof p];
+}
+
+/** "L,1": this Pencil touch (down, or just lifted) is the laser, from its first sample. */
+- (void)laserBegin:(NSArray<NSString *> *)f {
+    for (int i = 0; i < 6; i++) _laserParams[i] = strtod(f[2 + i].UTF8String, NULL);
+    for (int i = 0; i < 3; i++) _laserTf[i] = strtod(f[8 + i].UTF8String, NULL);
+    _laserClip.frame = CGRectMake(f[11].doubleValue, f[12].doubleValue, f[13].doubleValue, f[14].doubleValue);
+    _laserClip.sublayerTransform = CATransform3DMakeTranslation(-_laserClip.frame.origin.x, -_laserClip.frame.origin.y, 0);
+    _laserMs = f[15].doubleValue;
+    _laserTrail.lineWidth = f[16].doubleValue;
+    _laserHaloR = f[17].doubleValue;
+    _laserDotR = f[18].doubleValue;
+    CAShapeLayer *layers[3] = { _laserTrail, _laserHalo, _laserDot };
+    for (int i = 0; i < 3; i++) {
+        int c = 19 + i * 4;
+        UIColor *color = [UIColor colorWithRed:f[c].doubleValue / 255 green:f[c + 1].doubleValue / 255
+                                          blue:f[c + 2].doubleValue / 255 alpha:f[c + 3].doubleValue];
+        if (i == 0) layers[i].strokeColor = color.CGColor;
+        else layers[i].fillColor = color.CGColor;
+    }
+    // The page's new laser replaces the last (its trail too), from this touch's first sample.
+    _laserPts.length = 0;
+    _laserOn = YES;
+    const double *s = _touch.bytes;
+    NSUInteger n = _touch.length / (4 * sizeof(double));
+    // The samples so far, the pen down at each but the last of a touch that has lifted.
+    for (NSUInteger i = 0; i < n; i++) {
+        _laserDown = _pencilDown || i + 1 < n;
+        [self laserSampleX:s[i * 4] y:s[i * 4 + 1] time:s[i * 4 + 3]];
+    }
+    _laserDown = _pencilDown;
+    [self laserTick:nil];
+}
+
+/** "L,0", the laser tool put down: the laser goes at once. */
+- (void)laserEnd {
+    _laserOn = NO;
+    _laserDown = NO;
+    _laserPts.length = 0;
+    [self laserTick:nil];
+}
+
+/** Each display frame while the laser shows: the trail's old part goes (the head stays while down). */
+- (void)laserTick:(CADisplayLink *)link {
+    double now = CACurrentMediaTime();
+    NSUInteger n = _laserPts.length / sizeof(ONLaserPt), from = 0;
+    const ONLaserPt *p = _laserPts.bytes;
+    while (from < n && now - p[from].t >= _laserMs / 1000.0 && !(_laserDown && from == n - 1)) from++;
+    if (from) {
+        [_laserPts replaceBytesInRange:NSMakeRange(0, from * sizeof(ONLaserPt)) withBytes:NULL length:0];
+        n -= from;
+        p = _laserPts.bytes;
+    }
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    CGMutablePathRef trail = CGPathCreateMutable();
+    if (n > 1) {
+        CGPathMoveToPoint(trail, NULL, p[0].x, p[0].y);
+        for (NSUInteger i = 1; i < n; i++) CGPathAddLineToPoint(trail, NULL, p[i].x, p[i].y);
+    }
+    _laserTrail.path = trail;
+    CGPathRelease(trail);
+    if (_laserDown && n) {
+        CGPathRef halo = CGPathCreateWithEllipseInRect(CGRectMake(p[n - 1].x - _laserHaloR, p[n - 1].y - _laserHaloR, 2 * _laserHaloR, 2 * _laserHaloR), NULL);
+        CGPathRef dot = CGPathCreateWithEllipseInRect(CGRectMake(p[n - 1].x - _laserDotR, p[n - 1].y - _laserDotR, 2 * _laserDotR, 2 * _laserDotR), NULL);
+        _laserHalo.path = halo;
+        _laserDot.path = dot;
+        CGPathRelease(halo);
+        CGPathRelease(dot);
+    } else {
+        _laserHalo.path = NULL;
+        _laserDot.path = NULL;
+    }
+    [CATransaction commit];
+    BOOL showing = n > 0 || _laserDown;
+    if (showing && !_laserLink) {
+        _laserLink = [CADisplayLink displayLinkWithTarget:self selector:@selector(laserTick:)];
+        if ([_laserLink respondsToSelector:@selector(setPreferredFrameRateRange:)]) {
+            float max = (float)UIScreen.mainScreen.maximumFramesPerSecond;
+            _laserLink.preferredFrameRateRange = CAFrameRateRangeMake(60, max, max);
+        }
+        [_laserLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
+    } else if (!showing && _laserLink) {
+        [_laserLink invalidate];
+        _laserLink = nil;
+    }
 }
 
 /**
@@ -918,6 +1157,7 @@ static const double kInkHoldSeconds = 0.06;
 }
 - (void)pencilBatchDone {
     if (_live && _active) [self liveApply];
+    if (_laserOn) [self laserTick:nil];
 }
 
 /** Draws the Rust line now (as a "u" message would). */
@@ -1234,6 +1474,14 @@ static const double kInkHoldSeconds = 0.06;
         _active = YES;
         CGRect clip = CGRectMake(f[1].doubleValue, f[2].doubleValue, f[3].doubleValue, f[4].doubleValue);
         [_scene showCommands:f from:5 clip:clip];
+    } else if ([kind isEqualToString:@"L"] && f.count >= 31 && [f[1] isEqualToString:@"1"]) {
+        [CATransaction commit];
+        [self laserBegin:f];
+        return;
+    } else if ([kind isEqualToString:@"L"]) {
+        [CATransaction commit];
+        [self laserEnd];
+        return;
     } else if ([kind isEqualToString:@"e"] && f.count > 1) {
         NSInteger sid = f[1].integerValue;
         __weak ONInkView *weakSelf = self;
@@ -1250,8 +1498,6 @@ static const double kInkHoldSeconds = 0.06;
 }
 
 @end
-
-#pragma mark - View controller
 
 #pragma mark - Native pinch
 
@@ -1417,7 +1663,7 @@ static const double kInkHoldSeconds = 0.06;
         opennote_canvas_draw_at(link.targetTimestamp);
         // The camera the canvas just advanced, for the page to mirror: one push in flight at a
         // time (ONPushCamera), woken on the main thread only when viewport_service has an update.
-        if (opennote_viewport_has_push() && !atomic_exchange(&gCameraPushQueued, true)) {
+        if (!atomic_load(&gNativeEditorActive) && opennote_viewport_has_push() && !atomic_exchange(&gCameraPushQueued, true)) {
             dispatch_async(dispatch_get_main_queue(), ^{
                 atomic_store(&gCameraPushQueued, false);
                 ONPushCamera();
@@ -1529,11 +1775,287 @@ static void ONStartCanvasThread(void) {
 
 @end
 
+#pragma mark - Apple HIG Liquid Glass Native Chrome + OS Keyboard Proxy
+
+@interface ONNativeTextProxy : UIView <UIKeyInput>
+@property (nonatomic, copy) void (^onKeyAction)(NSDictionary *payload);
+@end
+
+@implementation ONNativeTextProxy
+
+- (BOOL)canBecomeFirstResponder {
+    return YES;
+}
+
+- (BOOL)hasText {
+    return YES;
+}
+
+- (void)insertText:(NSString *)text {
+    if (text.length && self.onKeyAction) {
+        self.onKeyAction(@{ @"insert": text });
+    }
+}
+
+- (void)deleteBackward {
+    if (self.onKeyAction) {
+        self.onKeyAction(@{ @"backspace": @YES });
+    }
+}
+
+- (NSArray<UIKeyCommand *> *)keyCommands {
+    return @[
+        [UIKeyCommand keyCommandWithInput:UIKeyInputLeftArrow modifierFlags:0 action:@selector(onArrowLeft)],
+        [UIKeyCommand keyCommandWithInput:UIKeyInputRightArrow modifierFlags:0 action:@selector(onArrowRight)],
+        [UIKeyCommand keyCommandWithInput:UIKeyInputUpArrow modifierFlags:0 action:@selector(onArrowUp)],
+        [UIKeyCommand keyCommandWithInput:UIKeyInputDownArrow modifierFlags:0 action:@selector(onArrowDown)],
+    ];
+}
+
+- (void)onArrowLeft { if (self.onKeyAction) self.onKeyAction(@{ @"moveDir": @"left" }); }
+- (void)onArrowRight { if (self.onKeyAction) self.onKeyAction(@{ @"moveDir": @"right" }); }
+- (void)onArrowUp { if (self.onKeyAction) self.onKeyAction(@{ @"moveDir": @"up" }); }
+- (void)onArrowDown { if (self.onKeyAction) self.onKeyAction(@{ @"moveDir": @"down" }); }
+
+@end
+
+static UIView *ONMakeLiquidGlassPill(CGFloat radius, BOOL dark) {
+    UIVisualEffectView *glass = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterial]];
+    glass.layer.cornerRadius = radius;
+    glass.layer.cornerCurve = kCACornerCurveContinuous;
+    glass.clipsToBounds = YES;
+    glass.layer.borderWidth = 1.0;
+    glass.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:(dark ? 0.08 : 0.22)].CGColor;
+
+    UIView *wrap = [[UIView alloc] initWithFrame:CGRectZero];
+    wrap.layer.cornerRadius = radius;
+    wrap.layer.cornerCurve = kCACornerCurveContinuous;
+    wrap.layer.shadowColor = UIColor.blackColor.CGColor;
+    wrap.layer.shadowOpacity = dark ? 0.35 : 0.12;
+    wrap.layer.shadowRadius = 18.0;
+    wrap.layer.shadowOffset = CGSizeMake(0, 6);
+    glass.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    [wrap addSubview:glass];
+    return wrap;
+}
+
+static UIColor *ONColorFromHex(NSString *hex) {
+    unsigned rgb = 0;
+    NSString *clean = [hex stringByReplacingOccurrencesOfString:@"#" withString:@""];
+    [[NSScanner scannerWithString:clean] scanHexInt:&rgb];
+    return [UIColor colorWithRed:((rgb >> 16) & 0xFF) / 255.0
+                           green:((rgb >> 8) & 0xFF) / 255.0
+                            blue:(rgb & 0xFF) / 255.0
+                           alpha:1.0];
+}
+
+@interface ONNativeChromeView : UIView
+@property (nonatomic, copy) void (^onExitNative)(void);
+@property (nonatomic, copy) void (^onToolChanged)(NSString *tool, NSString *color);
+@property (nonatomic, strong) ONNativeTextProxy *textProxy;
+@property (nonatomic, strong) NSString *activeTool;
+@property (nonatomic, strong) NSString *activeColor;
+- (void)setTitleText:(NSString *)title;
+- (void)togglePenEraser;
+@end
+
+@implementation ONNativeChromeView {
+    UIView *_topNav;
+    UIView *_dock;
+    UIView *_activeIndicator;
+    UILabel *_titleLabel;
+    NSArray<UIButton *> *_toolButtons;
+    NSArray<NSString *> *_toolIds;
+    NSArray<UIButton *> *_swatchButtons;
+    NSArray<NSString *> *_swatchHexes;
+}
+
+- (instancetype)initWithFrame:(CGRect)frame {
+    if (!(self = [super initWithFrame:frame])) return nil;
+    self.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    self.backgroundColor = [UIColor clearColor];
+    _activeTool = @"pen";
+    _activeColor = @"#1D1D1F";
+    BOOL dark = (self.traitCollection.userInterfaceStyle == UIUserInterfaceStyleDark);
+
+    // 1. OS Keyboard proxy (`UIKeyInput`)
+    _textProxy = [[ONNativeTextProxy alloc] initWithFrame:CGRectZero];
+    _textProxy.onKeyAction = ^(NSDictionary *payload) {
+        NSData *d = [NSJSONSerialization dataWithJSONObject:payload options:0 error:nil];
+        if (d) {
+            NSString *s = [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding];
+            if (s) opennote_editor_key(s.UTF8String);
+        }
+    };
+    [self addSubview:_textProxy];
+
+    // 2. Top-left Floating Liquid Glass Navigation + Undo/Redo Capsule
+    _topNav = ONMakeLiquidGlassPill(24.0, dark);
+    UIButton *backBtn = [self makeSymbolButton:@"chevron.left" tint:dark ? UIColor.whiteColor : ONColorFromHex(@"#1D1D1F")];
+    [backBtn addTarget:self action:@selector(handleBackTap) forControlEvents:UIControlEventTouchUpInside];
+    _titleLabel = [[UILabel alloc] init];
+    _titleLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
+    _titleLabel.textColor = dark ? ONColorFromHex(@"#F5F5F7") : ONColorFromHex(@"#1D1D1F");
+    _titleLabel.text = @"OpenNote";
+    UIButton *undoBtn = [self makeSymbolButton:@"arrow.uturn.backward" tint:ONColorFromHex(@"#6E6E73")];
+    [undoBtn addTarget:self action:@selector(handleUndoTap) forControlEvents:UIControlEventTouchUpInside];
+    UIButton *redoBtn = [self makeSymbolButton:@"arrow.uturn.forward" tint:ONColorFromHex(@"#6E6E73")];
+    [redoBtn addTarget:self action:@selector(handleRedoTap) forControlEvents:UIControlEventTouchUpInside];
+    backBtn.frame = CGRectMake(8, 4, 40, 40);
+    _titleLabel.frame = CGRectMake(50, 4, 150, 40);
+    undoBtn.frame = CGRectMake(204, 4, 40, 40);
+    redoBtn.frame = CGRectMake(246, 4, 40, 40);
+    for (UIView *v in @[backBtn, _titleLabel, undoBtn, redoBtn]) [_topNav addSubview:v];
+    [self addSubview:_topNav];
+
+    // 3. Bottom Floating Liquid Glass Tool + Color Pill (56pt capsule)
+    _dock = ONMakeLiquidGlassPill(28.0, dark);
+    _activeIndicator = [[UIView alloc] initWithFrame:CGRectMake(8, 6, 44, 44)];
+    _activeIndicator.backgroundColor = [ONColorFromHex(@"#D97706") colorWithAlphaComponent:0.16];
+    _activeIndicator.layer.cornerRadius = 22.0;
+    _activeIndicator.layer.cornerCurve = kCACornerCurveContinuous;
+    [_dock addSubview:_activeIndicator];
+
+    _toolIds = @[@"pen", @"highlighter", @"eraser", @"lasso", @"shape", @"text", @"laser"];
+    NSArray<NSString *> *syms = @[@"pencil.tip", @"highlighter", @"eraser", @"lasso", @"circle.square", @"character.cursor.ibeam", @"scope"];
+    NSMutableArray *tBtns = [NSMutableArray array];
+    for (NSUInteger i = 0; i < _toolIds.count; i++) {
+        UIButton *b = [self makeSymbolButton:syms[i] tint:(i == 0 ? ONColorFromHex(@"#D97706") : ONColorFromHex(@"#6E6E73"))];
+        b.tag = (NSInteger)i;
+        b.frame = CGRectMake(8 + (CGFloat)i * 46, 6, 44, 44);
+        [b addTarget:self action:@selector(handleToolTap:) forControlEvents:UIControlEventTouchUpInside];
+        [_dock addSubview:b];
+        [tBtns addObject:b];
+    }
+    _toolButtons = tBtns;
+
+    _swatchHexes = @[@"#1D1D1F", @"#D97706", @"#2563EB", @"#DC2626", @"#059669"];
+    NSMutableArray *sBtns = [NSMutableArray array];
+    CGFloat sx0 = 8 + (CGFloat)_toolIds.count * 46 + 10;
+    for (NSUInteger i = 0; i < _swatchHexes.count; i++) {
+        UIButton *sb = [UIButton buttonWithType:UIButtonTypeCustom];
+        sb.tag = (NSInteger)i;
+        sb.frame = CGRectMake(sx0 + (CGFloat)i * 30, 16, 24, 24);
+        sb.layer.cornerRadius = 12.0;
+        sb.backgroundColor = ONColorFromHex(_swatchHexes[i]);
+        sb.layer.borderWidth = i == 0 ? 2.5 : 1.0;
+        sb.layer.borderColor = (i == 0 ? ONColorFromHex(@"#D97706") : [UIColor colorWithWhite:1.0 alpha:0.35]).CGColor;
+        [sb addTarget:self action:@selector(handleSwatchTap:) forControlEvents:UIControlEventTouchUpInside];
+        [_dock addSubview:sb];
+        [sBtns addObject:sb];
+    }
+    _swatchButtons = sBtns;
+    [self addSubview:_dock];
+    [self syncConfig];
+    return self;
+}
+
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    UIView *v = [super hitTest:point withEvent:event];
+    // Pass touches outside floating Liquid Glass pills directly through to the Metal canvas.
+    return (v == self) ? nil : v;
+}
+
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    UIEdgeInsets sa = self.safeAreaInsets;
+    CGFloat w = self.bounds.size.width;
+    CGFloat h = self.bounds.size.height;
+    _topNav.frame = CGRectMake(MAX(16.0, sa.left + 12.0), MAX(14.0, sa.top + 8.0), 294.0, 48.0);
+    CGFloat dockW = MIN(w - 24.0, 8.0 + (CGFloat)_toolIds.count * 46.0 + 10.0 + (CGFloat)_swatchHexes.count * 30.0 + 8.0);
+    _dock.frame = CGRectMake((w - dockW) * 0.5, h - MAX(20.0, sa.bottom + 14.0) - 56.0, dockW, 56.0);
+}
+
+- (UIButton *)makeSymbolButton:(NSString *)name tint:(UIColor *)tint {
+    UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
+    UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:17.0 weight:UIImageSymbolWeightMedium];
+    UIImage *img = [UIImage systemImageNamed:name withConfiguration:cfg];
+    [b setImage:img forState:UIControlStateNormal];
+    b.tintColor = tint;
+    return b;
+}
+
+- (void)setTitleText:(NSString *)title {
+    _titleLabel.text = title.length ? title : @"OpenNote";
+}
+
+- (void)syncConfig {
+    NSDictionary *cfg = @{
+        @"tool": _activeTool,
+        @"color": _activeColor,
+        @"width": [_activeTool isEqualToString:@"highlighter"] ? @14.0 : @2.4,
+        @"eraserMode": @"partial",
+        @"eraserRadius": @14.0,
+    };
+    NSData *d = [NSJSONSerialization dataWithJSONObject:cfg options:0 error:nil];
+    if (d) {
+        NSString *s = [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding];
+        if (s) opennote_editor_config(s.UTF8String);
+    }
+    if (self.onToolChanged) self.onToolChanged(_activeTool, _activeColor);
+}
+
+- (void)selectToolAtIndex:(NSUInteger)idx {
+    if (idx >= _toolIds.count) return;
+    _activeTool = _toolIds[idx];
+    if ([_activeTool isEqualToString:@"text"]) [_textProxy becomeFirstResponder];
+    else [_textProxy resignFirstResponder];
+
+    UIButton *target = _toolButtons[idx];
+    [UIView animateWithDuration:0.32 delay:0 usingSpringWithDamping:1.0 initialSpringVelocity:0 options:UIViewAnimationOptionBeginFromCurrentState animations:^{
+        self->_activeIndicator.frame = target.frame;
+        for (NSUInteger i = 0; i < self->_toolButtons.count; i++) {
+            self->_toolButtons[i].tintColor = (i == idx) ? ONColorFromHex(@"#D97706") : ONColorFromHex(@"#6E6E73");
+        }
+    } completion:nil];
+    [[[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight] impactOccurred];
+    [self syncConfig];
+}
+
+- (void)togglePenEraser {
+    NSUInteger idx = [_activeTool isEqualToString:@"eraser"] ? 0 : 2;
+    [self selectToolAtIndex:idx];
+}
+
+- (void)handleToolTap:(UIButton *)sender {
+    [self selectToolAtIndex:(NSUInteger)sender.tag];
+}
+
+- (void)handleSwatchTap:(UIButton *)sender {
+    NSUInteger idx = (NSUInteger)sender.tag;
+    if (idx >= _swatchHexes.count) return;
+    _activeColor = _swatchHexes[idx];
+    for (NSUInteger i = 0; i < _swatchButtons.count; i++) {
+        _swatchButtons[i].layer.borderWidth = (i == idx) ? 2.5 : 1.0;
+        _swatchButtons[i].layer.borderColor = ((i == idx) ? ONColorFromHex(@"#D97706") : [UIColor colorWithWhite:1.0 alpha:0.35]).CGColor;
+    }
+    [self syncConfig];
+}
+
+- (void)handleUndoTap {
+    opennote_editor_undo();
+    [[[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight] impactOccurred];
+}
+
+- (void)handleRedoTap {
+    opennote_editor_redo();
+    [[[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight] impactOccurred];
+}
+
+- (void)handleBackTap {
+    [_textProxy resignFirstResponder];
+    opennote_store_save_active();
+    if (self.onExitNative) self.onExitNative();
+}
+
+@end
+
 #pragma mark - View controller
 
 @interface ONViewController : UIViewController <WKScriptMessageHandlerWithReply, WKScriptMessageHandler, WKUIDelegate, WKNavigationDelegate, UIPencilInteractionDelegate, UIDocumentPickerDelegate>
 @property (nonatomic, strong) WKWebView *webView;
 @property (nonatomic, strong) ONRustCanvasView *rustCanvasView;
+@property (nonatomic, strong) ONNativeChromeView *nativeChromeView;
 @property (nonatomic, strong) ONSchemeHandler *schemeHandler;
 @property (nonatomic, strong) NSURLSession *session;
 @property (nonatomic, strong) ONInkView *inkView;
@@ -1590,7 +2112,7 @@ static void ONStartCanvasThread(void) {
         NSString *oa = oj ? [[NSString alloc] initWithData:oj encoding:NSUTF8StringEncoding] : nil;
         if (oa.length > 2) otaVerJs = [oa substringWithRange:NSMakeRange(1, oa.length - 2)];
     }
-    NSString *bootstrap = [NSString stringWithFormat:@"window.OpenNoteNative = { platform: 'ios', version: '%@', fullFrameRate: %@, pageRate: '%@', unlockFailed: %@, maxFps: %ld, nativePinch: true, rustInk: true, nativeCanvas: %@, nativeViewport: %@, lowPower: %@, thermal: %ld, nativeCrash: %@, otaSupported: true, otaVersion: %@, otaRolledBack: %@ };",
+    NSString *bootstrap = [NSString stringWithFormat:@"window.OpenNoteNative = { platform: 'ios', version: '%@', fullFrameRate: %@, pageRate: '%@', unlockFailed: %@, maxFps: %ld, nativePinch: true, rustInk: true, shellLaser: true, nativeCanvas: %@, nativeViewport: %@, lowPower: %@, thermal: %ld, nativeCrash: %@, otaSupported: true, otaVersion: %@, otaRolledBack: %@ };",
                                                      kVersion, fullFrameRate ? @"true" : @"false", pageRate, unlockFailed ? @"true" : @"false", (long)ONMaxFramesPerSecond(),
                                                      nativeCanvas ? @"true" : @"false", nativeCanvas ? @"true" : @"false", info.lowPowerModeEnabled ? @"true" : @"false", (long)info.thermalState, nativeCrashJs,
                                                      otaVerJs, otaRolledBack ? @"true" : @"false"];
@@ -1634,9 +2156,20 @@ static void ONStartCanvasThread(void) {
     [self.webView addSubview:self.inkView];
     self.pinchOverlay = [[ONPinchOverlay alloc] initWithHost:self.webView];
 
+    opennote_store_open(ONStorePath().UTF8String);
+    if (self.rustCanvasView) {
+        self.nativeChromeView = [[ONNativeChromeView alloc] initWithFrame:self.view.bounds];
+        self.nativeChromeView.hidden = YES;
+        __weak typeof(self) weakSelf = self;
+        self.nativeChromeView.onExitNative = ^{
+            [weakSelf setNativeEditorMode:NO noteId:nil];
+        };
+        [self.view addSubview:self.nativeChromeView];
+    }
+
     UIPencilInteraction *pencil = [[UIPencilInteraction alloc] init];
     pencil.delegate = self;
-    [self.webView addInteraction:pencil];
+    [self.view addInteraction:pencil];
 
     NSURLSessionConfiguration *sc = [NSURLSessionConfiguration defaultSessionConfiguration];
     sc.timeoutIntervalForRequest = 300;
@@ -1866,6 +2399,11 @@ static void ONStartCanvasThread(void) {
             [g impactOccurred];
         }
         replyHandler(@{}, nil);
+    } else if ([cmd isEqualToString:@"nativeEditor"]) {
+        BOOL open = [msg[@"open"] boolValue];
+        NSString *noteId = [msg[@"noteId"] isKindOfClass:[NSString class]] ? msg[@"noteId"] : nil;
+        [self setNativeEditorMode:open noteId:noteId];
+        replyHandler(@{@"ok": @YES, @"open": @(open)}, nil);
     } else if ([cmd isEqualToString:@"rust"]) {
         [self handleRust:msg reply:replyHandler];
     } else {
@@ -2211,7 +2749,44 @@ static void ONRemoveScribble(UIView *view) {
     [self powerChanged];
 }
 
+- (void)setNativeEditorMode:(BOOL)active noteId:(NSString *)noteId {
+    ONWindow *win = (ONWindow *)self.view.window;
+    if (!self.rustCanvasView || !self.nativeChromeView) return;
+    if (active) {
+        if (noteId.length > 0) {
+            CGSize sz = self.view.bounds.size;
+            CGFloat sc = self.view.window.screen.scale ?: [UIScreen mainScreen].scale;
+            BOOL dark = (self.traitCollection.userInterfaceStyle == UIUserInterfaceStyleDark);
+            char *resC = opennote_store_open_note_in_canvas(noteId.UTF8String, sz.width, sz.height, sc, dark);
+            if (resC) {
+                NSData *d = [NSData dataWithBytes:resC length:strlen(resC)];
+                opennote_store_free(resC);
+                NSDictionary *info = [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
+                if ([info[@"title"] isKindOfClass:[NSString class]]) {
+                    [self.nativeChromeView setTitleText:info[@"title"]];
+                }
+            }
+        }
+        atomic_store(&gNativeEditorActive, true);
+        self.inkView.hidden = YES;
+        self.webView.hidden = YES;
+        self.nativeChromeView.hidden = NO;
+        win.nativeEditorActive = YES;
+    } else {
+        atomic_store(&gNativeEditorActive, false);
+        win.nativeEditorActive = NO;
+        self.nativeChromeView.hidden = YES;
+        self.webView.hidden = NO;
+        self.inkView.hidden = NO;
+    }
+}
+
 - (void)pencilInteractionDidTap:(UIPencilInteraction *)interaction {
+    ONWindow *win = (ONWindow *)self.view.window;
+    if (win.nativeEditorActive) {
+        [self.nativeChromeView togglePenEraser];
+        return;
+    }
     [self.webView evaluateJavaScript:@"window.dispatchEvent(new CustomEvent('opennote:pencilDoubleTap'))" completionHandler:nil];
 }
 
@@ -2286,6 +2861,7 @@ static void ONRemoveScribble(UIView *view) {
     window.booster = [[ONFrameRateBooster alloc] init];
     window.inkView = vc.inkView;
     window.rustCanvasView = vc.rustCanvasView;
+    window.nativeChromeView = vc.nativeChromeView;
     self.window = window;
     [self.window makeKeyAndVisible];
     return YES;

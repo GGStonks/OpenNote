@@ -48,6 +48,19 @@
  *                                                 reaches the screen after it is drawn)
  *   e                                             the page shows the drawing: clear
  *   c                                             cancel: clear now
+ *   L,1,left,top,w,rw,h,rh,ox,oy,k,clipX,clipY,clipW,clipH,ms,trailW,haloR,dotR,<trail r,g,b,a>,<halo r,g,b,a>,<dot r,g,b,a>
+ *                                                 the laser tool is the active tool and the pen
+ *                                                 touch now down (or just lifted) is its gesture:
+ *                                                 the shell draws it from its own samples, from the
+ *                                                 touch's first (the trail fading over ms, the dot
+ *                                                 and its halo while the pen is down; sizes in view
+ *                                                 units) and hands each sample to Rust, which turns
+ *                                                 it into page px as toPoint does (left..rh exact)
+ *                                                 and mirrors it to the cast (crates/native
+ *                                                 opennote_laser); drawn at ox + x * k. Only to
+ *                                                 shells with `shellLaser` (older ones ignore it)
+ *   L,0                                           the laser tool is no longer the active tool: the
+ *                                                 shell drops its laser
  */
 import type { SmoothLiveStroke } from './smoothLiveStroke';
 
@@ -110,6 +123,53 @@ function shellComputesLine(): boolean {
   const android = w.OpenNoteInk?.rustInk;
   // Android's is a method of the plugin's JavaScript interface (it has the Rust library loaded).
   return !!(w.OpenNoteNative?.rustInk || (typeof android === 'function' ? android.call(w.OpenNoteInk) : android));
+}
+
+/**
+ * The shell draws the laser itself from its own pen samples and mirrors it to the cast (`L`):
+ * iOS `OpenNoteNative.shellLaser`, Android `OpenNoteInk.shellLaser()` (the Rust library loaded).
+ */
+export function shellDrawsLaser(): boolean {
+  const w = window as unknown as { OpenNoteNative?: { shellLaser?: boolean }; OpenNoteInk?: { shellLaser?: boolean | (() => boolean) } };
+  const android = w.OpenNoteInk?.shellLaser;
+  if (!NativeInk.available) return false;
+  return !!(w.OpenNoteNative?.shellLaser || (typeof android === 'function' ? android.call(w.OpenNoteInk) : android));
+}
+
+/** The laser's look (CanvasPage drawLaser): colours, sizes in page px at zoom 1, the trail's life. */
+export interface LaserLook {
+  trailMs: number;
+  trail: string;
+  trailWidth: number;
+  halo: string;
+  haloR: number;
+  dot: string;
+  dotR: number;
+}
+
+/**
+ * The pen touch now down is a laser gesture the shell draws (`L,1`): `rect` the canvas's rect and
+ * `size` the page's (CanvasPage toPoint), `k` the laser's scale in page px (1 / zoom, as drawLaser).
+ */
+export function shellLaserBegin(
+  rect: { left: number; top: number; width: number; height: number },
+  size: { w: number; h: number },
+  tf: InkTransform,
+  look: LaserLook,
+  k: number,
+): void {
+  if (!NativeInk.available) return;
+  // Exact numbers (as `r`): Rust turns the shell's samples into the page's points with them.
+  const exact = [rect.left, rect.top, size.w, rect.width, size.h, rect.height, tf.ox, tf.oy, tf.k].map(String);
+  const view = k * tf.k;
+  const sizes = [look.trailMs, look.trailWidth * view, look.haloR * view, look.dotR * view].map(f);
+  const colours = [look.trail, look.halo, look.dot].flatMap((c) => rgba(c)).map(String);
+  send!(['L', '1', ...exact, f(tf.clip.x), f(tf.clip.y), f(tf.clip.w), f(tf.clip.h), ...sizes, ...colours].join(','));
+}
+
+/** The laser tool is no longer the active tool (`L,0`). */
+export function shellLaserEnd(): void {
+  if (NativeInk.available) send!('L,0');
 }
 
 let send: Sender | null | undefined;

@@ -211,8 +211,9 @@ Smoothness lives in the camera, which the DOM and the canvas share; never in one
   and follows the camera only while a block near the view has no picture (CanvasPage
   `onBlocksNative`) or a box is edited (a selection's frame, handles and glow hide while the view
   moves, as the lasso bar). A picture drawn again at a new zoom
-  keeps the old one under it until decoded (`prev`: never a blank block). TikZ on dark paper (a
-  CSS filter) stays the page's. Each batch logs `block-pictures` (drawn, ms, slowestMs).
+  keeps the old one under it until decoded (`prev`: never a blank block). TikZ on dark paper is darkened
+  in its picture as the page's CSS filter darkens it (blockPictures `darkenTikz`: invert(1)
+  hue-rotate(180deg) in sRGB, 0 difference from Chromium's filter; the picture keyed `ink|dark`). Each batch logs `block-pictures` (drawn, ms, slowestMs).
   `--native --only nativeblocks [--shots <dir>]` (now and then, 3 runs in about 15 on 3.0.19 and
   3.1.1, the fit view ends with the page still showing its 5 blocks over the canvas's drawn
   pictures, `block-pictures` 5 of 5: not caught with the poll logged; run it again before chasing).
@@ -250,7 +251,17 @@ Smoothness lives in the camera, which the DOM and the canvas share; never in one
   selection's committed move, resize, stretch or turn (S2 step 5): useNoteEditor `commitPage`'s
   answer asks `documentTransform` (selected items whole, the rest by key) and commits Rust's items
   when they are its own within 1e-6 px (`doccheck transforms applied`: 4 of 4, longest wait
-  30 ms). The lasso
+  30 ms), and a Draw tool stroke: CanvasPage's commit asks `documentDraw` (crates/shapes
+  `draw_tool` on Rust's copy from the samples the page's tool was fed; the page's strokes by key,
+  Rust's stroke whole) and commits Rust's stroke when it is its own within 1e-6 px (`doccheck draw
+  tool applied`: 4 of 4, longest wait 9 ms), a stroke snapped by holding (`documentSnap`: pen,
+  highlighter, Draw tool; `doccheck snaps applied` 4 of 4), a shape handle's drag
+  (`documentHandle`: the page's snapping, crates/shapes `angle_snap` / `drag_handle`; 2 of 2) and
+  the points of a pen or highlighter stroke made of the shell's samples (`documentPen`: CanvasPage
+  keeps them as the shell sent them, Rust runs live.rs's session on them, `Live::add_at`;
+  `doccheck shell strokes applied` 2 of 2). live.rs's densifier must stay the page's at every zoom
+  (`crates/native/tests/live.rs` runs the references at 1x and 4x: a Rust-only threshold scaled
+  by the zoom kept samples the page drops past 175 %). The lasso
   is answered from the copy (`documentSelect`; the page's selectInLasso when it cannot).
   `opennote_doc_check` = '1' also computes each lasso both ways (`doc-check`). and redoes each eraser gesture in Rust
   (crates/ink, on the page as it was before it: the gesture's changes taken back) against the
@@ -307,7 +318,7 @@ Smoothness lives in the camera, which the DOM and the canvas share; never in one
   (passes at 0.4 / 1.0 / 8 %; DejaVu Sans's FreeType hinting in WebKitGTK is the last tenths;
   Chromium's drawing is printed for information only).
   In the canvas (step 4b): with the text engine in the library (`info` lists `textPicture`: the
-  bench's stand-in shell; the apps' builds not yet, their fonts are step 3) each text box near
+  bench's stand-in shell and, since step 3, the apps' builds, scripts/build-rust.sh) each text box near
   the view is drawn by Rust from its copy of the note (blockPictures `rustBlock` → rustCore
   `rustTextPicture` → crates/native `textPicture`), a picture with no file (picture.rs
   `Kind::Drawn`, `rust-text:<n>` among the page's picture keys) drawn again by the library's
@@ -315,6 +326,19 @@ Smoothness lives in the camera, which the DOM and the canvas share; never in one
   for a zoom (`anyZoom`). Its typefaces are the page's CSS stacks (textStyle.ts `fontStack`)
   resolved in the font database as a browser picks (crates/text `resolve_family`). Without it,
   the page's bitmap as before. `--native --only nativeblocks` (pictures `drawn`: Rust's).
+  The devices' fonts (step 3): fontdb finds none on iOS or Android by itself (iOS takes its Linux
+  branch); crates/text loads the folders the font census found readable (`IOS_FONTS`: 263 files
+  in /System/Library/Fonts and FontServices' PingFang, 3.1.1's report; `ANDROID_FONTS`:
+  /system/fonts, /product/fonts), mapped not read, and sets the generic families as each web view
+  resolves them (`system-ui` San Francisco's hidden family on iOS, Roboto on Android; `font-census`
+  lists how each of TEXT_FONTS resolves). Rust draws the text boxes in the apps only once the
+  device's own check trusts it (rustCore `textTrusted`): until then each box near the view is
+  drawn by the page and laid out by Rust from its copy against where WebKit started the lines of
+  the page's own element (blockPictures `domLineStarts`, crates/native `textCheck`), counted per
+  app version in localStorage `opennote_text_check_v1`: 8 boxes the same and none differing turn
+  it on, a difference keeps it off (`text-check` / `text-checks` crumbs); `opennote_rust_text`
+  '1' / '0' overrides. `nativeblocks` runs the check first (this PC's Chromium: 2 of 2), then
+  forces it.
 - The pen pins the camera (crates/viewport `Viewport::pen`, viewport_service `pen`): when the
   Pencil / stylus touches the glass the camera stops where it shows (a palm taken for a scroll, a
   glide, a pinch's zoom, a settle: committed as shown, within the zoom's and scroll's limits; a
@@ -622,6 +646,19 @@ show the iPad's compositing cost).
   `c` once the trail has faded); elsewhere an SVG changed in place. WebKit painted that SVG and
   its drop-shadow filter every frame the pen pointed. `--native --only pen` (the shell's
   drawings, the page's SVG left empty, the clear). 3.0.0 added the button wired to nothing.
+  Shells that advertise `shellLaser` (iOS `OpenNoteNative.shellLaser`, Android
+  `OpenNoteInk.shellLaser()`: the Rust library loaded) draw a pen's laser themselves, from their
+  own samples on every touch event: at the pen's pointerdown the page sends `L,1` (nativeInk.ts
+  `shellLaserBegin`: the canvas's rect and size, exact as for `r`, its transform and clip,
+  `LASER_LOOK`'s colours and sizes in view units, the trail's time), the shell draws that touch
+  from its first sample (`ONInkView` / `InkOverlay` `laserBegin`, a display link / frame
+  callbacks until the trail has faded) and hands each sample to Rust (`opennote_laser`, JNI
+  `laser`), which turns it into the page's point as `toPoint` does and mirrors it to the cast as
+  `mirrorLaser` did (`the_shells_laser_mirrors_what_the_page_did`, `tests/jni/run.sh`); `L,0`
+  when the laser tool is put down. The page then neither draws nor mirrors a pen's laser; a
+  finger's stays the page's (`d`). The first dot waits for the page's `L,1` (a pen touching the
+  dock is no laser). The bench's stand-in shell does not advertise it (`--only pen` checks the
+  page's route): the shells' drawing is still to be seen on the devices.
 - After a zoom the content is placed exactly: positions from getBoundingClientRect, and the scroll
   rounding absorbed by a sub-pixel CSS `translate` on the content (only under 1 px).
 - Hold to snap: the pen must be held still `PEN_HOLD_MS` (1 s; the Draw tool `SHAPE_HOLD_MS`, 0.45 s)
