@@ -1128,6 +1128,18 @@ pub(crate) fn native_before(page: &str, open: bool) -> Option<Before> {
     })
 }
 
+/// Whether `native_before` would find `page` free.
+pub(crate) fn native_free(page: &str) -> bool {
+    with_doc(|d| d.gesture.is_none() && d.pages.contains_key(page))
+}
+
+/// An open native edit starts over: the copy as it was before it, the edit still open.
+pub(crate) fn native_restart(before: &Before) {
+    with_doc(|d| {
+        d.pages.insert(before.0.id.clone(), before.0.clone());
+    });
+}
+
 /// A native edit ended: what it changed is one undo step of the note's history, beside the page's
 /// own, and is put aside for the page to take (`documentTake`). False when it changed nothing.
 pub(crate) fn native_commit(before: Before) -> bool {

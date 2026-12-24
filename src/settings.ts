@@ -31,6 +31,8 @@ export interface AppSettings {
   autoInstallOta: boolean;
   /** Developer setting: show live frame rate (FPS) on-screen while using the app. */
   showFps: boolean;
+  /** Developer setting: in the native canvas, the pen's eraser is Rust's from its first sample (docs/native-editor.md S3 step 9). */
+  rustEraser: boolean;
 }
 
 const KEY = 'opennote_settings_v2';
@@ -68,6 +70,7 @@ export function defaultSettings(): AppSettings {
     checkUpdates: true,
     autoInstallOta: true,
     showFps: false,
+    rustEraser: false,
   };
 }
 

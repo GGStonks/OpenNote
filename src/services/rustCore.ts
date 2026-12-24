@@ -680,8 +680,20 @@ export function documentNative(): Promise<void> {
 }
 if (typeof window !== 'undefined') (window as unknown as { __opennoteNativeEdits?: unknown }).__opennoteNativeEdits = documentNative;
 
+/** What is queued for Rust's copy or on its way. */
+let docWaiting = 0;
+
+/**
+ * Rust's copy is the note as the page has it now, nothing on its way: a gesture may be Rust's from
+ * its first sample (it reaches Rust by another route than the page's changes, and could overtake one).
+ */
+export function documentInStep(): boolean {
+  return docOn && !docWaiting && !docPending && !!docNote && docNote === docSource?.();
+}
+
 function docQueue(f: () => Promise<void>): Promise<void> {
-  const run = docTail.then(f).catch((err) => {
+  docWaiting++;
+  const run = docTail.then(f).finally(() => { docWaiting--; }).catch((err) => {
     // Rust's copy is no longer known to be the page's: sent whole with the next change.
     docHeld.clear();
     crashLog.event('document-sync-failed', { error: err instanceof Error ? err.message : String(err) });

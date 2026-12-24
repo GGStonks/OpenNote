@@ -267,7 +267,31 @@ replacement has shipped and matched it.
      - Tests `native_ink_shows_in_the_scenes_the_page_sent_in_its_place`,
        `native_ink_goes_to_the_scene_of_the_sheet_that_owns_it`; `--native --only nativeedit`
        (capsules drawn with the page told of nothing, and after it has merged).
-     Next, before the shells can turn it on: the web view stays shown and streams the sheets as they
+  9. A gesture Rust's from the pen's first sample, the page's toolbar staying (in, off by default:
+     Settings > Diagnostics > Fast eraser): the eraser, whose page side costs the most.
+     - The page decides at the pen's touch, as for the live ink (`r`) and the laser (`L`): with the
+       setting on, a shell that advertises `shellEraser` and Rust's copy in step with the note
+       (rustCore `documentInStep`: nothing of the page's queued or on its way), it sends `E` (its
+       canvas's rect, the eraser's size, mode and hold; src/ink/nativeInk.ts) and does nothing more.
+     - The shell (`ONInkView` / `InkOverlay` `eraseBegin`) gives Rust the touch's samples from the
+       first (`opennote_shell_erase_*`); crates/native `eraser.rs` cuts the copy as they come, the
+       render thread shows the ink going, the ring and a snapped shape's band before each frame
+       (`eraser::frame`), and the page takes one edit at the lift.
+     - Every `E` is answered once (`__opennoteShellErase`): 'done' with its samples and hits (the
+       crash log's `erase`, `shell: true`), or 'refused', and the page then erases along the same
+       places itself when the pen lifts.
+     - The eraser is the page's: its size in page px (the native editor's was in view px), each
+       sample, hold to snap and the shape sized by the pen, erased along once a frame. It also
+       erases between samples, where the page's leaves ink under a fast pen.
+     - `--native --only shellerase [--part stroke|partial|rest]` (a zigzag of 1.2 s at 150 % over
+       3,031 strokes, page CPU 4x slower): the same strokes gone and the same cuts as the page's
+       (169,108 and 170,395 page px of ink left by both), main thread 4,287 -> 103 ms (whole
+       strokes) and 6,661 -> 113 ms (precision), longest frame 66.7 and 100 -> 16.8 ms; undone in
+       one step, snapped, refused, twice in a row. Tests in `eraser.rs`; `tests/jni/run.sh`. Not run
+       on a device yet: the setting stays off until it has been.
+     - Next by the same route: the lasso and a selection's drag, then the pen (its line is Rust's
+       already; its commit is still the page's).
+     Next, before the shells can turn the whole editor on: the web view stays shown and streams the sheets as they
      come near (hidden, it gets no frames, so a sheet scrolled to would have no ink); pictures and
      text boxes moved or edited natively show once the page has drawn them again; the shells stop
      opening a note from the store; the text keyboard.

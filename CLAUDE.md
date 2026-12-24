@@ -292,6 +292,15 @@ Smoothness lives in the camera, which the DOM and the canvas share; never in one
   once: Rust changes the scenes the page sent (canvas_service `show_native_ink`, strokes found by
   the page's key: `itemKey` names a stroke to the canvas and to the copy alike), and does it again
   to a scene the page sends before it has taken the edit. `--native --only nativeedit`.
+  The pen's eraser can be Rust's from its first sample (S3 step 9; AppSettings `rustEraser`, off by
+  default, Settings > Diagnostics > Fast eraser, only shown where the shell has `shellEraser`): at the
+  pointerdown the page sends `E` (nativeInk.ts) and does nothing more; the shell feeds its samples to
+  crates/native eraser.rs, the render thread shows the ink going each frame, the page takes the one
+  edit at the lift. Only with nothing of the page's on its way to Rust's copy (`documentInStep`: `E`
+  takes another route and could overtake a commit). Every `E` is answered once: 'done' or 'refused'
+  (the page then erases there itself). A change to the page's eraser is made in both. `--native --only
+  shellerase [--part stroke|partial|rest]`: the same ink left as by the page, main thread 4.3 s ->
+  0.1 s for a 1.2 s zigzag at CPU 4x.
   Text in Rust (docs/native-editor.md S3, crates/text, cosmic-text 0.19.0 pinned): cosmic-text
   only shapes; lines are broken in crates/text by WebKit's own procedure (`nextBreakablePosition`),
   not Unicode's alone nor cosmic-text's wrapping: after every space (spaces hang at the line's

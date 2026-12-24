@@ -14,7 +14,8 @@ import { crashLog } from '../services/crashLog';
 import { SampleDensifier } from '../ink/densify';
 import { RecordedSample, penRecorder } from '../ink/penRecorder';
 import { PencilListener, PencilSample, nativePencil } from '../ink/nativePencil';
-import { InkTransform, LaserLook, NativeInk, ShellLine, nativeInkUnit, shellDrawsLaser, shellLaserBegin, shellLaserEnd } from '../ink/nativeInk';
+import { InkTransform, LaserLook, NativeInk, ShellLine, nativeInkUnit, onShellErase, shellDrawsLaser, shellEraseBegin, shellErases, shellLaserBegin, shellLaserEnd } from '../ink/nativeInk';
+import { loadSettings } from '../settings';
 import { record } from '../ink/inkRecorder';
 import { tileWork } from '../editor/tileWork';
 import { CONTENT_PLACED, FIT_MARGIN } from '../editor/useViewport';
@@ -27,7 +28,7 @@ import { prewarmTools } from '../editor/prewarm';
 import { ShapeHandle, SnapAdjust, adjustSnappedShape, dragHandle, shapeHandles } from '../editor/shapeEdit';
 import { XY } from '../ink/spline';
 import { haptic } from '../platform';
-import { cameraFeed, canvasFellBack, canvasHealth, deskRgba, documentErase, documentEraseCheck, documentDraw, documentDrawCheck, documentHandle, documentPen, documentSnap, documentSelect, documentSnapCheck, documentTransform, documentTransformCheck, documentStart, documentStop, fallBackFromNativeCanvas, forgetImage, imageKey, mirrorLaser, rustCanvasImageStatus, rustGetCanvasStats, rustSetCanvasFrame, rustSetCanvasOverlay, rustSetCanvasScene, rustSetCanvasSelection } from '../services/rustCore';
+import { cameraFeed, canvasFellBack, canvasHealth, deskRgba, documentErase, documentEraseCheck, documentDraw, documentDrawCheck, documentHandle, documentInStep, documentNative, documentPen, documentSnap, documentSelect, documentSnapCheck, documentTransform, documentTransformCheck, documentStart, documentStop, fallBackFromNativeCanvas, forgetImage, imageKey, mirrorLaser, rustCanvasImageStatus, rustGetCanvasStats, rustSetCanvasFrame, rustSetCanvasOverlay, rustSetCanvasScene, rustSetCanvasSelection } from '../services/rustCore';
 import { useCanvasPageStream, useSheetWindow } from '../services/canvasPages';
 import { GestureBus } from '../editor/gestures';
 import {
@@ -2418,6 +2419,62 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
     }
   };
 
+  /** The eraser gesture ends: one undo step. */
+  const endErase = () => {
+    const log = eraseLog.current;
+    eraseLog.current = null;
+    // The gesture's result as Rust makes it, applied when it is the page's own (S2 step 3).
+    const pid = page.id;
+    editor.endGesture(
+      log ? (own) => documentErase(pid, log.mode, log.r, log.at, own) : undefined,
+      log
+        ? () => {
+            // Each gesture: how many of its erase calls changed the page (0: it erased nothing).
+            crashLog.event('erase', { mode: log.mode, calls: log.at.length, hits: log.hits, zoom: +zoomRef.current.toFixed(3) });
+            documentEraseCheck(pid, log.mode, log.r, log.at);
+          }
+        : undefined
+    );
+  };
+
+  /**
+   * Eraser gestures given to Rust whole (nativeInk.ts `E`, docs/native-editor.md S3 step 9), until
+   * the shell has answered for each: where the page saw the pen, to erase there itself should Rust
+   * refuse one.
+   */
+  const shellErase = useRef<{ pointerId: number; at: { x: number; y: number }[]; down: boolean; refused: boolean }[]>([]);
+  /** The newest of them while its pen is down. */
+  const shellErasing = () => {
+    const g = shellErase.current[shellErase.current.length - 1];
+    return g?.down ? g : null;
+  };
+  /** A refused one whose pen has lifted: erased by the page after all. */
+  const eraseRefused = () => {
+    const g = shellErase.current[0];
+    if (!g?.refused || g.down) return;
+    shellErase.current.shift();
+    editor.beginGesture();
+    eraseMade.current = new Set();
+    eraseLog.current = null;
+    eraseAlong(g.at);
+    endErase();
+  };
+  const shellEraseAnswer = useRef<Parameters<typeof onShellErase>[0]>(() => {});
+  shellEraseAnswer.current = (what, samples, hits) => {
+    if (what === 'snapped') haptic('snap');
+    else if (what === 'refused') {
+      if (shellErase.current[0]) shellErase.current[0].refused = true;
+      crashLog.event('erase', { shell: 'refused' });
+      eraseRefused();
+    } else {
+      // The page may hear of the lift only after this.
+      if (shellErase.current.shift()?.down) gestures.inking = false;
+      crashLog.event('erase', { shell: true, mode: toolsRef.current.eraserMode, calls: samples, hits, zoom: +zoomRef.current.toFixed(3) });
+      void documentNative();
+    }
+  };
+  useEffect(() => (isNative ? onShellErase((...a) => shellEraseAnswer.current(...a)) : undefined), [isNative]);
+
   /**
    * An eraser held still and snapped erases along the clean shape instead of the line drawn: what
    * the drawn line erased comes back and the shape's outline is erased, again (once a frame) each
@@ -2707,6 +2764,20 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
       /* ignore */
     }
     rectCache.current = null;
+    // The eraser is Rust's whole gesture when its copy is the note as it is now.
+    if (tool === 'eraser' && e.pointerType === 'pen' && isNative && shellErases() && documentInStep() && loadSettings().rustEraser) {
+      const at = toPoint(e, 0);
+      shellErase.current.push({ pointerId: e.pointerId, at: [{ x: at.x, y: at.y }], down: true, refused: false });
+      const { eraserSize: radius, eraserMode, holdToSnap: hold } = toolsRef.current;
+      shellEraseBegin(canvasRect(), sizeRef.current, { radius, zoom: zoomRef.current, partial: eraserMode === 'partial', hold });
+      // The canvas shows its ring: the page's own (a hovering pen's) goes.
+      eraserPos.current = null;
+      requestRender();
+      releaseLive();
+      gestures.inking = true;
+      gestures.inkingWith = 'pen';
+      return;
+    }
     // In the apps the shell draws pen strokes (NativeInk): the live canvas is not needed for them
     // (the Draw tool still shows its measurements there).
     if (!((tool === 'pen' || tool === 'lasso') && NativeInk.available)) claimLive();
@@ -2783,6 +2854,16 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
   const onPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
     if (laser.current?.down && laser.current.pointerId === e.pointerId) {
       laserAt(e, true);
+      return;
+    }
+    const erasing = shellErasing();
+    if (erasing) {
+      if (e.pointerId !== erasing.pointerId) return;
+      const all = e.nativeEvent.getCoalescedEvents?.() ?? [];
+      for (const q of all.length ? all : [e.nativeEvent]) {
+        const at = toPoint(q, 0);
+        erasing.at.push({ x: at.x, y: at.y });
+      }
       return;
     }
     const d = drawing.current;
@@ -3210,20 +3291,7 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
         snapPts && pen ? () => documentSnapCheck(pid, stroke.id, snapPts, style.width, snapPen) : undefined
       );
     } else if (d.tool === 'eraser') {
-      const log = eraseLog.current;
-      eraseLog.current = null;
-      // The gesture's result as Rust makes it, applied when it is the page's own (S2 step 3).
-      const pid = page.id;
-      editor.endGesture(
-        log ? (own) => documentErase(pid, log.mode, log.r, log.at, own) : undefined,
-        log
-          ? () => {
-              // Each gesture: how many of its erase calls changed the page (0: it erased nothing).
-              crashLog.event('erase', { mode: log.mode, calls: log.at.length, hits: log.hits, zoom: +zoomRef.current.toFixed(3) });
-              documentEraseCheck(pid, log.mode, log.r, log.at);
-            }
-          : undefined
-      );
+      endErase();
       if (pointerType === 'touch') eraserPos.current = null;
     } else if (!cancelled && d.tool === 'lasso') {
       // The rectangle and the freehand lasso select alike: the rectangle is a lasso of its four
@@ -3276,6 +3344,13 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
   const finish = (e: React.PointerEvent<HTMLDivElement>, cancelled: boolean) => {
     if (laser.current?.down && laser.current.pointerId === e.pointerId) {
       laserAt(e, false);
+      return;
+    }
+    const erasing = shellErasing();
+    if (erasing && e.pointerId === erasing.pointerId) {
+      erasing.down = false;
+      gestures.inking = false;
+      eraseRefused();
       return;
     }
     const d = drawing.current;

@@ -16,6 +16,9 @@ public class OpenNoteRustPlugin {
     static native double[] liveFinished(long h, String penStyle, double width);
     static native void liveFree(long h);
     static native double[] laser(double[] params, double x, double y, boolean on);
+    static native boolean eraseBegin(double[] params, boolean partial, boolean hold);
+    static native int eraseAdd(double x, double y);
+    static native long eraseEnd();
     static native boolean editorConfig(String json);
     static native int editorTouch(int phase, double x, double y, double force, double tMs);
     static native boolean editorKey(String json);
@@ -69,6 +72,13 @@ public class OpenNoteRustPlugin {
         double[] lbad = laser(new double[] { 10, 20, 1000 }, 110, 70, false);
         boolean laserOk = lp != null && lp.length == 2 && lp[0] == 200 && lp[1] == 100 && lbad == null;
         System.out.println("laser: " + (lp == null ? "null" : lp[0] + ", " + lp[1]) + ", bad call " + (lbad == null ? "null" : "a point"));
+        // The overlay's eraser: refused with no note held, or on a bad call; taken on one, a sample
+        // and its end (nothing there to erase).
+        double[] at = { 0, 0, 1000, 500, 2000, 1000, 8, 1 };
+        boolean eraseNone = eraseBegin(at, true, true) || eraseAdd(1, 1) != 0 || eraseEnd() != -1;
+        nativeCall("documentPage", frame("{\"only\":true,\"page\":{\"id\":\"jni_e\",\"pageNumber\":1,\"strokes\":[],\"latexBlocks\":[]}}", new double[0]));
+        boolean eraseOk = !eraseNone && !eraseBegin(new double[] { 1 }, true, true) && eraseBegin(at, true, true) && eraseAdd(1, 1) == 1 && eraseAdd(9, 9) == 1 && eraseEnd() == 2L << 32 && eraseEnd() == -1;
+        System.out.println("eraser: " + eraseOk);
         // Pure-Rust SQLite store + native editor + undo/redo over JNI:
         boolean storeOk = storeOpen(":memory:");
         String noteJson = "{\"id\":\"jni_n1\",\"title\":\"JNI Test\",\"createdAt\":1,\"updatedAt\":1,\"paperStyle\":\"blank\",\"paperColor\":\"white\",\"pages\":[{\"id\":\"jni_p1\",\"pageNumber\":0,\"strokes\":[],\"latexBlocks\":[]}],\"sheets\":[{\"id\":\"jni_s1\"}]}";
@@ -84,7 +94,7 @@ public class OpenNoteRustPlugin {
         boolean editorOk = storeOk && savedMeta.contains("\"ok\":true") && listJson.contains("jni_n1")
                 && openedMeta.contains("\"ok\":true") && cfgOk && d == 1 && u == 1 && undoOk && redoOk && persistedOk;
         System.out.println("native store+editor+undo JNI: " + editorOk);
-        boolean ok = liveOk && finOk && laserOk && editorOk && info.contains("\"geometry\"") && geo.contains("\"strokes\"") && !geo.contains("error") && bad.contains("error");
+        boolean ok = liveOk && finOk && laserOk && eraseOk && editorOk && info.contains("\"geometry\"") && geo.contains("\"strokes\"") && !geo.contains("error") && bad.contains("error");
         System.out.println(ok ? "JNI OK" : "JNI WRONG");
         if (!ok) System.exit(1);
     }

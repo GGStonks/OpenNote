@@ -21,6 +21,7 @@
 pub mod canvas_service;
 pub mod document_service;
 pub mod editor_service;
+pub mod eraser;
 pub mod math_service;
 pub mod store_service;
 #[cfg(any(target_os = "ios", target_os = "macos"))]
@@ -223,6 +224,7 @@ pub fn call(method: &str, meta: &str, data: &[u8]) -> Result<(String, Vec<u8>), 
         "mirrorStop" => remote_service::mirror_stop(meta),
         "mirrorStatus" => remote_service::mirror_status(meta),
         "mirrorLaser" => remote_service::mirror_laser(meta),
+        "shellErase" => eraser::shell_erase(meta),
         "mirrorClean" => remote_service::mirror_clean(meta),
         _ => Err(format!("unknown method {method}")),
     }
@@ -441,7 +443,7 @@ fn text_render(meta: &str) -> Result<(String, Vec<u8>), String> {
 /// `text` feature: the page asks before handing Rust its text boxes).
 fn info() -> String {
     #[allow(unused_mut)]
-    let mut methods = vec!["info", "geometry", "liveReplay", "renderThumbnail", "canvasRender", "canvasScene", "canvasSceneBin", "canvasFrame", "canvasSelection", "canvasOverlay", "canvasImage", "canvasImageStatus", "canvasStats", "canvasForget", "canvasBudget", "viewportLayout", "viewportSet", "viewportCamera", "viewportTouch", "viewportPen", "viewportShown", "viewportTrace", "documentPage", "documentNote", "documentChange", "documentSelect", "documentStatus", "documentEraseCheck", "documentErase", "documentTake", "documentTransform", "documentTransformCheck", "documentSnapCheck", "documentDrawCheck", "documentDraw", "documentSnap", "documentPen", "documentHandle", "fontCensus", "pdfRegister", "pdfPicture", "pdfImage", "pdfForget", "mathPicture", "editorConfig", "editorTouch", "editorKey", "editorUndo", "editorRedo", "editorState", "storeOpen", "storeListNotes", "storeGetNote", "storeSaveNote", "storeDeleteNote", "storeSaveFolders", "storeSaveTags", "storePutFile", "storeGetFile", "storeOpenNoteInCanvas", "storeSaveActive", "selectInRect", "selectInLasso", "selectionBounds", "transformPageItems", "shapeHandles", "moveShapeHandle", "snapStroke", "uiThemeTokens", "uiLayoutCompute", "uiFormatPill"];
+    let mut methods = vec!["info", "geometry", "liveReplay", "renderThumbnail", "canvasRender", "canvasScene", "canvasSceneBin", "canvasFrame", "canvasSelection", "canvasOverlay", "shellErase", "canvasImage", "canvasImageStatus", "canvasStats", "canvasForget", "canvasBudget", "viewportLayout", "viewportSet", "viewportCamera", "viewportTouch", "viewportPen", "viewportShown", "viewportTrace", "documentPage", "documentNote", "documentChange", "documentSelect", "documentStatus", "documentEraseCheck", "documentErase", "documentTake", "documentTransform", "documentTransformCheck", "documentSnapCheck", "documentDrawCheck", "documentDraw", "documentSnap", "documentPen", "documentHandle", "fontCensus", "pdfRegister", "pdfPicture", "pdfImage", "pdfForget", "mathPicture", "editorConfig", "editorTouch", "editorKey", "editorUndo", "editorRedo", "editorState", "storeOpen", "storeListNotes", "storeGetNote", "storeSaveNote", "storeDeleteNote", "storeSaveFolders", "storeSaveTags", "storePutFile", "storeGetFile", "storeOpenNoteInCanvas", "storeSaveActive", "selectInRect", "selectInLasso", "selectionBounds", "transformPageItems", "shapeHandles", "moveShapeHandle", "snapStroke", "uiThemeTokens", "uiLayoutCompute", "uiFormatPill"];
     #[cfg(feature = "text")]
     methods.extend(["textPicture", "textCheck", "textHit", "textCaret", "textEdit"]);
     json!({ "version": VERSION, "methods": methods }).to_string()
@@ -1352,6 +1354,47 @@ pub unsafe extern "C" fn opennote_laser(
     true
 }
 
+/// The eraser the shell feeds from its own pen samples (the page's `E` message; eraser.rs):
+/// `params` (8) the page's left, top, w, rw, h, rh for the gesture, the eraser's radius (page px)
+/// and the zoom; `partial` the precision eraser, `hold` whether holding it still snaps. False when
+/// Rust cannot take it (the page erases itself then).
+///
+/// # Safety
+/// `params` must be valid for `n` f64.
+#[no_mangle]
+pub unsafe extern "C" fn opennote_shell_erase_begin(params: *const f64, n: usize, partial: bool, hold: bool) -> bool {
+    if params.is_null() || n < 8 {
+        return false;
+    }
+    let mut p = [0.0; 8];
+    p.copy_from_slice(std::slice::from_raw_parts(params, 8));
+    catch_unwind(|| eraser::shell_begin(p, partial, hold)).unwrap_or(false)
+}
+
+/// One sample of it (x, y as the shell sends them to the page, client px): 0 no such gesture, 1
+/// taken, 2 taken and the eraser has snapped to a shape since the last one.
+#[no_mangle]
+pub extern "C" fn opennote_shell_erase_add(x: f64, y: f64) -> i32 {
+    catch_unwind(|| eraser::shell_add(x, y)).unwrap_or(0)
+}
+
+/// Its pen lifted: `out` (2 u32, may be null) its samples and those that erased something. False
+/// when there was no such gesture. The page then takes the edit (`__opennoteNativeEdits`).
+///
+/// # Safety
+/// `out`, when not null, must be writable for 2 u32.
+#[no_mangle]
+pub unsafe extern "C" fn opennote_shell_erase_end(out: *mut u32) -> bool {
+    let Some([calls, hits]) = catch_unwind(eraser::shell_end).ok().flatten() else {
+        return false;
+    };
+    if !out.is_null() {
+        *out = calls;
+        *out.add(1) = hits;
+    }
+    true
+}
+
 /// The shells' crash file (iOS ONInstallCrashCapture, Android OpenNoteCrashCapture): a Rust panic is appended there with its
 /// thread, message, place and backtrace, before it unwinds or aborts, and the next start puts it
 /// in the crash report. Panics `catch_unwind` stops are written too.
@@ -1607,6 +1650,43 @@ mod android {
             return std::ptr::null_mut();
         }
         arr.into_raw()
+    }
+
+    /// The eraser fed by InkOverlay (opennote_shell_erase_begin).
+    #[no_mangle]
+    pub extern "system" fn Java_com_opennote_app_OpenNoteRustPlugin_eraseBegin<'l>(
+        env: JNIEnv<'l>,
+        _class: JClass<'l>,
+        params: JDoubleArray<'l>,
+        partial: jboolean,
+        hold: jboolean,
+    ) -> jboolean {
+        let mut p = [0.0; 8];
+        if env.get_array_length(&params).unwrap_or(0) < 8 || env.get_double_array_region(&params, 0, &mut p).is_err() {
+            return JNI_FALSE;
+        }
+        jboolean::from(unsafe { super::opennote_shell_erase_begin(p.as_ptr(), 8, partial != JNI_FALSE, hold != JNI_FALSE) })
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_com_opennote_app_OpenNoteRustPlugin_eraseAdd<'l>(
+        _env: JNIEnv<'l>,
+        _class: JClass<'l>,
+        x: jdouble,
+        y: jdouble,
+    ) -> jni::sys::jint {
+        super::opennote_shell_erase_add(x, y)
+    }
+
+    /// Its samples << 32 | those that erased something; -1 when there was no such gesture.
+    #[no_mangle]
+    pub extern "system" fn Java_com_opennote_app_OpenNoteRustPlugin_eraseEnd<'l>(_env: JNIEnv<'l>, _class: JClass<'l>) -> jlong {
+        let mut out = [0u32; 2];
+        if unsafe { super::opennote_shell_erase_end(out.as_mut_ptr()) } {
+            i64::from(out[0]) << 32 | i64::from(out[1])
+        } else {
+            -1
+        }
     }
 
     #[no_mangle]

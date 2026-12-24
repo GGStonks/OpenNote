@@ -1204,6 +1204,8 @@ thread_local! {
 }
 
 fn draw_locked(present_ms: f64) -> bool {
+    // An eraser the shell feeds: the ink as it has it by now, on this frame.
+    crate::eraser::frame();
     // The camera first (its own lock): advanced to the frame's time whether or not a host draws.
     let t_cam = clock_ms();
     let placed = crate::viewport_service::draw_tick(present_ms);

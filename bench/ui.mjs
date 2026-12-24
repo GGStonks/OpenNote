@@ -2633,6 +2633,224 @@ if (ONLY.has('nativeedit')) {
   shell.stdin.end();
 }
 
+// --native --only shellerase. docs/native-editor.md S3 step 9: an eraser gesture the page hands to
+// Rust whole (`E`, src/ink/nativeInk.ts; crates/native eraser.rs), the stand-in shell feeding it the
+// pen's samples as ONInkView / InkOverlay do. The same gestures by the page and by Rust: the same
+// strokes gone, the same cuts; the ink off the canvas while the pen is down; one undo step; held
+// still it snaps; a gesture Rust refuses is the page's. And what each costs the page's main thread
+// (CPU 4x slower, as the plain bench; `--cpu`).
+if (ONLY.has('shellerase')) {
+  const root = join(dirname(fileURLToPath(import.meta.url)), '..');
+  buildShell();
+  const vp = page.viewportSize(), dpr = Number(arg('dpr', 2));
+  const shell = spawn(join(root, 'target/release/opennote_native_cli'), ['--serve', String(vp.width * dpr), String(vp.height * dpr), '--tick', '60'], { stdio: ['pipe', 'pipe', 'inherit'] });
+  let buf = Buffer.alloc(0);
+  const waiting = [];
+  shell.stdout.on('data', (d) => {
+    buf = Buffer.concat([buf, d]);
+    while (buf.length >= 4 && buf.length >= 4 + buf.readUInt32LE(0)) {
+      const n = buf.readUInt32LE(0);
+      waiting.shift()(buf.subarray(4, 4 + n));
+      buf = buf.subarray(4 + n);
+    }
+  });
+  const rust = (method, req) => new Promise((res) => {
+    waiting.push(res);
+    const m = Buffer.from(method), a = Buffer.alloc(4), b = Buffer.alloc(4);
+    a.writeUInt32LE(m.length);
+    b.writeUInt32LE(req.length);
+    shell.stdin.write(Buffer.concat([a, m, b, req]));
+  });
+  const framed = (obj) => { const m = Buffer.from(JSON.stringify(obj)), h = Buffer.alloc(4); h.writeUInt32LE(m.length); return Buffer.concat([h, m]); };
+  const call = async (method, obj = {}) => { const r = await rust(method, framed(obj)); return JSON.parse(r.subarray(4, 4 + r.readUInt32LE(0)).toString()); };
+  await page.route('**/__rust/*', async (route) => route.fulfill({
+    status: 200, contentType: 'application/octet-stream',
+    body: await rust(route.request().url().split('/__rust/')[1], route.request().postDataBuffer() ?? Buffer.alloc(0)),
+  }));
+
+  // The shell's side (ONInkView eraseBegin / eraseSample / eraseEnd): this touch's samples so far.
+  const pen = { touch: [], down: false, erasing: false, refuse: false, told: [], begun: 0 };
+  const tell = (...a) => { pen.told.push(a); return page.evaluate((a) => window.__opennoteShellErase?.(...a), a); };
+  const eraseEnd = async () => {
+    if (!pen.erasing) return;
+    pen.erasing = false;
+    const { ended } = await call('shellErase', { end: true });
+    await (ended ? tell('done', ...ended) : tell('refused'));
+  };
+  const eraseAdd = async (at) => {
+    const { added } = await call('shellErase', { at });
+    if (added.includes(2)) await tell('snapped');
+    if (added.includes(0)) { pen.erasing = false; await tell('refused'); }
+  };
+  await page.exposeFunction('__shellInk', async (m) => {
+    const f = m.split(',');
+    if (f[0] !== 'E') return;
+    pen.begun++;
+    const { began } = pen.refuse ? { began: false } : await call('shellErase', { begin: f.slice(1, 9).map(Number), partial: f[9] === '1', hold: f[10] === '1' });
+    if (!began) return void tell('refused');
+    pen.erasing = true;
+    await eraseAdd(pen.touch);
+    if (!pen.down) await eraseEnd();
+  });
+  await page.addInitScript(() => {
+    window.OpenNoteNative = { platform: 'ios', version: 'bench', nativeCanvas: true, nativeViewport: true, shellEraser: true };
+    window.webkit = { messageHandlers: {
+      opennote: { postMessage: async (m) => (m.cmd === 'pendingFiles' ? { files: [] } : {}) },
+      opennoteInk: { postMessage: (m) => { if (m[0] === 'E') window.__shellInk(m); } },
+    } };
+  });
+  const ZOOM = 1.5;
+  const open = async (rustEraser, eraserMode) => {
+    await cdp.send('Emulation.setCPUThrottlingRate', { rate: 1 });
+    // From the library: an open note saves its view as the page goes.
+    await page.reload();
+    await page.getByText('Bench note').first().waitFor();
+    await page.evaluate(([rustEraser, eraserMode, zoom]) => {
+      localStorage.setItem('opennote_settings_v2', JSON.stringify({ ...JSON.parse(localStorage.getItem('opennote_settings_v2') ?? '{}'), rustEraser, eraserMode }));
+      localStorage.removeItem('opennote_tools_v2');
+      localStorage.setItem('opennote_note_views_v1', JSON.stringify({ doc_bench: { zoom, cx: 60, cy: 100, fit: null, at: Date.now() } }));
+    }, [rustEraser, eraserMode, ZOOM]);
+    await page.reload();
+    await page.getByText('Bench note').first().click();
+    await sleep(2500);
+    await page.click('[title^="Eraser"]');
+    await sleep(300);
+    await cdp.send('Emulation.setCPUThrottlingRate', { rate: CPU });
+  };
+  const mouse = (type, x, y, force) => cdp.send('Input.dispatchMouseEvent', { type, x, y, button: 'left', buttons: type === 'mouseReleased' ? 0 : 1, clickCount: type === 'mouseMoved' ? 0 : 1, pointerType: 'pen', force });
+  // One gesture along `at(ms)` for `T` ms: samples every 4 ms to the page and to the shell's
+  // eraser, a web event a frame; `mid` run with the pen down at its end.
+  const gesture = async (at, T, mid) => {
+    const t0 = await page.evaluate(() => performance.now());
+    const send = async (phase, ms) => {
+      const pts = ms.map(at);
+      if (phase === 0) { await eraseEnd(); pen.touch = []; pen.down = true; }
+      if (phase === 2) pen.down = false;
+      pen.touch.push(...pts);
+      const told = page.evaluate(([p, d, now]) => window.__opennotePencil(p, now, d, []), [phase, pts.flatMap(([x, y], i) => [x, y, phase === 2 ? 0 : 0.5, (t0 + ms[i]) / 1000, 1.2, 0.5]), (t0 + ms.at(-1)) / 1000]);
+      if (pen.erasing) await eraseAdd(pts);
+      await told;
+      if (phase === 2) await eraseEnd();
+    };
+    await send(0, [0]);
+    await mouse('mousePressed', ...at(0), 0.5);
+    for (let ms = 16; ms <= T; ms += 16) {
+      await sleep(Math.max(0, 16 - 4));
+      await send(1, [ms - 12, ms - 8, ms - 4, ms]);
+      await mouse('mouseMoved', ...at(ms), 0.5);
+    }
+    if (mid) await mid();
+    await send(2, [T]);
+    await mouse('mouseReleased', ...at(T), 0);
+    await sleep(400);
+  };
+  // The note as saved: each stroke's id and points.
+  const saved = async () => {
+    await sleep(1300);
+    return page.evaluate(async () => {
+      const db = await new Promise((res, rej) => { const r = indexedDB.open('OpenNote_Database'); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
+      const n = await new Promise((res) => { const q = db.transaction('notes').objectStore('notes').get('doc_bench'); q.onsuccess = () => res(q.result); });
+      return n.pages[0].strokes.map((s) => ({ id: s.id, pts: s.points ? s.points.map((p) => [p.x, p.y]) : Array.from({ length: Math.floor(s.pts.length / 6) }, (_, i) => [s.pts[6 * i], s.pts[6 * i + 1]]) }));
+    });
+  };
+  const capsules = async () => { await rust('canvasSnapshot', framed({})); return (await call('canvasStats')).capsules; };
+  const metrics = async () => Object.fromEntries((await cdp.send('Performance.getMetrics')).metrics.map((m) => [m.name, m.value]));
+  let bad = 0;
+  const check = (what, ok, more = '') => { if (!ok) bad++; console.log(`shellerase ${what}${more ? `: ${more}` : ''}${ok ? '  ok' : '  FAIL'}`); };
+
+  await cdp.send('Performance.enable');
+  // A zigzag over the page's writing, 1.2 s.
+  const W = vp.width, T = 1200;
+  const zigzag = (ms) => { const t = ms / T, u = (t * 5) % 2; return [W * (0.2 + 0.6 * (u < 1 ? u : 2 - u)), 220 + 420 * t]; };
+  const timed = async (at, T, mid) => {
+    await page.evaluate(() => { const g = (window.__gaps = []); let last = performance.now(); const f = (t) => { g.push(t - last); last = t; if (window.__gaps === g) requestAnimationFrame(f); }; requestAnimationFrame(f); });
+    const m0 = await metrics();
+    let m1;
+    await gesture(at, T, async () => { m1 = await metrics(); await mid?.(); });
+    const gaps = await page.evaluate(() => { const g = window.__gaps.slice(1); window.__gaps = null; return g.sort((a, b) => a - b); });
+    return { script: (m1.ScriptDuration - m0.ScriptDuration) * 1000, task: (m1.TaskDuration - m0.TaskDuration) * 1000, p95: gaps[Math.floor(gaps.length * 0.95)], max: gaps.at(-1) };
+  };
+  const undo = async () => { await page.keyboard.press('Control+z'); await sleep(600); };
+  const ids = (n) => n.map((s) => s.id).sort().join(' ');
+  const length = (n) => n.reduce((sum, s) => sum + s.pts.slice(1).reduce((l, q, i) => l + Math.hypot(q[0] - s.pts[i][0], q[1] - s.pts[i][1]), 0), 0);
+  // `--part stroke|partial|rest`: a third of it (each about a minute; they can run side by side).
+  const parts = arg('part', 'stroke,partial,rest').split(',');
+  for (const mode of ['stroke', 'partial'].filter((m) => parts.includes(m))) {
+    const got = {};
+    for (const who of ['page', 'rust']) {
+      await open(who === 'rust', mode);
+      const n0 = await saved(), c0 = await capsules(), began = pen.begun;
+      let mid;
+      pen.told = [];
+      const cost = await timed(zigzag, T, async () => { mid = who === 'rust' ? { caps: await capsules(), edits: await call('documentTake', { seq: 0 }) } : null; });
+      const n1 = await saved();
+      got[who] = { n0, n1, cost };
+      const old = new Set(n0.map((s) => s.id));
+      console.log(`shellerase ${mode} by ${who}: ${n0.length} strokes, ${n1.length} left (${n1.filter((s) => !old.has(s.id)).length} pieces); main thread ${cost.task.toFixed(0)} ms of ${T} (script ${cost.script.toFixed(0)}), frames p95 ${cost.p95.toFixed(1)} max ${cost.max.toFixed(1)} ms`);
+      if (who === 'page') check(`${mode}: the page's own`, pen.begun === began && ids(n1) !== ids(n0));
+      else {
+        check(`${mode}: Rust's from the touch`, pen.begun === began + 1 && pen.told.length === 1 && pen.told[0][0] === 'done' && pen.told[0][2] > 0, `told ${JSON.stringify(pen.told)}`);
+        check(`${mode}: off the canvas while the pen is down`, mid.caps < c0 && mid.edits.busy === true && mid.edits.edits.length === 0, `${c0} capsules, ${mid.caps}`);
+      }
+      await undo();
+      check(`${mode} by ${who}: undone in one step`, ids(await saved()) === ids(n0));
+    }
+    // Rust erases between the samples too, where a fast eraser of the page's leaves ink: what only
+    // Rust took lies under the eraser's path (a stroke within its radius and half a thick line).
+    const kept = (g) => { const old = new Set(g.n0.map((s) => s.id)); return new Set(g.n1.filter((s) => old.has(s.id)).map((s) => s.id)); };
+    const [kp, kr] = [kept(got.page), kept(got.rust)];
+    const extra = got.page.n0.filter((s) => kp.has(s.id) && !kr.has(s.id));
+    const box = await page.evaluate(() => { const r = document.querySelector('[data-ink-input]').getBoundingClientRect(); return [r.left, r.top, r.width]; });
+    const zoom = box[2] / 816;
+    const path = Array.from({ length: T / 4 + 1 }, (_, i) => zigzag(i * 4).map((v, j) => (v - box[j]) / zoom));
+    // How near the eraser's path (between its samples) comes to a stroke's points.
+    const away = (st) => {
+      let m = Infinity;
+      for (const [x, y] of st.pts) for (let i = 1; i < path.length; i++) {
+        const [u, v] = path[i - 1], [dx, dy] = [path[i][0] - u, path[i][1] - v];
+        const t = Math.max(0, Math.min(1, ((x - u) * dx + (y - v) * dy) / (dx * dx + dy * dy)));
+        m = Math.min(m, Math.hypot(x - u - t * dx, y - v - t * dy));
+      }
+      return m;
+    };
+    const off = Math.max(0, ...extra.map(away));
+    check(`${mode}: zoomed in`, Math.abs(zoom - ZOOM) < 0.01, `${zoom.toFixed(3)}`);
+    const [a, b] = [length(got.page.n1), length(got.rust.n1)];
+    check(`${mode}: the same ink`, [...kr].every((id) => kp.has(id)) && extra.length <= 3 && off < 14 + 3 && b <= a + 1 && b > a * 0.995,
+      `${a.toFixed(0)} page px left by the page, ${b.toFixed(0)} by Rust; ${extra.length} strokes only Rust took${extra.length ? `, at most ${off.toFixed(1)} page px from the path (radius 14)` : ''}`);
+    check(`${mode}: less of the main thread`, got.rust.cost.script < got.page.cost.script, `script ${got.page.cost.script.toFixed(0)} ms by the page, ${got.rust.cost.script.toFixed(0)} by Rust`);
+  }
+  if (parts.includes('rest')) {
+    // Refused by Rust: the page erases it when the pen lifts, as it would have.
+    await open(true, 'stroke');
+    const r0 = await saved();
+    pen.refuse = true;
+    await gesture(zigzag, T);
+    pen.refuse = false;
+    const r1 = await saved();
+    await undo();
+    const own = r0.length - r1.length;
+    check('refused: the page erases', own > 0 && ids(await saved()) === ids(r0), `${own} strokes gone, back with one undo`);
+    // Held still at the end of a straight line: the shape is erased along, the page told to tick.
+    pen.told = [];
+    await gesture((ms) => { const t = Math.min(1, ms / 500); return [W * (0.2 + 0.5 * t), 400 + 6 * Math.sin(t * 40)]; }, 1900);
+    check('held still', JSON.stringify(pen.told.map((t) => t[0])) === '["snapped","done"]', JSON.stringify(pen.told));
+    // Two quick taps, the second before the page has taken the first: each a step or the page's own.
+    await undo();
+    const q0 = await saved();
+    await gesture(zigzag, 160);
+    await gesture((ms) => zigzag(600 + ms), 160);
+    const q1 = await saved();
+    await undo();
+    await undo();
+    check('one after another', q1.length < q0.length && ids(await saved()) === ids(q0), `${q0.length - q1.length} strokes gone, back with two undos`);
+  }
+  const native = await page.evaluate(() => window.__opennoteDocNative);
+  check('the page in step', native.lost === 0 && native.merged === 0, JSON.stringify(native));
+  if (bad) process.exitCode = 1;
+  shell.stdin.end();
+}
+
 // --native --only doccheck. docs/native-editor.md S2 step 1: lassos answered by Rust's copy of the
 // page (document_service.rs, rustCore documentSync / documentSelect), with `opennote_doc_check` on
 // so the page computes each one too: every lasso the same selection, answered by Rust, also after
@@ -6047,4 +6265,4 @@ if (process.argv.includes('--native') && ONLY.has('pen')) {
 }
 await browser.close();
 cleanup();
-process.exit(0);
+process.exit(process.exitCode ?? 0);

@@ -72,6 +72,12 @@ public class OpenNoteInkPlugin extends Plugin {
             public boolean shellLaser() {
                 return OpenNoteRustPlugin.LOADED;
             }
+
+            /** The overlay gives an eraser gesture's stylus samples to Rust ("E"). */
+            @JavascriptInterface
+            public boolean shellEraser() {
+                return OpenNoteRustPlugin.LOADED;
+            }
         }, "OpenNoteInk");
         webView.post(() -> {
             ViewGroup parent = (ViewGroup) webView.getParent();
@@ -271,6 +277,7 @@ public class OpenNoteInkPlugin extends Plugin {
         }
 
         void pencilBegan() {
+            eraseEnd(); // one whose lift never came
             touchCount = 0;
             pencilDown = true;
             // A new touch is the laser only once the page says so ("L,1"); the last one's trail fades.
@@ -293,6 +300,48 @@ public class OpenNoteInkPlugin extends Plugin {
             touchCount++;
             if (live != 0 && !OpenNoteRustPlugin.liveAdd(live, x, y, force, t)) endLive();
             if (laserOn) laserSample(x, y, t);
+            if (erasing) eraseSample(x, y);
+        }
+
+        // An eraser gesture the page gave to Rust ("E", CanvasPage shellErase): this touch's samples
+        // go there from the first (crates/native eraser.rs), the canvas shows the ink going (its
+        // render thread asks Rust each frame), and each "E" is answered once, by 'refused' (the page
+        // erases itself) or 'done'.
+
+        /** This touch erases. */
+        private boolean erasing = false;
+
+        private void eraseBegin(String[] f) {
+            eraseEnd();
+            double[] params = new double[8];
+            for (int i = 0; i < 8; i++) params[i] = Double.parseDouble(f[1 + i]);
+            if (!OpenNoteRustPlugin.LOADED || !OpenNoteRustPlugin.eraseBegin(params, "1".equals(f[9]), "1".equals(f[10]))) {
+                tellPageOfErase("'refused'");
+                return;
+            }
+            erasing = true;
+            for (int i = 0; i < touchCount && erasing; i++) eraseSample(touch[i * 4], touch[i * 4 + 1]);
+            // A tap: it had lifted before the page's message came.
+            if (!pencilDown) eraseEnd();
+        }
+
+        private void eraseSample(double x, double y) {
+            int did = OpenNoteRustPlugin.eraseAdd(x, y);
+            if (did == 2) tellPageOfErase("'snapped'");
+            if (did != 0) return;
+            erasing = false;
+            tellPageOfErase("'refused'");
+        }
+
+        void eraseEnd() {
+            if (!erasing) return;
+            erasing = false;
+            long did = OpenNoteRustPlugin.eraseEnd();
+            tellPageOfErase(did < 0 ? "'refused'" : "'done'," + (did >> 32) + "," + (did & 0xffffffffL));
+        }
+
+        private void tellPageOfErase(String args) {
+            webView.evaluateJavascript("window.__opennoteShellErase&&void window.__opennoteShellErase(" + args + ")", null);
         }
 
         // The laser pointer ("L", the page's laser tool, CanvasPage drawLaser): a trail fading over
@@ -551,6 +600,9 @@ public class OpenNoteInkPlugin extends Plugin {
                 case "L":
                     if (f.length >= 31 && "1".equals(f[1])) laserBegin(f);
                     else laserEnd();
+                    break;
+                case "E":
+                    if (f.length >= 11) eraseBegin(f);
                     break;
                 default:
                     return;
@@ -914,6 +966,7 @@ public class OpenNoteInkPlugin extends Plugin {
         if (ink != null) ink.pencilBatchDone();
         // The stylus lifted: the finished line, made here from the same samples (Rust), at once.
         if (phase == 2 && ink != null) ink.pencilEnded();
+        if (phase >= 2 && ink != null) ink.eraseEnd();
         js.append("],[])");
         if (phase >= 2) stylusId = -1;
         view.evaluateJavascript(js.toString(), null);

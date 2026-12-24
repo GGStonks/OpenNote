@@ -3,6 +3,7 @@ import { canUpdate, nativeAppVersion, otaSupported } from '../services/updater';
 import { X, Settings as SettingsIcon, Check, Loader2, Wifi, AlertCircle, Download, Upload, FolderDown, Share2 } from 'lucide-react';
 import { THEMES, THEME_IDS, applyTheme } from '../theme';
 import { penRecorder } from '../ink/penRecorder';
+import { shellErases } from '../ink/nativeInk';
 import { crashLog } from '../services/crashLog';
 import { frameProbe } from '../services/frameProbe';
 import { AppSettings, DEFAULT_SERVER, resolveChatUrl } from '../settings';
@@ -278,6 +279,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose: c
               title="Live frame rate"
               sub="Shows a live frames-per-second counter over the app."
             />
+            {shellErases() && (
+              <Toggle
+                checked={Boolean(draft.rustEraser)}
+                onChange={(v) => set({ rustEraser: v })}
+                title="Fast eraser (experimental)"
+                sub="The pen's eraser runs in the app's native code instead of the page. If anything is erased wrongly, undo it, turn this off and send a crash report."
+              />
+            )}
             <Toggle
               checked={rec.on}
               onChange={(v) => penRecorder.setEnabled(v)}

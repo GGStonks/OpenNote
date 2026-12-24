@@ -5,13 +5,14 @@
 //! shape / laser / selection / text editing loop executes natively on GPU + Rust state with zero
 //! WebKit or TypeScript dependency in the pointer or render path.
 
+use crate::eraser::Eraser;
 use crate::live::{Live, LiveParams};
 use crate::{canvas_service, document_service, math_service, remote_service, store_service, viewport_service};
 use canvas::host::DragTransform;
 #[cfg(feature = "text")]
 use canvas::overlay::CaretOverlay;
 use canvas::overlay::{
-    EraserOverlay, GuideLineOverlay, HandleOverlay, LaserOverlay, LassoOverlay, RectOverlay,
+    GuideLineOverlay, HandleOverlay, LaserOverlay, LassoOverlay, RectOverlay,
     SnapDotOverlay,
 };
 use canvas::{ImageItem, OpsLayer, OverlaySpec, Scene};
@@ -73,6 +74,7 @@ pub struct EditorConfig {
     pub highlight_alpha: f64,
     pub pen_style: PenStyle,
     pub eraser_mode: String,
+    /// Page px, as the page's `eraserSize`: the ring grows with the zoom.
     pub eraser_radius: f64,
     pub shape_mode: ShapeMode,
     pub shape_fill: FillType,
@@ -143,15 +145,9 @@ enum ActiveGesture {
         preview: Stroke,
     },
     Erase {
-        page_id: String,
         seen: bool,
-        stroke_seq: usize,
-        made_fills: HashSet<String>,
         zoom: f64,
-        last_pt: [f64; 2],
-        /// The copy before the gesture (it is cut as the eraser goes): one undo step at its end.
-        before: document_service::Before,
-        changed: bool,
+        eraser: Eraser,
     },
     Lasso {
         page_id: String,
@@ -331,11 +327,10 @@ impl EditorState {
     /// was before it.
     fn drop_gesture(&mut self) {
         match self.gesture.take() {
-            Some(ActiveGesture::Erase { page_id, before, changed, .. }) => {
-                document_service::native_cancel(before);
-                if changed {
-                    show_edit(&page_id, &self.cfg);
-                }
+            Some(ActiveGesture::Erase { eraser, .. }) => {
+                let page_id = eraser.page().to_string();
+                eraser.cancel();
+                show_edit(&page_id, &self.cfg);
             }
             Some(ActiveGesture::DragSelection { page_id, .. }) => {
                 document_service::native_hide(&page_id, &[]);
@@ -679,24 +674,18 @@ fn default_force() -> f64 {
     0.5
 }
 
-fn erase_batched(
-    page_id: &str,
-    pts: &[[f64; 2]],
-    radius: f64,
-    mode: &str,
-    seq: &mut usize,
-    made: &mut HashSet<String>,
-) -> bool {
-    if !document_service::erase_page_strokes_in_place(page_id, radius, mode, pts, seq, made) {
-        return false;
-    }
-    canvas_service::show_native_ink();
-    if canvas_service::holds_scene(page_id) && !canvas_service::page_sent(page_id) {
-        if let Some(p) = document_service::page_snapshot(page_id) {
-            canvas_service::put_page_strokes(page_id, &p.strokes);
+/// The canvas shows the ink an eraser has just cut, and its ring.
+fn show_erasing(e: &Eraser, erased: bool, k: f32) {
+    if erased {
+        canvas_service::show_native_ink();
+        let page_id = e.page();
+        if canvas_service::holds_scene(page_id) && !canvas_service::page_sent(page_id) {
+            if let Some(p) = document_service::page_snapshot(page_id) {
+                canvas_service::put_page_strokes(page_id, &p.strokes);
+            }
         }
     }
-    true
+    canvas_service::set_overlay_spec(Some(&e.overlay(k)), None);
 }
 
 fn handle_down(st: &mut EditorState, inp: &TouchInput) -> Value {
@@ -780,28 +769,12 @@ fn handle_down(st: &mut EditorState, inp: &TouchInput) -> Value {
             {
                 st.text = None;
             }
-            let Some(before) = document_service::native_before(&page_id, true) else {
+            let Some(eraser) = Eraser::begin(&page_id, [px, py], st.cfg.eraser_radius, st.cfg.eraser_mode == "partial", false) else {
                 return json!({ "handled": false });
             };
-            let mut seq = NEXT_ID.fetch_add(100, Ordering::Relaxed) as usize;
-            let mut made = HashSet::new();
-            let r = st.cfg.eraser_radius / zoom.max(0.25);
-            let erased = erase_batched(&page_id, &[[px, py]], r, &st.cfg.eraser_mode, &mut seq, &mut made);
-            let ov = OverlaySpec {
-                eraser: Some(EraserOverlay { x: px as f32, y: py as f32, r: r as f32, k: st.zoom_k() }),
-                ..Default::default()
-            };
-            canvas_service::set_overlay_spec(Some(&ov), None);
-            st.gesture = Some(ActiveGesture::Erase {
-                page_id: page_id.clone(),
-                seen,
-                stroke_seq: seq,
-                made_fills: made,
-                zoom,
-                last_pt: [px, py],
-                before,
-                changed: erased,
-            });
+            let erased = eraser.hits > 0;
+            show_erasing(&eraser, erased, st.zoom_k());
+            st.gesture = Some(ActiveGesture::Erase { seen, zoom, eraser });
             json!({ "handled": true, "pageId": page_id, "erased": erased })
         }
         ToolKind::Lasso => {
@@ -1037,27 +1010,12 @@ fn handle_move_core(st: &mut EditorState, inp: &TouchInput) -> MoveOutcome {
             canvas_service::set_overlay_spec(None, Some(preview));
             MoveOutcome::Ink(preview.points.len())
         }
-        ActiveGesture::Erase { page_id, seen, stroke_seq, made_fills, zoom, last_pt, changed, .. } => {
+        ActiveGesture::Erase { seen, zoom, eraser } => {
             let (px, py, z) = surface_xy(*seen, inp, *zoom);
             *zoom = z;
             st.last_zoom = z;
-            let r = st.cfg.eraser_radius / z.max(0.25);
-            let step = (r * 0.45).max(1.0);
-            let dist = (px - last_pt[0]).hypot(py - last_pt[1]);
-            let steps = ((dist / step).ceil() as usize).clamp(1, 24);
-            let mut pts = [[0.0f64; 2]; 24];
-            for (i, slot) in pts[..steps].iter_mut().enumerate() {
-                let u = (i + 1) as f64 / steps as f64;
-                *slot = [last_pt[0] + (px - last_pt[0]) * u, last_pt[1] + (py - last_pt[1]) * u];
-            }
-            let any = erase_batched(page_id, &pts[..steps], r, &st.cfg.eraser_mode, stroke_seq, made_fills);
-            *changed |= any;
-            *last_pt = [px, py];
-            let ov = OverlaySpec {
-                eraser: Some(EraserOverlay { x: px as f32, y: py as f32, r: r as f32, k }),
-                ..Default::default()
-            };
-            canvas_service::set_overlay_spec(Some(&ov), None);
+            let any = eraser.moved([px, py]);
+            show_erasing(eraser, any, k);
             MoveOutcome::Erase(any)
         }
         ActiveGesture::Lasso { seen, zoom, points, .. } => {
@@ -1219,10 +1177,10 @@ fn handle_up(st: &mut EditorState, inp: &TouchInput) -> Value {
             }
             json!({ "handled": false, "reason": "page missing" })
         }
-        ActiveGesture::Erase { page_id, before, changed, .. } => {
+        ActiveGesture::Erase { eraser, .. } => {
             canvas_service::set_overlay_spec(None, None);
-            document_service::native_commit(before);
-            if changed {
+            let page_id = eraser.page().to_string();
+            if eraser.commit() {
                 show_edit(&page_id, &cfg);
             }
             let n = document_service::page_snapshot(&page_id).map_or(0, |p| p.strokes.len());

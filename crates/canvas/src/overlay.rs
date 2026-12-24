@@ -161,6 +161,11 @@ pub struct EraserOverlay {
     pub r: f32,
     #[serde(default = "one_f32")]
     pub k: f32,
+    /// The shape an eraser held still erases along (none: it did not snap), its band `r` each way.
+    #[serde(default)]
+    pub band: Vec<[f32; 2]>,
+    #[serde(default)]
+    pub closed: bool,
 }
 
 fn one_f32() -> f32 {
@@ -457,8 +462,11 @@ impl OverlaySpec {
         }
         if let Some(er) = &self.eraser {
             let k = clamp_k(er.k);
-            let ring = Rgba::new(0.24, 0.28, 0.35, 0.75);
-            push_circle_ring(&mut sc, er.x, er.y, er.r.max(1.0), 1.5 * k, ring);
+            let r = er.r.max(1.0);
+            push_polyline(&mut sc, &er.band, r, Rgba::parse("#94A3B8", 0.35), er.closed, None, 0.0);
+            // As the page draws its own (CanvasPage).
+            push_disc(&mut sc, er.x, er.y, r, Rgba::parse("#2563EB", 0.12), 0.0);
+            push_circle_ring(&mut sc, er.x, er.y, r, 1.5 * k, Rgba::parse("#2563EB", 1.0));
         }
         for hd in &self.handles {
             if !hd.x.is_finite() || !hd.y.is_finite() || !hd.r.is_finite() || hd.r <= 0.0 {

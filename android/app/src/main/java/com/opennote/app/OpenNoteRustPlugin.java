@@ -83,6 +83,15 @@ public class OpenNoteRustPlugin extends Plugin {
      * cast; [x, y] page px, null on a bad call.
      */
     static native double[] laser(double[] params, double x, double y, boolean on);
+    /**
+     * An eraser gesture from the overlay's stylus samples ("E"; crates/native eraser.rs): params the
+     * page's left, top, w, rw, h, rh, the radius (page px) and the zoom. False when Rust cannot.
+     */
+    static native boolean eraseBegin(double[] params, boolean partial, boolean hold);
+    /** One sample (CSS px): 0 no such gesture, 1 taken, 2 and it has snapped to a shape. */
+    static native int eraseAdd(double x, double y);
+    /** Its samples << 32 | those that erased something; -1 when there was none. */
+    static native long eraseEnd();
 
     // Native GPU Canvas (crates/canvas, crates/native canvas_service.rs). The library owns the
     // canvas: this class holds no handle, only whether it is attached.

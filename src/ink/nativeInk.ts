@@ -61,6 +61,15 @@
  *                                                 shells with `shellLaser` (older ones ignore it)
  *   L,0                                           the laser tool is no longer the active tool: the
  *                                                 shell drops its laser
+ *   E,left,top,w,rw,h,rh,radius,zoom,partial,hold the pen touch now down (or just lifted) erases:
+ *                                                 the shell gives its samples to Rust from the
+ *                                                 touch's first (crates/native eraser.rs: page px
+ *                                                 as toPoint, numbers exact; `partial` the precision
+ *                                                 eraser, `hold` held still it snaps), and calls
+ *                                                 window.__opennoteShellErase: 'refused' (Rust cannot,
+ *                                                 the page erases), 'snapped', at the lift 'done' with
+ *                                                 its samples and those that erased something. Only to
+ *                                                 shells with `shellEraser`
  */
 import type { SmoothLiveStroke } from './smoothLiveStroke';
 
@@ -170,6 +179,36 @@ export function shellLaserBegin(
 /** The laser tool is no longer the active tool (`L,0`). */
 export function shellLaserEnd(): void {
   if (NativeInk.available) send!('L,0');
+}
+
+/** The shell can hand an eraser gesture to Rust (`E`): iOS `OpenNoteNative.shellEraser`, Android `OpenNoteInk.shellEraser()`. */
+export function shellErases(): boolean {
+  const w = window as unknown as { OpenNoteNative?: { shellEraser?: boolean }; OpenNoteInk?: { shellEraser?: boolean | (() => boolean) } };
+  const android = w.OpenNoteInk?.shellEraser;
+  if (!NativeInk.available) return false;
+  return !!(w.OpenNoteNative?.shellEraser || (typeof android === 'function' ? android.call(w.OpenNoteInk) : android));
+}
+
+/** The pen touch now down is an eraser gesture Rust does whole (`E`); the shell answers `onShellErase`. */
+export function shellEraseBegin(
+  rect: { left: number; top: number; width: number; height: number },
+  size: { w: number; h: number },
+  eraser: { radius: number; zoom: number; partial: boolean; hold: boolean },
+): void {
+  if (!NativeInk.available) return;
+  const exact = [rect.left, rect.top, size.w, rect.width, size.h, rect.height, eraser.radius, eraser.zoom].map(String);
+  send!(['E', ...exact, eraser.partial ? '1' : '0', eraser.hold ? '1' : '0'].join(','));
+}
+
+export type ShellEraseAnswer = (what: 'refused' | 'snapped' | 'done', samples?: number, hits?: number) => void;
+
+/** Who hears the shell's answers to `E` (one page canvas at a time); returns how to stop. */
+export function onShellErase(fn: ShellEraseAnswer): () => void {
+  const w = window as unknown as { __opennoteShellErase?: ShellEraseAnswer };
+  w.__opennoteShellErase = fn;
+  return () => {
+    if (w.__opennoteShellErase === fn) delete w.__opennoteShellErase;
+  };
 }
 
 let send: Sender | null | undefined;

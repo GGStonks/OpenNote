@@ -508,6 +508,9 @@ extern void opennote_live_free(LiveHandle *h);
 extern const double *opennote_live_finished(LiveHandle *h, const char *pen_style, double width, size_t *n);
 // The laser drawn here from the Pencil's samples ("L"), mirrored to the cast (crates/native lib.rs).
 extern bool opennote_laser(const double *params, size_t n, double x, double y, bool on, double *out);
+extern bool opennote_shell_erase_begin(const double *params, size_t n, bool partial, bool hold);
+extern int32_t opennote_shell_erase_add(double x, double y);
+extern bool opennote_shell_erase_end(uint32_t *out);
 
 // Native GPU Canvas (crates/canvas, crates/native canvas_service.rs). The library owns the canvas:
 // the shell holds no handle, only whether it is attached.
@@ -962,6 +965,8 @@ static void ONArc(CGMutablePathRef p, CGFloat cx, CGFloat cy, CGFloat r, CGFloat
     NSMutableData *_laserPts;
     /** This touch is the laser (its samples are drawn and mirrored); its pen is down. */
     BOOL _laserOn, _laserDown;
+    /** This touch erases ("E"): its samples are Rust's (crates/native eraser.rs). */
+    BOOL _erasing;
     /** The page's left, top, w, rw, h, rh (toPoint) and ox, oy, k (page px to view units). */
     double _laserParams[6], _laserTf[3];
     double _laserMs, _laserHaloR, _laserDotR;
@@ -1020,6 +1025,7 @@ static const double kInkHoldSeconds = 0.06;
 }
 
 - (void)pencilBegan {
+    [self eraseEnd]; // one whose lift never came
     if (!_touch) _touch = [NSMutableData data];
     _touch.length = 0;
     _pencilDown = YES;
@@ -1039,6 +1045,52 @@ static const double kInkHoldSeconds = 0.06;
     [_touch appendBytes:s length:sizeof s];
     if (_live && !opennote_live_add(_live, x, y, force, t)) [self endLive];
     if (_laserOn) [self laserSampleX:x y:y time:t];
+    if (_erasing) [self eraseSampleX:x y:y];
+}
+
+#pragma mark Eraser
+
+/**
+ * An eraser gesture the page gave to Rust ("E", CanvasPage shellErase): this touch's samples go
+ * there from the first, the canvas shows the ink going (its render thread asks Rust each frame),
+ * and each "E" is answered once, by 'refused' (the page erases itself) or 'done'.
+ */
+- (void)eraseBegin:(NSArray<NSString *> *)f {
+    [self eraseEnd];
+    double params[8];
+    for (int i = 0; i < 8; i++) params[i] = strtod(f[1 + i].UTF8String, NULL);
+    if (!opennote_shell_erase_begin(params, 8, [f[9] isEqualToString:@"1"], [f[10] isEqualToString:@"1"])) {
+        [self tellPageOfErase:@"'refused'"];
+        return;
+    }
+    _erasing = YES;
+    const double *s = _touch.bytes;
+    NSUInteger n = _touch.length / (4 * sizeof(double));
+    for (NSUInteger i = 0; i < n && _erasing; i++) [self eraseSampleX:s[i * 4] y:s[i * 4 + 1]];
+    // A tap: it had lifted before the page's message came.
+    if (!_pencilDown) [self eraseEnd];
+}
+
+- (void)eraseSampleX:(double)x y:(double)y {
+    int32_t did = opennote_shell_erase_add(x, y);
+    if (did == 2) [self tellPageOfErase:@"'snapped'"];
+    if (did) return;
+    _erasing = NO;
+    [self tellPageOfErase:@"'refused'"];
+}
+
+- (void)eraseEnd {
+    if (!_erasing) return;
+    _erasing = NO;
+    uint32_t out[2] = { 0, 0 };
+    if (opennote_shell_erase_end(out)) [self tellPageOfErase:[NSString stringWithFormat:@"'done',%u,%u", out[0], out[1]]];
+    else [self tellPageOfErase:@"'refused'"];
+}
+
+- (void)tellPageOfErase:(NSString *)args {
+    // The overlay lies in the web view.
+    WKWebView *web = [self.superview isKindOfClass:[WKWebView class]] ? (WKWebView *)self.superview : nil;
+    [web evaluateJavaScript:[NSString stringWithFormat:@"window.__opennoteShellErase&&void window.__opennoteShellErase(%@)", args] completionHandler:nil];
 }
 
 #pragma mark Laser
@@ -1384,6 +1436,7 @@ static const double kInkHoldSeconds = 0.06;
 }
 
 - (void)touchEnded {
+    [self eraseEnd];
     _lifted = YES;
     [self dropLead];
     // Safety net: the page normally clears the layer ("e"); if it never does, do not leave ink.
@@ -1491,6 +1544,10 @@ static const double kInkHoldSeconds = 0.06;
     } else if ([kind isEqualToString:@"L"]) {
         [CATransaction commit];
         [self laserEnd];
+        return;
+    } else if ([kind isEqualToString:@"E"] && f.count >= 11) {
+        [CATransaction commit];
+        [self eraseBegin:f];
         return;
     } else if ([kind isEqualToString:@"e"] && f.count > 1) {
         NSInteger sid = f[1].integerValue;
@@ -2126,7 +2183,7 @@ static UIColor *ONColorFromHex(NSString *hex) {
         NSString *oa = oj ? [[NSString alloc] initWithData:oj encoding:NSUTF8StringEncoding] : nil;
         if (oa.length > 2) otaVerJs = [oa substringWithRange:NSMakeRange(1, oa.length - 2)];
     }
-    NSString *bootstrap = [NSString stringWithFormat:@"window.OpenNoteNative = { platform: 'ios', version: '%@', fullFrameRate: %@, pageRate: '%@', unlockFailed: %@, maxFps: %ld, nativePinch: true, rustInk: true, shellLaser: true, nativeCanvas: %@, nativeViewport: %@, lowPower: %@, thermal: %ld, nativeCrash: %@, otaSupported: true, otaVersion: %@, otaRolledBack: %@ };",
+    NSString *bootstrap = [NSString stringWithFormat:@"window.OpenNoteNative = { platform: 'ios', version: '%@', fullFrameRate: %@, pageRate: '%@', unlockFailed: %@, maxFps: %ld, nativePinch: true, rustInk: true, shellLaser: true, shellEraser: true, nativeCanvas: %@, nativeViewport: %@, lowPower: %@, thermal: %ld, nativeCrash: %@, otaSupported: true, otaVersion: %@, otaRolledBack: %@ };",
                                                      kVersion, fullFrameRate ? @"true" : @"false", pageRate, unlockFailed ? @"true" : @"false", (long)ONMaxFramesPerSecond(),
                                                      nativeCanvas ? @"true" : @"false", nativeCanvas ? @"true" : @"false", info.lowPowerModeEnabled ? @"true" : @"false", (long)info.thermalState, nativeCrashJs,
                                                      otaVerJs, otaRolledBack ? @"true" : @"false"];
