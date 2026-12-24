@@ -197,10 +197,12 @@ extern char *opennote_store_open_note_in_canvas(const char *id_ptr, double width
 extern bool opennote_store_save_active(void);
 extern void opennote_store_free(char *p);
 
+/** Not in Documents: the Files app shows that folder. */
 static NSString *ONStorePath(void) {
-    NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject
+    NSString *dir = NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory, NSUserDomainMask, YES).firstObject
         ?: NSTemporaryDirectory();
-    return [docs stringByAppendingPathComponent:@"opennote.sqlite"];
+    [NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+    return [dir stringByAppendingPathComponent:@"opennote.sqlite"];
 }
 
 static NSString *ONOtaDir(void) {
@@ -254,6 +256,9 @@ static atomic_bool gNativeEditorActive;
 @property (nonatomic, weak) ONRustCanvasView *rustCanvasView;
 @property (nonatomic, weak) ONNativeChromeView *nativeChromeView;
 @property (nonatomic, assign) BOOL nativeEditorActive;
+/// The native editor changed the note the page holds: the page takes the change and saves it
+/// (rustCore.ts documentNative).
+- (void)tellPageOfNativeEdit;
 @end
 
 @implementation ONWindow {
@@ -288,6 +293,10 @@ static void ONAppendTouch(NSMutableString *js, UITouch *t, UIView *view) {
         if (self.webView && self.rustCanvasView) [self forwardFingers:event];
     }
     [super sendEvent:event];
+}
+
+- (void)tellPageOfNativeEdit {
+    [self.webView evaluateJavaScript:@"window.__opennoteNativeEdits&&void window.__opennoteNativeEdits()" completionHandler:nil];
 }
 
 // Pure-Rust canvas input (zero WKWebView): routes Apple Pencil (and single-finger draw/select
@@ -337,6 +346,7 @@ static void ONAppendTouch(NSMutableString *js, UITouch *t, UIView *view) {
             opennote_editor_touch(phase, p.x, p.y, c.force / maxF, c.timestamp * 1000.0);
         }
         if (phase >= 2) {
+            [self tellPageOfNativeEdit];
             if (isPencil) _pencil = nil;
             else _nativeFinger = nil;
         }
@@ -1880,11 +1890,13 @@ static UIColor *ONColorFromHex(NSString *hex) {
 
     // 1. OS Keyboard proxy (`UIKeyInput`)
     _textProxy = [[ONNativeTextProxy alloc] initWithFrame:CGRectZero];
+    __weak ONNativeChromeView *weakSelf = self;
     _textProxy.onKeyAction = ^(NSDictionary *payload) {
         NSData *d = [NSJSONSerialization dataWithJSONObject:payload options:0 error:nil];
         if (d) {
             NSString *s = [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding];
             if (s) opennote_editor_key(s.UTF8String);
+            [(ONWindow *)weakSelf.window tellPageOfNativeEdit];
         }
     };
     [self addSubview:_textProxy];
@@ -2034,11 +2046,13 @@ static UIColor *ONColorFromHex(NSString *hex) {
 
 - (void)handleUndoTap {
     opennote_editor_undo();
+    [(ONWindow *)self.window tellPageOfNativeEdit];
     [[[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight] impactOccurred];
 }
 
 - (void)handleRedoTap {
     opennote_editor_redo();
+    [(ONWindow *)self.window tellPageOfNativeEdit];
     [[[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight] impactOccurred];
 }
 
@@ -2156,7 +2170,6 @@ static UIColor *ONColorFromHex(NSString *hex) {
     [self.webView addSubview:self.inkView];
     self.pinchOverlay = [[ONPinchOverlay alloc] initWithHost:self.webView];
 
-    opennote_store_open(ONStorePath().UTF8String);
     if (self.rustCanvasView) {
         self.nativeChromeView = [[ONNativeChromeView alloc] initWithFrame:self.view.bounds];
         self.nativeChromeView.hidden = YES;
@@ -2754,18 +2767,22 @@ static void ONRemoveScribble(UIView *view) {
     if (!self.rustCanvasView || !self.nativeChromeView) return;
     if (active) {
         if (noteId.length > 0) {
+            // The store is opened with the first note asked of it, not at every start of the app.
+            static BOOL storeOpen = NO;
+            if (!storeOpen) storeOpen = opennote_store_open(ONStorePath().UTF8String);
             CGSize sz = self.view.bounds.size;
             CGFloat sc = self.view.window.screen.scale ?: [UIScreen mainScreen].scale;
             BOOL dark = (self.traitCollection.userInterfaceStyle == UIUserInterfaceStyleDark);
             char *resC = opennote_store_open_note_in_canvas(noteId.UTF8String, sz.width, sz.height, sc, dark);
+            NSDictionary *info = nil;
             if (resC) {
                 NSData *d = [NSData dataWithBytes:resC length:strlen(resC)];
                 opennote_store_free(resC);
-                NSDictionary *info = [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
-                if ([info[@"title"] isKindOfClass:[NSString class]]) {
-                    [self.nativeChromeView setTitleText:info[@"title"]];
-                }
+                info = [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
             }
+            // A note the store does not hold stays in the page.
+            if (![info isKindOfClass:[NSDictionary class]] || ![info[@"ok"] boolValue]) return;
+            if ([info[@"title"] isKindOfClass:[NSString class]]) [self.nativeChromeView setTitleText:info[@"title"]];
         }
         atomic_store(&gNativeEditorActive, true);
         self.inkView.hidden = YES;

@@ -198,12 +198,20 @@ Smoothness lives in the camera, which the DOM and the canvas share; never in one
   its content while the camera moves (useViewport `out`; a touch on it places it first).
   `a_page_that_does_not_follow_is_neither_waited_for_nor_pushed_each_frame`; `--native --only
   rustcamera` (without `--latex`: the page hidden while moving, exact at rest; with it: follows).
-  PDF pages are the canvas's since S1: PdfBackground draws as before (the whole page at the fit
-  zoom, the part in view at the zoom once the view rests) but hands each drawing to the canvas as
-  a picture (`native`: a JPEG on the paper, its canvas given back) placed under the sheet's ink
+  PDF pages are the canvas's since S1: PdfBackground asks for the whole page at the fit zoom and
+  the part in view at the zoom once the view rests, as pictures placed under the sheet's ink
   (CanvasPage `pdfPictures`); a replaced drawing leaves the page's keys (`forgetImage`) and the
-  canvas's files with the next scene (`collect_pictures`). `--native --only nativepdf [--shots
-  <dir>]` (fit and zoomed: the canvas against the page's own pdf.js drawing).
+  canvas's files with the next scene (`collect_pictures`). Rust draws them (PdfBackground
+  `drawNative` → rustCore `rustPdfPicture` → crates/native pdf_service.rs, hayro), and the library
+  cards' previews (`rustPdfImage`). hayro draws only annotations that carry an appearance:
+  pdf_annotations.rs draws the others as pdf.js does (3.2.0 showed annotated PDFs without their
+  highlights). Whatever Rust cannot draw is an error, never a page with something missing: any
+  hayro warning, a FreeText note without an appearance; pdf.js then draws that page (a JPEG on the
+  paper; crumb `pdf-picture`). A picture Rust draws has no file the page could send again: rustCore
+  `rustDrawn` keeps how to make each, for the canvas to ask when another page's scene collected it
+  first (3.2.0 left such PDF pages blank). Rust holds the 4 PDFs used last (`PDFS_HELD`), none once
+  the note closes. `--native --only nativepdf [--shots <dir>]` (fit, zoomed and preview against
+  pdf.js's drawing, annotations, exactly one page left to pdf.js).
   Text boxes, formulas and TikZ are the canvas's too (services/blockPictures.ts): each block near
   the view is written as the SVG export writes it (`layerSvg`), drawn into a PNG at the zoom the
   view rests at and placed in its z-order as a picture (`blk:` ids, turned as the block); the page
@@ -276,6 +284,14 @@ Smoothness lives in the camera, which the DOM and the canvas share; never in one
   doccheck`: 11 lassos before and after writing, then strokes, two held to snap (a line sized
   after the snap, a triangle), four with the Draw tool (a retraced curve, a loop, a line, a circle), two erases (whole strokes, precision), a move, a resize, a stretch
   and a turn undone and redone, every result Rust's own and the page's whole (`documentStatus`: checks, differ, whole).
+  The native editor (crates/native editor_service.rs; nothing turns it on yet) edits the same copy:
+  each edit is a step of the one history, kept for the page to take and save (`documentTake`,
+  rustCore `documentNative`, useNoteEditor `native`), and Rust refuses the page's changes until it
+  has (both are then kept). Its touches go through viewport_service `surface_point`: ink is stored in
+  px of the note's whole surface (`pages[0]`), never of the page under the pen. Its strokes show at
+  once: Rust changes the scenes the page sent (canvas_service `show_native_ink`, strokes found by
+  the page's key: `itemKey` names a stroke to the canvas and to the copy alike), and does it again
+  to a scene the page sends before it has taken the edit. `--native --only nativeedit`.
   Text in Rust (docs/native-editor.md S3, crates/text, cosmic-text 0.19.0 pinned): cosmic-text
   only shapes; lines are broken in crates/text by WebKit's own procedure (`nextBreakablePosition`),
   not Unicode's alone nor cosmic-text's wrapping: after every space (spaces hang at the line's
@@ -477,7 +493,7 @@ pickers greyed out .note / .opennote files) imports PDFs, Word documents, Notabi
   protected PDF's password), and each page becomes a page of its own size (PageSheet `width` /
   `height`, which take the place of size and orientation) showing that PDF page (PageSheet `pdf`).
   `src/services/pdf.ts` draws it with pdf.js (legacy build, data in public/pdfjs from
-  scripts/copy-pdfjs.mjs) from its vectors: `PdfBackground` in each page's paper draws the page at
+  scripts/copy-pdfjs.mjs) from its vectors (in the apps Rust does, see "Native pinch"): `PdfBackground` in each page's paper draws the page at
   the fit-width zoom near the view, the part in view at the zoom once zooming rests (opaque on the
   paper: see-through, the stretched page showed through as a halo), and a preview (thumbs store,
   `pdfa|file|page`, see-through so the page's own paper shows under it) for thumbnails. Thumbnails
@@ -560,6 +576,9 @@ show the iPad's compositing cost).
 - `npm run bench:ui` — slow-device UI benchmark in headless Chromium (CPU 4x slower, 8-page note of
   recorded handwriting): frame times and input lag while writing and scrolling; `--profile` / `--trace`
   show where the time goes. Run it before and after changes to rendering, saving or the canvas tiles.
+  It serves `dist`: `npm run build` first. Each run has a port of its own, so benches that check
+  what is drawn or saved can run side by side (four at a time on this PC; eight hit time limits);
+  those that time frames (rustcamera, cameracoherence, nativecanvas, the plain bench) run alone.
   Extra scenarios: `--only canvasmem` (canvas backing memory per zoom; keep every canvas under
   WebKit's GPU limit, 5120x2880 px), `--only stress` (40 zoom/scroll rounds: nothing may pile up),
   and with `--shots <dir>`: `selshots` (an enlarged selection, zoomed in), `dragshots` (resizing a

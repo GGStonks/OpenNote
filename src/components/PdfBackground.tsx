@@ -1,7 +1,8 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { PdfPageRef } from '../types';
 import { drawPdfRegion, pdfPreview, PdfRegion } from '../services/pdf';
-import { rustPdfPicture } from '../services/rustCore';
+import { crashLog } from '../services/crashLog';
+import { rustPdfPicture, rustPictureDrawn } from '../services/rustCore';
 import { tileWork } from '../editor/tileWork';
 
 /**
@@ -71,6 +72,9 @@ export async function pdfPrintReady(): Promise<void> {
   await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r(null))));
 }
 
+/** Pages (file|page) Rust failed to draw: pdf.js draws them. */
+const notByRust = new Set<string>();
+
 interface Props {
   pdf: PdfPageRef;
   width: number;
@@ -123,6 +127,35 @@ export const PdfBackground = React.memo(function PdfBackground({ pdf, width: W, 
       live = false;
     };
   }, [pdf.file, pdf.page, isNative]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  /**
+   * A part of the page (`r` device px per sheet px) handed to the canvas, drawn by Rust; by pdf.js
+   * (into `c`) where Rust cannot: no library, a password, or a page it failed to draw. True once
+   * the canvas has a picture of it.
+   */
+  const drawNative = async (part: 'base' | 'sharp', g: PdfRegion, r: number, c: HTMLCanvasElement, live: () => boolean): Promise<boolean> => {
+    const give = (dataUrl: string) => nativeRef.current?.(part, { dataUrl, x: g.x0, y: g.y0, w: g.x1 - g.x0, h: g.y1 - g.y0 });
+    const pageKey = `${pdf.file}|${pdf.page}`;
+    const px = (v: number) => Math.max(1, Math.round(v * r));
+    const byPdfJs = async () => {
+      if (part === 'base') void pdfPreview(pdf).then((u) => live() && setPreview(u));
+      const url = (await drawPdfRegion(`${slot}|${part}`, pdf, { w: W, h: H }, g, r, c, paper)) ? await pictureOf(c) : null;
+      if (!live() || !url) return false;
+      give(url);
+      return true;
+    };
+    const url = notByRust.has(pageKey) ? null : await rustPdfPicture(pdf.file, pdf.page, px(g.x1 - g.x0), px(g.y1 - g.y0), paper, [W, H], [g.x0, g.y0, g.x1, g.y1]);
+    if (!live()) return false;
+    if (!url) return byPdfJs();
+    give(url);
+    void rustPictureDrawn(url, live).then((ok) => {
+      if (ok !== false) return;
+      notByRust.add(pageKey);
+      crashLog.event('pdf-picture', { page: pdf.page, by: 'pdf.js' });
+      if (live()) void byPdfJs();
+    });
+    return true;
+  };
 
   // Near the view: drawn; far from it: given back.
   useEffect(() => {
@@ -183,25 +216,7 @@ export const PdfBackground = React.memo(function PdfBackground({ pdf, width: W, 
     }
     let live = true;
     if (isNative) {
-      const bw = Math.max(1, Math.round(W * baseRatio));
-      const bh = Math.max(1, Math.round(H * baseRatio));
-      void rustPdfPicture(pdf.file, pdf.page, bw, bh, paper, [W, H], [0, 0, W, H]).then((rustUrl) => {
-        if (!live) return;
-        if (rustUrl) {
-          nativeRef.current?.('base', { dataUrl: rustUrl, x: 0, y: 0, w: W, h: H });
-          setBaseDrawn(true);
-          return;
-        }
-        // Fallback to pdf.js only when Rust PDF rendering is unavailable or encrypted.
-        void pdfPreview(pdf).then((u) => live && setPreview(u));
-        void drawPdfRegion(`${slot}|base`, pdf, { w: W, h: H }, { x0: 0, y0: 0, x1: W, y1: H }, baseRatio, c, paper)
-          .then((ok) => (ok ? pictureOf(c) : null))
-          .then((url) => {
-            if (!live || !url) return;
-            nativeRef.current?.('base', { dataUrl: url, x: 0, y: 0, w: W, h: H });
-            setBaseDrawn(true);
-          });
-      });
+      void drawNative('base', { x0: 0, y0: 0, x1: W, y1: H }, baseRatio, c, () => live).then((ok) => ok && live && setBaseDrawn(true));
       return () => {
         live = false;
       };
@@ -215,7 +230,7 @@ export const PdfBackground = React.memo(function PdfBackground({ pdf, width: W, 
     return () => {
       live = false;
     };
-  }, [near, printMode, printBare, baseRatio, key, isNative]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [near, printMode, printBare, baseRatio, key, isNative, isNative && paper]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // The part in view, zoomed in.
   const [sharp, setSharp] = useState<PdfRegion | null>(null);
@@ -269,22 +284,8 @@ export const PdfBackground = React.memo(function PdfBackground({ pdf, width: W, 
       // Opaque, on the paper's colour: over the stretched base page, a see-through part let its
       // blurred text show around the sharp text (a soft halo).
       if (isNative) {
-        const sw = Math.max(1, Math.round((target.x1 - target.x0) * r));
-        const sh = Math.max(1, Math.round((target.y1 - target.y0) * r));
-        void rustPdfPicture(pdf.file, pdf.page, sw, sh, paper, [W, H], [target.x0, target.y0, target.x1, target.y1]).then((rustUrl) => {
-          if (!live) return;
-          if (rustUrl) {
-            drawnFor = { region: target, r };
-            nativeRef.current?.('sharp', { dataUrl: rustUrl, x: target.x0, y: target.y0, w: target.x1 - target.x0, h: target.y1 - target.y0 });
-            return;
-          }
-          void drawPdfRegion(`${slot}|sharp`, pdf, { w: W, h: H }, target, r, c, paper)
-            .then((ok) => (ok ? pictureOf(c) : null))
-            .then((url) => {
-              if (!live || !url) return;
-              drawnFor = { region: target, r };
-              nativeRef.current?.('sharp', { dataUrl: url, x: target.x0, y: target.y0, w: target.x1 - target.x0, h: target.y1 - target.y0 });
-            });
+        void drawNative('sharp', target, r, c, () => live).then((ok) => {
+          if (ok && live) drawnFor = { region: target, r };
         });
         return;
       }

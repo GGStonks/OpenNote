@@ -428,7 +428,6 @@ public class OpenNoteRustPlugin extends Plugin {
         }
         if (!LOADED) return;
         appContext = getContext().getApplicationContext();
-        storeOpen(new java.io.File(appContext.getFilesDir(), "opennote.sqlite").getAbsolutePath());
         // A run with the canvas on that ended in a native crash (the system's exit record: a GPU
         // driver's segfault ends the process past anything Rust catches) makes the canvas use GLES,
         // else Vulkan on a fragile driver (Mali) would end every run the same way. Only a native

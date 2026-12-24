@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { NoteDocument, NotePage } from '../types';
 import { saveNote } from '../storage/db';
-import { documentHistory, documentMirror, inheritItemKey, setDocumentSource } from '../services/rustCore';
+import { documentHistory, documentMirror, inheritItemKey, NativeApply, setDocumentSource } from '../services/rustCore';
 
 /**
  * Note editing state: immutable document + undo/redo with structural sharing (no JSON deep
@@ -11,7 +11,8 @@ import { documentHistory, documentMirror, inheritItemKey, setDocumentSource } fr
  * Where Rust holds the whole note (the native canvas: services/rustCore.ts), undo and redo are
  * Rust's (docs/native-editor.md S2 step 4): the editor applies the note Rust's answer makes, a few
  * ms later, when it is the editor's own result object for object, else its own (and Rust's copy is
- * sent whole again). Changes made while an answer is awaited wait for it and follow in order.
+ * sent whole again). Changes made while an answer is awaited wait for it and follow in order. What the
+ * native editor does to Rust's copy comes in the same way (`native`): one history, one saved note.
  */
 
 const HISTORY_LIMIT = 200;
@@ -130,12 +131,6 @@ export function useNoteEditor(initial: NoteDocument, onSaved: (d: NoteDocument) 
   }, []);
   const drain = useCallback(() => {
     while (held.current.length && !awaiting.current) held.current.shift()!();
-  }, []);
-  // Rust's copy of the note reads its fields and pages (sheets) from here when it starts.
-  useEffect(() => {
-    const get = () => docRef.current;
-    setDocumentSource(get);
-    return () => setDocumentSource(null);
   }, []);
 
   const flush = useCallback(async () => {
@@ -360,6 +355,33 @@ export function useNoteEditor(initial: NoteDocument, onSaved: (d: NoteDocument) 
     undoStack.current.push(before);
     history('redo', next, before);
   }), [history, whenFree]);
+
+  /** A change the native editor made on Rust's copy of the note (NativeApply): Rust has it already. */
+  const native = useCallback<NativeApply>((kind, apply) => {
+    if (awaiting.current) return false;
+    const prev = docRef.current;
+    const from = kind === 'undo' ? undoStack.current.pop() : kind === 'redo' ? redoStack.current.pop() : undefined;
+    const next = apply(prev, from);
+    if (kind === 'undo') redoStack.current.push(prev);
+    else if (kind === 'redo') undoStack.current.push(prev);
+    else if (next === prev) return true;
+    // In a gesture of the page's: under it, so ending or cancelling the gesture keeps it.
+    else if (gestureBase.current) gestureBase.current = apply(gestureBase.current);
+    else pushUndo(prev);
+    changeKind.current = kind === 'commit' ? 'commit' : 'history';
+    setDoc(next);
+    setHistoryVersion((v) => v + 1);
+    scheduleSave();
+    return true;
+  }, [scheduleSave, setDoc]);
+
+  // Rust's copy of the note reads its fields and pages (sheets) from here when it starts, and hands
+  // over here what the native editor does to it.
+  useEffect(() => {
+    const get = () => docRef.current;
+    setDocumentSource(get, native);
+    return () => setDocumentSource(null);
+  }, [native]);
 
   // Flush on background / close; flush on unmount.
   useEffect(() => {

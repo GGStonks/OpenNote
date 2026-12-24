@@ -30,6 +30,7 @@ pub use canvas_service::{
 };
 pub mod live;
 pub mod ota_service;
+mod pdf_annotations;
 pub mod pdf_service;
 pub mod remote_service;
 pub mod viewport_service;
@@ -161,6 +162,7 @@ pub fn call(method: &str, meta: &str, data: &[u8]) -> Result<(String, Vec<u8>), 
         "documentStatus" => document_service::document_status(meta),
         "documentEraseCheck" => document_service::document_erase_check(meta),
         "documentErase" => document_service::document_erase(meta),
+        "documentTake" => document_service::document_take(meta),
         "documentTransform" => document_service::document_transform(meta),
         "documentTransformCheck" => document_service::document_transform_check(meta),
         "documentSnapCheck" => document_service::document_snap_check(meta),
@@ -172,6 +174,7 @@ pub fn call(method: &str, meta: &str, data: &[u8]) -> Result<(String, Vec<u8>), 
         "fontCensus" => font_census(meta),
         "pdfRegister" => pdf_service::pdf_register(meta, data),
         "pdfPicture" => pdf_service::pdf_picture(meta),
+        "pdfImage" => pdf_service::pdf_image(meta),
         "pdfForget" => pdf_service::pdf_forget(meta),
         "mathPicture" => math_service::math_picture(meta),
         "editorConfig" => editor_service::editor_config(meta),
@@ -438,7 +441,7 @@ fn text_render(meta: &str) -> Result<(String, Vec<u8>), String> {
 /// `text` feature: the page asks before handing Rust its text boxes).
 fn info() -> String {
     #[allow(unused_mut)]
-    let mut methods = vec!["info", "geometry", "liveReplay", "renderThumbnail", "canvasRender", "canvasScene", "canvasSceneBin", "canvasFrame", "canvasSelection", "canvasOverlay", "canvasImage", "canvasImageStatus", "canvasStats", "canvasForget", "canvasBudget", "viewportLayout", "viewportSet", "viewportCamera", "viewportTouch", "viewportPen", "viewportShown", "viewportTrace", "documentPage", "documentNote", "documentChange", "documentSelect", "documentStatus", "documentEraseCheck", "documentErase", "documentTransform", "documentTransformCheck", "documentSnapCheck", "documentDrawCheck", "documentDraw", "documentSnap", "documentPen", "documentHandle", "fontCensus", "pdfRegister", "pdfPicture", "pdfForget", "mathPicture", "editorConfig", "editorTouch", "editorKey", "editorUndo", "editorRedo", "editorState", "storeOpen", "storeListNotes", "storeGetNote", "storeSaveNote", "storeDeleteNote", "storeSaveFolders", "storeSaveTags", "storePutFile", "storeGetFile", "storeOpenNoteInCanvas", "storeSaveActive", "selectInRect", "selectInLasso", "selectionBounds", "transformPageItems", "shapeHandles", "moveShapeHandle", "snapStroke", "uiThemeTokens", "uiLayoutCompute", "uiFormatPill"];
+    let mut methods = vec!["info", "geometry", "liveReplay", "renderThumbnail", "canvasRender", "canvasScene", "canvasSceneBin", "canvasFrame", "canvasSelection", "canvasOverlay", "canvasImage", "canvasImageStatus", "canvasStats", "canvasForget", "canvasBudget", "viewportLayout", "viewportSet", "viewportCamera", "viewportTouch", "viewportPen", "viewportShown", "viewportTrace", "documentPage", "documentNote", "documentChange", "documentSelect", "documentStatus", "documentEraseCheck", "documentErase", "documentTake", "documentTransform", "documentTransformCheck", "documentSnapCheck", "documentDrawCheck", "documentDraw", "documentSnap", "documentPen", "documentHandle", "fontCensus", "pdfRegister", "pdfPicture", "pdfImage", "pdfForget", "mathPicture", "editorConfig", "editorTouch", "editorKey", "editorUndo", "editorRedo", "editorState", "storeOpen", "storeListNotes", "storeGetNote", "storeSaveNote", "storeDeleteNote", "storeSaveFolders", "storeSaveTags", "storePutFile", "storeGetFile", "storeOpenNoteInCanvas", "storeSaveActive", "selectInRect", "selectInLasso", "selectionBounds", "transformPageItems", "shapeHandles", "moveShapeHandle", "snapStroke", "uiThemeTokens", "uiLayoutCompute", "uiFormatPill"];
     #[cfg(feature = "text")]
     methods.extend(["textPicture", "textCheck", "textHit", "textCaret", "textEdit"]);
     json!({ "version": VERSION, "methods": methods }).to_string()

@@ -2,6 +2,7 @@ import type { PDFDocumentProxy, PDFPageProxy } from 'pdfjs-dist/legacy/build/pdf
 import workerUrl from 'pdfjs-dist/legacy/build/pdf.worker.min.mjs?url';
 import { PdfPageRef } from '../types';
 import { getFile, getThumb, putThumb } from '../storage/db';
+import { rustPdfImage } from './rustCore';
 
 /**
  * PDFs drawn as the paper of pages (PageSheet.pdf): imported PDFs and Notability notes on PDFs.
@@ -190,6 +191,16 @@ export function pdfPreview(ref: PdfPageRef): Promise<string | null> {
   p = (async () => {
     const have = await getThumb(id).catch(() => null);
     if (have) return have.url;
+    const keep = (url: string) => putThumb({ id, noteId: `file:${ref.file}`, updatedAt: 0, url }).catch(() => undefined);
+    // By Rust where it can, off the main thread; one at a time with the other drawings, so a long
+    // PDF's pages do not hold up what else is asked of it.
+    const made = await new Promise<string | null>((done) => {
+      schedule(`rust|${id}`, async () => done(await rustPdfImage(ref.file, ref.page, PREVIEW_W)), () => done(null));
+    });
+    if (made) {
+      await keep(made);
+      return made;
+    }
     const doc = await openPdf(ref.file);
     const page = await doc.getPage(Math.min(Math.max(1, ref.page), doc.numPages));
     const size = pageSize(page);
@@ -200,7 +211,7 @@ export function pdfPreview(ref: PdfPageRef): Promise<string | null> {
     // WebP keeps the transparency, small (WebKit cannot write it and gives a PNG instead).
     const url = c.toDataURL('image/webp', 0.85);
     c.width = c.height = 0;
-    await putThumb({ id, noteId: `file:${ref.file}`, updatedAt: 0, url }).catch(() => undefined);
+    await keep(url);
     return url;
   })().catch(() => null);
   previews.set(id, p);

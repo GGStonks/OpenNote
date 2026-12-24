@@ -455,3 +455,46 @@ fn the_textures_stay_within_their_budget() {
         assert_eq!(at(&px, 100.0, 100.0), *c, "picture {key}");
     }
 }
+
+/// A display link's ticks, nothing sent meanwhile: each draws only what the canvas knows is new.
+fn ticks(h: &mut CanvasHost) {
+    for _ in 0..12 {
+        h.draw().expect("draw");
+        assert!(h.library().wait_idle(std::time::Duration::from_secs(60)));
+    }
+}
+
+/// Several pictures decoded at once, on a view at rest: uploads are spread over the frames (2 MiB
+/// each), and every one of them shows without anything else having to change on the page.
+#[test]
+fn pictures_decoded_together_all_show_at_rest() {
+    let mut h = host();
+    let mut layers = Vec::new();
+    for k in 0..4u64 {
+        let img = image::RgbImage::from_pixel(1024, 1024, image::Rgb([60 * k as u8, 200, 100]));
+        h.library().insert(k + 1, &encode(img.into(), image::ImageFormat::Png)).expect("png");
+        layers.push(Layer::Image(ImageItem { crop: [0.0, 0.0, 0.09, 0.09], ..ImageItem::new(k + 1, 100.0 * k as f32, 0.0, 90.0, 90.0) }));
+    }
+    // The scene and its frame, drawn by the ticks alone.
+    draw(&mut h, &[], 1.0);
+    h.put_scene("p", &Scene::build_layers(&layers));
+    ticks(&mut h);
+    let px = h.pixels();
+    for k in 0..4 {
+        assert_eq!(at(&px, 100.0 * k as f32 + 45.0, 45.0), [60 * k as u8, 200, 100], "picture {k}");
+    }
+    assert_eq!(h.library().stats().decodes, 4, "each decoded once, those waiting for their frame too");
+}
+
+/// A picture that comes after the scene showing it was drawn (sent again: the canvas had let it go).
+#[test]
+fn a_picture_sent_after_its_scene_shows_at_rest() {
+    let mut h = host();
+    draw(&mut h, &[Layer::Image(ImageItem::new(9, 0.0, 0.0, 90.0, 90.0))], 1.0);
+    ticks(&mut h);
+    assert_eq!(at(&h.pixels(), 45.0, 45.0), [255, 255, 255]);
+    let img = image::RgbImage::from_pixel(64, 64, image::Rgb([200, 10, 10]));
+    h.library().insert(9, &encode(img.into(), image::ImageFormat::Png)).expect("png");
+    ticks(&mut h);
+    assert_eq!(at(&h.pixels(), 45.0, 45.0), [200, 10, 10]);
+}

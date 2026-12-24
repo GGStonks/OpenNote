@@ -27,6 +27,7 @@ use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// Numbers per point in the call's data (storage/packedPoints.ts `PACKED_STRIDE`).
@@ -46,7 +47,7 @@ struct DocStroke {
 impl PartialEq for DocStroke {
     fn eq(&self, o: &Self) -> bool {
         // Bit for bit (NaN is "absent" and equal to itself here).
-        self.meta == o.meta && self.pts.len() == o.pts.len() && self.pts.iter().zip(o.pts.iter()).all(|(a, b)| a.to_bits() == b.to_bits())
+        self.meta == o.meta && (Arc::ptr_eq(&self.pts, &o.pts) || self.pts.len() == o.pts.len() && self.pts.iter().zip(o.pts.iter()).all(|(a, b)| a.to_bits() == b.to_bits()))
     }
 }
 
@@ -482,7 +483,46 @@ struct Doc {
     differ: u64,
     /// Checks that compared whole pages (not only their ids in order).
     whole: u64,
+    /// What the native editor did that the page has not taken yet (`documentTake`), oldest first:
+    /// until it has, the page's own changes are not (they are edits of the note before these).
+    native: Vec<(u64, Value)>,
+    /// A native gesture is changing the copy as it goes (an eraser): not a change to take yet.
+    native_open: bool,
+    /// Strokes (`K::v`) native edits took or brought that the page's scenes may not know of yet
+    /// (`native_ink`), until the page has taken the edits.
+    native_ink: HashSet<u64>,
+    /// Strokes the canvas leaves out of their scenes while a native gesture drags them.
+    native_hidden: HashSet<u64>,
 }
+
+impl Doc {
+    /// The page must take the native editor's changes first: its answer to anything it sends.
+    fn behind(&self) -> Option<Value> {
+        (self.native_open || !self.native.is_empty()).then(|| json!({ "native": true, "busy": self.native_open }))
+    }
+
+    /// The strokes `c` takes and brings: the page's scenes are behind on them (`native_ink`).
+    fn mark_ink(&mut self, c: &Change) {
+        self.native_ink.extend(c.strokes.removed.iter().chain(&c.strokes.added).map(|(_, k)| k.v));
+    }
+
+    /// The page has every native edit: its scenes are its own again.
+    fn forget_ink(&mut self) {
+        if self.native.is_empty() && !self.native_open && self.native_hidden.is_empty() {
+            self.native_ink.clear();
+        }
+    }
+
+    fn tell_page(&mut self, kind: &str, changes: Vec<Value>, made: Vec<Value>) {
+        let seq = NATIVE_SEQ.fetch_add(1, Ordering::Relaxed);
+        self.native.push((seq, json!({ "kind": kind, "changes": changes, "made": made })));
+    }
+}
+
+static NATIVE_SEQ: AtomicU64 = AtomicU64::new(1);
+/// Keys (`K::v`) of the objects Rust makes, far beyond those the page counts up from 1; unique for
+/// the library's life (a page loaded again starts its own count over).
+static NATIVE_KEY: AtomicU64 = AtomicU64::new(1 << 40);
 
 static DOC: Mutex<Option<Doc>> = Mutex::new(None);
 
@@ -557,18 +597,31 @@ pub fn document_page(meta: &str, data: &[u8]) -> Result<(String, Vec<u8>), Strin
     let r: PageReq = serde_json::from_str(meta).map_err(|e| format!("documentPage: {e}"))?;
     let page = Points { data, at: 0 }.page(r.page)?;
     let n = page.strokes.len();
-    with_doc(|d| {
+    let out = with_doc(|d| {
+        if d.pages.contains_key(&page.id) {
+            if let Some(b) = d.behind() {
+                return b;
+            }
+        }
+        let mut dropped = 0;
         if r.only {
             d.pages.clear();
             d.has_note = false;
+            // Another note's: its page took them as they were made (rustCore.ts documentNative).
+            dropped = d.native.len();
+            d.native.clear();
+            d.native_open = false;
+            d.native_ink.clear();
+            d.native_hidden.clear();
         }
         d.pages.insert(page.id.clone(), page);
         d.last_step = false;
         d.undo.clear();
         d.redo.clear();
         d.gesture = None;
+        json!({ "strokes": n, "dropped": dropped })
     });
-    Ok((json!({ "strokes": n }).to_string(), Vec::new()))
+    Ok((out.to_string(), Vec::new()))
 }
 
 #[derive(Deserialize)]
@@ -584,6 +637,9 @@ struct NoteReq {
 pub fn document_note(meta: &str) -> Result<(String, Vec<u8>), String> {
     let r: NoteReq = serde_json::from_str(meta).map_err(|e| format!("documentNote: {e}"))?;
     with_doc(|d| {
+        if let Some(b) = d.behind() {
+            return Ok((b.to_string(), Vec::new()));
+        }
         d.note = r.note;
         d.sheets = r.sheets.into_iter().map(K::from).collect();
         d.has_note = true;
@@ -842,6 +898,27 @@ fn push_undo(d: &mut Doc, step: Step) {
     d.redo.clear();
 }
 
+/// The newest step undone (`back`) or the last undone done again, in the copy: whether it could be,
+/// and what the page applies to have the same (the step's changes in the order they are made again,
+/// taken back last first).
+fn step_history(d: &mut Doc, back: bool) -> (bool, Vec<Value>) {
+    let Some(step) = (if back { d.undo.pop() } else { d.redo.pop() }) else {
+        return (false, Vec::new());
+    };
+    let mut result = Vec::new();
+    let order: Vec<&Change> = if back { step.iter().rev().collect() } else { step.iter().collect() };
+    let res: Result<(), String> = order.iter().try_for_each(|c| {
+        result.push(c.result(back));
+        replay_change(d, c, back)
+    });
+    if back {
+        d.redo.push(step);
+    } else {
+        d.undo.push(step);
+    }
+    (res.is_ok(), result)
+}
+
 /// `documentChange`: one change of the editor, with its kind; the added strokes' points (or,
 /// after undo / redo, the whole pages' given in `full`) in the data. Replies `{"missing": true}`
 /// when the copy cannot follow (a page not held, an edit that does not fit): the page then sends
@@ -850,6 +927,9 @@ pub fn document_change(meta: &str, data: &[u8]) -> Result<(String, Vec<u8>), Str
     let r: ChangeReq = serde_json::from_str(meta).map_err(|e| format!("documentChange: {e}"))?;
     let mut pts = Points { data, at: 0 };
     let out = with_doc(|d| {
+        if let Some(b) = d.behind() {
+            return b;
+        }
         if matches!(r.kind.as_str(), "end" | "undo" | "redo") || (r.kind == "commit" && d.gesture.is_none()) {
             d.last_step = false;
         }
@@ -874,25 +954,7 @@ pub fn document_change(meta: &str, data: &[u8]) -> Result<(String, Vec<u8>), Str
                 return json!({});
             }
             "undo" | "redo" => {
-                let back = r.kind == "undo";
-                let step = if back { d.undo.pop() } else { d.redo.pop() };
-                let mut ok = step.is_some();
-                // What the page applies to have Rust's result: the step's changes in the order
-                // they are made again (taken back last first).
-                let mut result = Vec::new();
-                if let Some(step) = step {
-                    let order: Vec<&Change> = if back { step.iter().rev().collect() } else { step.iter().collect() };
-                    let res: Result<(), String> = order.iter().try_for_each(|c| {
-                        result.push(c.result(back));
-                        replay_change(d, c, back)
-                    });
-                    ok &= res.is_ok();
-                    if back {
-                        d.redo.push(step);
-                    } else {
-                        d.undo.push(step);
-                    }
-                }
+                let (mut ok, result) = step_history(d, r.kind == "undo");
                 // The page's result: ids in order, and the pages whole when given.
                 if let Some(want) = &r.digest {
                     ok &= want.iter().all(|(id, h)| d.pages.get(id).is_some_and(|p| &digest(p) == h));
@@ -1036,24 +1098,10 @@ fn pack_doc_stroke(s: Stroke) -> K<DocStroke> {
     K::new(0, DocStroke::new(s, &pts))
 }
 
-/// Resolves `sheet_idx` (or optional fallback page ID) to a held page ID in `document_service`.
-pub(crate) fn resolve_page_id(sheet_idx: usize, fallback: Option<&str>) -> Option<String> {
-    with_doc(|d| {
-        if let Some(sh) = d.sheets.get(sheet_idx) {
-            if let Some(id) = sh.item.get("id").and_then(Value::as_str) {
-                if d.pages.contains_key(id) {
-                    return Some(id.to_string());
-                }
-            }
-        }
-        let mut by_num: Vec<(&String, usize)> =
-            d.pages.iter().map(|(id, p)| (id, p.page_number)).collect();
-        by_num.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(b.0)));
-        if let Some((id, _)) = by_num.get(sheet_idx) {
-            return Some((*id).clone());
-        }
-        fallback.filter(|id| d.pages.contains_key(*id)).map(str::to_string)
-    })
+/// The page holding the note's content: one continuous surface (types.ts `NoteDocument.pages`,
+/// `pages[0]`) the sheets are cut from.
+pub(crate) fn surface_page() -> Option<String> {
+    with_doc(|d| d.pages.values().min_by(|a, b| a.page_number.cmp(&b.page_number).then_with(|| a.id.cmp(&b.id))).map(|p| p.id.clone()))
 }
 
 /// Clones a full `NotePage` from `document_service` for hit-testing, lasso, and transform tools.
@@ -1062,17 +1110,255 @@ pub(crate) fn page_snapshot(page: &str) -> Option<NotePage> {
     with_doc(|d| d.pages.get(page).map(|p| p.page_for(all)))
 }
 
-/// Appends one stroke directly in Rust's document copy and returns the page's updated strokes.
-pub(crate) fn append_stroke(page_id: &str, stroke: Stroke) -> Option<Vec<Stroke>> {
+/// The copy as a native edit found it (`native_before`), for `native_commit` or `native_cancel`.
+#[derive(Clone)]
+pub(crate) struct Before(DocPage);
+
+/// A native edit begins on `page`: None when the copy does not hold it, or while the page is in a
+/// gesture of its own (the two would undo each other's steps). `open`: the edit changes the copy as
+/// it goes, so the page's changes wait for its end.
+pub(crate) fn native_before(page: &str, open: bool) -> Option<Before> {
     with_doc(|d| {
-        let p = d.pages.get_mut(page_id)?;
-        p.strokes.push(pack_doc_stroke(stroke));
-        Some(p.strokes.iter().map(|s| s.stroke()).collect())
+        if d.gesture.is_some() {
+            return None;
+        }
+        let b = d.pages.get(page).cloned().map(Before)?;
+        d.native_open = open;
+        Some(b)
     })
 }
 
-/// Applies a batched eraser gesture (`pts` in page px) in-place under a single lock with AABB pruning
-/// and zero cloning of text, formula, or image blocks. Returns updated strokes only if modified.
+/// A native edit ended: what it changed is one undo step of the note's history, beside the page's
+/// own, and is put aside for the page to take (`documentTake`). False when it changed nothing.
+pub(crate) fn native_commit(before: Before) -> bool {
+    /// Objects left as they were are the page's own; those changed or new get keys of Rust's.
+    fn settle<T: Item + Clone + PartialEq>(before: &[K<T>], after: &mut [K<T>]) {
+        let was: HashMap<&str, &K<T>> = before.iter().map(|k| (k.id(), k)).collect();
+        for k in after {
+            *k = match was.get(k.item.id()) {
+                Some(b) if b.item == k.item => (*b).clone(),
+                // Made as the gesture went (an eraser's pieces), with a key already.
+                None if k.v != 0 => k.clone(),
+                _ => K::new(NATIVE_KEY.fetch_add(1, Ordering::Relaxed), k.item.clone()),
+            };
+        }
+    }
+    /// The objects Rust made, for the page to make its own of: a new one whole, a changed one as
+    /// the fields set and taken away (the page's object may hold more than Rust's types do, and a
+    /// picture's pixels are only there).
+    fn made<T: Item>(d: &Diff<K<T>>, json: impl Fn(&T) -> Value, out: &mut Vec<Value>) {
+        for (_, k) in &d.added {
+            let old = d.removed.iter().map(|(_, o)| o).find(|o| o.id() == k.id());
+            match old {
+                Some(o) if o.v == k.v => {}
+                Some(o) => {
+                    let (Value::Object(a), Value::Object(b)) = (json(&o.item), json(&k.item)) else { continue };
+                    let set: serde_json::Map<String, Value> = b.iter().filter(|(f, x)| !x.is_null() && a.get(*f) != Some(x)).map(|(f, x)| (f.clone(), x.clone())).collect();
+                    let unset: Vec<&String> = a.iter().filter(|(f, x)| !x.is_null() && b.get(*f).is_none_or(Value::is_null)).map(|(f, _)| f).collect();
+                    out.push(json!({ "v": k.v, "id": k.id(), "set": set, "unset": unset }));
+                }
+                None => out.push(json!({ "v": k.v, "item": json(&k.item) })),
+            }
+        }
+    }
+    with_doc(|d| {
+        d.native_open = false;
+        let Some(after) = d.pages.get_mut(&before.0.id) else {
+            return false;
+        };
+        settle(&before.0.strokes, &mut after.strokes);
+        settle(&before.0.latex, &mut after.latex);
+        settle(&before.0.text, &mut after.text);
+        settle(&before.0.image, &mut after.image);
+        let c = Change {
+            page: before.0.id.clone(),
+            strokes: net_diff(&before.0.strokes, &after.strokes),
+            latex: net_diff(&before.0.latex, &after.latex),
+            text: net_diff(&before.0.text, &after.text),
+            image: net_diff(&before.0.image, &after.image),
+            ..Default::default()
+        };
+        if c.is_empty() {
+            return false;
+        }
+        let mut objects = Vec::new();
+        made(&c.strokes, |s| json!(s.stroke()), &mut objects);
+        made(&c.latex, |x| json!(x), &mut objects);
+        made(&c.text, |x| json!(x), &mut objects);
+        made(&c.image, |x| json!(x), &mut objects);
+        d.mark_ink(&c);
+        d.tell_page("commit", vec![c.result(false)], objects);
+        push_undo(d, vec![c]);
+        true
+    })
+}
+
+/// A native edit given up (a touch the system took back): the copy as it was before it.
+pub(crate) fn native_cancel(before: Before) {
+    with_doc(|d| {
+        d.native_open = false;
+        d.pages.insert(before.0.id.clone(), before.0);
+    });
+}
+
+/// Undo or redo asked of the native editor: the note's one history (the page's steps too). The
+/// pages it changed; None when there was nothing to do.
+pub(crate) fn native_history(back: bool) -> Option<Vec<String>> {
+    with_doc(|d| {
+        if d.gesture.is_some() || d.native_open || (if back { d.undo.is_empty() } else { d.redo.is_empty() }) {
+            return None;
+        }
+        d.last_step = false;
+        let step = if back { d.undo.last() } else { d.redo.last() }.cloned().unwrap_or_default();
+        let (ok, result) = step_history(d, back);
+        step.iter().for_each(|c| d.mark_ink(c));
+        if !ok {
+            // The copy may hold half a step: the page's note is the one that counts.
+            d.undo.clear();
+            d.redo.clear();
+            d.tell_page("lost", Vec::new(), Vec::new());
+            return None;
+        }
+        let pages = result.iter().filter_map(|c| c["page"].as_str()).filter(|p| !p.is_empty()).map(str::to_string).collect();
+        d.tell_page(if back { "undo" } else { "redo" }, result, Vec::new());
+        Some(pages)
+    })
+}
+
+/// The strokes `ids` of `page` leave their scenes (a selection being dragged, drawn over the page
+/// meanwhile) and those left out before come back.
+pub(crate) fn native_hide(page: &str, ids: &[String]) {
+    with_doc(|d| {
+        let ids: HashSet<&str> = ids.iter().map(String::as_str).collect();
+        let hide: HashSet<u64> = d.pages.get(page).into_iter().flat_map(|p| &p.strokes).filter(|k| ids.contains(k.id())).map(|k| k.v).collect();
+        let before = std::mem::replace(&mut d.native_hidden, hide);
+        d.native_ink.extend(before);
+        let Doc { native_ink, native_hidden, .. } = d;
+        native_ink.extend(native_hidden.iter());
+    });
+}
+
+/// A stroke native edits brought, for the scene it belongs to.
+pub(crate) struct NativeStroke {
+    pub key: u64,
+    /// Its place among the page's strokes, and when it was made (zorder.rs `item_time`).
+    pub index: usize,
+    pub time: f64,
+    /// The sheet that owns it; None when the sheets' places are not known.
+    pub sheet: Option<String>,
+    item: DocStroke,
+}
+
+impl NativeStroke {
+    pub fn stroke(&self) -> Stroke {
+        self.item.stroke()
+    }
+}
+
+/// What the scenes the page sent must show of the native edits it has not taken yet
+/// (canvas_service `show_native_ink`).
+pub(crate) struct NativeInk {
+    pub surface: String,
+    /// The strokes these edits took or brought: each is in its scene when it is in `strokes`, in
+    /// none when it is not. Every other stroke stays as the page sent it.
+    keys: HashSet<u64>,
+    /// In the page's order.
+    pub strokes: Vec<NativeStroke>,
+    /// Every stroke's place on the page; None when `strokes` are the page's last.
+    order: Option<HashMap<u64, usize>>,
+}
+
+impl NativeInk {
+    pub fn concerns(&self, key: u64) -> bool {
+        self.keys.contains(&key)
+    }
+
+    /// Whether the stroke `key` of a scene lies before `s` on the page.
+    pub fn before(&self, key: u64, s: &NativeStroke) -> bool {
+        match &self.order {
+            Some(o) => o.get(&key).is_some_and(|&i| i < s.index),
+            None => self.strokes.iter().find(|x| x.key == key).is_none_or(|x| x.index < s.index),
+        }
+    }
+}
+
+/// See `NativeInk`; `tops`: where each of the note's sheets begins on the surface. None when the
+/// page's scenes have everything.
+pub(crate) fn native_ink(tops: &[f64]) -> Option<NativeInk> {
+    let surface = surface_page()?;
+    with_doc(|d| {
+        if d.native_ink.is_empty() {
+            return None;
+        }
+        let page = d.pages.get(&surface)?;
+        // As canvasPages.ts `sheetOf`: the sheet holding the middle of the stroke's height.
+        let sheet = |s: &DocStroke| {
+            let y = (s.bounds[1] + s.bounds[3]) / 2.0;
+            let k = tops.partition_point(|t| *t <= y).saturating_sub(1);
+            (tops.len() == d.sheets.len()).then(|| d.sheets.get(k)?.get("id")?.as_str().map(str::to_string)).flatten()
+        };
+        let strokes: Vec<NativeStroke> = page
+            .strokes
+            .iter()
+            .enumerate()
+            .filter(|(_, k)| d.native_ink.contains(&k.v) && !d.native_hidden.contains(&k.v))
+            .map(|(index, k)| NativeStroke {
+                key: k.v,
+                index,
+                time: shapes::zorder::item_time(&k.item.meta.id, k.item.meta.created_at),
+                sheet: sheet(&k.item),
+                item: k.item.clone(),
+            })
+            .collect();
+        let last = strokes.first().is_none_or(|s| s.index + strokes.len() == page.strokes.len());
+        let order = (!last).then(|| page.strokes.iter().enumerate().map(|(i, k)| (k.v, i)).collect());
+        Some(NativeInk { surface, keys: d.native_ink.clone(), strokes, order })
+    })
+}
+
+/// Every scene shows `native_ink`: with nothing for the page to take (a gesture given up, a
+/// selection let go where it was) they are as the page sent them again.
+pub(crate) fn native_ink_shown() {
+    with_doc(Doc::forget_ink);
+}
+
+/// How many steps can be undone and done again.
+pub(crate) fn history_depth() -> (usize, usize) {
+    with_doc(|d| (d.undo.len(), d.redo.len()))
+}
+
+#[derive(Deserialize)]
+struct TakeReq {
+    /// The last change the page has (0: none): it and those before it are let go.
+    #[serde(default)]
+    seq: u64,
+}
+
+/// `documentTake`: the native editor's changes the page does not have yet, in order, each kept
+/// until a later call names it (`seq`) as taken.
+pub fn document_take(meta: &str) -> Result<(String, Vec<u8>), String> {
+    let r: TakeReq = serde_json::from_str(meta).map_err(|e| format!("documentTake: {e}"))?;
+    Ok(with_doc(|d| {
+        d.native.retain(|(seq, _)| *seq > r.seq);
+        d.forget_ink();
+        let edits: Vec<&Value> = d.native.iter().map(|(_, v)| v).collect();
+        let last = d.native.last().map_or(r.seq, |(seq, _)| *seq);
+        (json!({ "edits": edits, "seq": last, "busy": d.native_open }).to_string(), Vec::new())
+    }))
+}
+
+/// Appends one stroke directly in Rust's document copy: how many the page has then.
+pub(crate) fn append_stroke(page_id: &str, stroke: Stroke) -> Option<usize> {
+    with_doc(|d| {
+        let p = d.pages.get_mut(page_id)?;
+        p.strokes.push(pack_doc_stroke(stroke));
+        Some(p.strokes.len())
+    })
+}
+
+/// Erases along `pts` (surface px) in the copy, a native eraser's gesture as it goes: only strokes
+/// whose bounds meet the eraser are looked at, and what is left of one takes its place. False when
+/// nothing was erased.
 pub(crate) fn erase_page_strokes_in_place(
     page_id: &str,
     radius: f64,
@@ -1080,85 +1366,62 @@ pub(crate) fn erase_page_strokes_in_place(
     pts: &[[f64; 2]],
     seq: &mut usize,
     made: &mut HashSet<String>,
-) -> Option<Vec<Stroke>> {
-    if pts.is_empty() {
-        return None;
-    }
-    let (mut min_x, mut min_y, mut max_x, mut max_y) =
-        (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+) -> bool {
+    let mut env = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
     for &[x, y] in pts {
-        min_x = min_x.min(x);
-        min_y = min_y.min(y);
-        max_x = max_x.max(x);
-        max_y = max_y.max(y);
+        env = [env[0].min(x - radius), env[1].min(y - radius), env[2].max(x + radius), env[3].max(y + radius)];
     }
-    let env = [min_x - radius, min_y - radius, max_x + radius, max_y + radius];
+    // The pieces' ids: `seq` starts over with the app, the time does not.
+    let started = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis();
 
     with_doc(|d| {
-        let p = d.pages.get_mut(page_id)?;
-        let mut active_indices = Vec::new();
-        for (i, ds) in p.strokes.iter().enumerate() {
-            if ds.may_meet(env) {
-                active_indices.push(i);
-            }
-        }
-        if active_indices.is_empty() {
-            return None;
-        }
-        let mut candidates: Vec<Stroke> = active_indices.iter().map(|&i| p.strokes[i].stroke()).collect();
-        let mut changed = false;
-        for &[px, py] in pts {
-            if mode == "partial" {
-                let mut new_ids = Vec::new();
-                let (next, ch) = ink::eraser::erase_strokes_partial(
-                    &candidates,
-                    px,
-                    py,
-                    radius,
-                    || {
-                        *seq += 1;
-                        let id = format!("erase_rs_{:x}", *seq);
-                        new_ids.push(id.clone());
-                        id
-                    },
-                    Some(made),
-                );
-                for id in new_ids {
-                    made.insert(id);
-                }
-                if ch {
-                    candidates = next;
+        let Doc { pages, native_ink, .. } = d;
+        let Some(p) = pages.get_mut(page_id) else {
+            return false;
+        };
+        // Each stroke erased: its place, and what is left of it.
+        let mut cut: Vec<(usize, Vec<K<DocStroke>>)> = Vec::new();
+        for (i, k) in p.strokes.iter().enumerate().filter(|(_, k)| k.may_meet(env)) {
+            let mut left = vec![k.stroke()];
+            let mut changed = false;
+            for &[x, y] in pts {
+                if mode == "partial" {
+                    let mut new_ids = Vec::new();
+                    let (next, ch) = ink::eraser::erase_strokes_partial(
+                        &left,
+                        x,
+                        y,
+                        radius,
+                        || {
+                            *seq += 1;
+                            let id = format!("erase_rs_{started:x}_{:x}", *seq);
+                            new_ids.push(id.clone());
+                            id
+                        },
+                        Some(made),
+                    );
+                    made.extend(new_ids);
+                    left = next;
+                    changed |= ch;
+                } else if left.iter().any(|s| ink::eraser::stroke_hit_test(s, x, y, radius)) {
+                    left.clear();
                     changed = true;
                 }
-            } else {
-                let before_len = candidates.len();
-                candidates.retain(|s| !ink::eraser::stroke_hit_test(s, px, py, radius));
-                if candidates.len() != before_len {
-                    changed = true;
+                if left.is_empty() {
+                    break;
                 }
             }
-        }
-        if !changed {
-            return None;
-        }
-        let skip: HashSet<usize> = active_indices.into_iter().collect();
-        let mut merged: Vec<K<DocStroke>> = Vec::with_capacity(p.strokes.len() + candidates.len());
-        let mut inserted = false;
-        for (i, ds) in p.strokes.drain(..).enumerate() {
-            if skip.contains(&i) {
-                if !inserted {
-                    merged.extend(candidates.drain(..).map(pack_doc_stroke));
-                    inserted = true;
-                }
-            } else {
-                merged.push(ds);
+            if changed {
+                let pieces = left.into_iter().map(|s| K { v: NATIVE_KEY.fetch_add(1, Ordering::Relaxed), ..pack_doc_stroke(s) }).collect();
+                cut.push((i, pieces));
             }
         }
-        if !inserted {
-            merged.extend(candidates.into_iter().map(pack_doc_stroke));
+        for (i, pieces) in cut.iter_mut().rev() {
+            native_ink.insert(p.strokes[*i].v);
+            native_ink.extend(pieces.iter().map(|k| k.v));
+            p.strokes.splice(*i..=*i, pieces.drain(..));
         }
-        p.strokes = merged;
-        Some(p.strokes.iter().map(|s| s.stroke()).collect())
+        !cut.is_empty()
     })
 }
 
@@ -1230,6 +1493,10 @@ pub(crate) fn load_native_document(note: &model::NoteDocument) {
         d.undo.clear();
         d.redo.clear();
         d.gesture = None;
+        d.native.clear();
+        d.native_open = false;
+        d.native_ink.clear();
+        d.native_hidden.clear();
         d.last_step = false;
         d.has_note = true;
         if let Value::Object(map) = serde_json::to_value(note).unwrap_or(Value::Null) {
