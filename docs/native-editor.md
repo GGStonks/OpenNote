@@ -214,16 +214,63 @@ replacement has shipped and matched it.
      the zoom needs (pinches too); `--native --only nativeblocks`: fit 0.29 % from the page
      (Chromium's whole-px advances make its lines 1.4 % wider), 244 % 0.05 %.
   5. Caret geometry, selection highlight rects, hit-testing, checkbox hitboxes and rich-text edits in
-     Rust (`crates/text` cursor module + `crates/native` `textHit`, `textCaret`, `textEdit`, wired in
-     `rustCore` & `CanvasPage` checkbox taps on Rust-drawn blocks; unit tests + `nativeblocks` cursor
-     & edit check). Native input proxy (`UITextInput` on iOS, `InputConnection` on Android) to retire
+     Rust (`crates/text` cursor module + `crates/native` `textHit`, `textCaret`, `textEdit`; unit
+     tests + `nativeblocks` cursor & edit check). The page does not use them yet: a tap must open the
+     box's editor within the touch itself (an answer awaited from Rust lost iOS's keyboard). Native input proxy (`UITextInput` on iOS, `InputConnection` on Android) to retire
      `contenteditable` during active typing stays next.
-  6. Pure-Rust PDF rendering (`crates/native/src/pdf_service.rs` via `hayro 0.9.0`: `pdfRegister`,
-     `pdfPicture`, `pdfForget`, wired into `rustCore` & `PdfBackground` with full-page base + crop
-     `sharp` rendering and zero `pdf.js` on normal native notes), extended GPU overlays
+  6. PDF pages in Rust (`crates/native/src/pdf_service.rs`, `hayro 0.9.0`: `pdfRegister`,
+     `pdfPicture`, `pdfImage`, `pdfForget`; annotations without an appearance of their own in
+     `pdf_annotations.rs`): the page at the fit zoom, the part in view zoomed in, the thumbnails'
+     previews. pdf.js draws what Rust cannot (any hayro warning, a FreeText note without an
+     appearance) and the browser's pages. hayro against poppler on 528 pages of 219 PDFs: 2 pages
+     over 1 % apart, for annotations only. Also extended GPU overlays
      (`crates/canvas/src/overlay.rs` `RectOverlay`, `HandleOverlay`, `CaretOverlay`), and pure-Rust
      multi-tool canvas editor (`crates/native/src/editor_service.rs`: `editorConfig`, `editorTouch`,
      `editorKey`, `editorState`, C ABI `opennote_editor_*`).
+     **Not reachable from the app**: nothing in `src/` turns the native editor (or its chrome,
+     `OpenNoteNativeChrome` / `ONNativeChromeView`) on, and the shells still open its note from the
+     SQLite store, which nobody fills. `math_service.rs` (formulas in Rust) is not used either:
+     decision 4 keeps KaTeX.
+  7. The native editor on the note the page holds open (in): it edits the copy the page mirrors
+     (document_service.rs), and the page takes each change and saves it.
+     - One history: an edit is a step of the note's undo history beside the page's own
+       (`native_before` / `native_commit`), so undo and redo from either side go through both.
+       The page takes what was done with `documentTake` (rustCore `documentNative`, useNoteEditor
+       `native`): objects Rust made come whole, changed ones as the fields that changed, on the
+       page's own object (a picture's pixels are only there). A change stays with Rust until the
+       page names it as taken.
+     - Until then Rust refuses the page's changes (`native`): the page takes first, keeps both and
+       sends the copy whole again. While the page is in a gesture the native editor stays out.
+     - A touch goes to the note's surface (viewport_service `surface_point`): the ink is stored in
+       surface px on `pages[0]`, whatever page it is on. It went to px of the page under the pen,
+       read from the wrong numbers of `surface_at`.
+     - New items carry `createdAt` (their place in the z-order), ids no other run of the app gives
+       and the fields the page's strokes have; a cancelled eraser gesture puts the ink back.
+     - `--native --only nativeedit`: a native stroke within 0.4 page px of the page's through the
+       same glass points on the third page at 200 %, undone and redone from both sides, an erase,
+       both editing at once.
+  8. A native edit on the canvas at once (in): the scenes the page sent take the edit's strokes in
+     Rust (canvas_service `show_native_ink`), before the page has taken it, drawn it and sent the
+     sheets again.
+     - The page names a stroke to the canvas and to Rust's copy by one key (rustCore `itemKey`),
+       so Rust knows which strokes of a scene an edit took and where those it brought go: the
+       sheet that owns them (canvasPages.ts `sheetOf`), after the stroke before them on the page,
+       over the pictures older than them (each picture carries `t`, when its block was made). An
+       eraser shows as it goes; a gesture given up puts the ink back; a dragged selection's strokes
+       leave their scenes while the canvas draws them moving (they showed twice).
+     - Only strokes an edit took or brought are touched, until the page has taken it; a scene the
+       page sends meanwhile, made without the edit, gets it too.
+     - An eraser no longer reorders the strokes it only passes near, and a note with pictures no
+       longer loses its layers (all pictures under the ink, text drawn twice) at a native edit.
+     - The shells tell the page after each edit (`tellPageOfNativeEdit`: a lift, undo, redo, a key),
+       compiled for both, not run on a device.
+     - Tests `native_ink_shows_in_the_scenes_the_page_sent_in_its_place`,
+       `native_ink_goes_to_the_scene_of_the_sheet_that_owns_it`; `--native --only nativeedit`
+       (capsules drawn with the page told of nothing, and after it has merged).
+     Next, before the shells can turn it on: the web view stays shown and streams the sheets as they
+     come near (hidden, it gets no frames, so a sheet scrolled to would have no ink); pictures and
+     text boxes moved or edited natively show once the page has drawn them again; the shells stop
+     opening a note from the store; the text keyboard.
 - **Acceptance**: `richtext`, `boxes`, `latexshift` against the page; the owner's notes open and
   look the same as their PDF exports; old notes load unchanged (the stored format does not change).
 

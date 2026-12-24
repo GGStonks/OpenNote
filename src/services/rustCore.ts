@@ -13,7 +13,7 @@
 import { useEffect, useState } from 'react';
 import { Capacitor, registerPlugin } from '@capacitor/core';
 import { ImageBlock, NoteDocument, NotePage, Point, Stroke, TextBlock } from '../types';
-import type { ZLayer } from '../editor/zorder';
+import { itemTime, type ZLayer } from '../editor/zorder';
 import { bytesToBase64, fromBase64, hasNativeCanvas, hasNativeViewport, platformKind } from '../platform';
 import { hasStrokeGeometry, setStrokeGeometry, type InkGeometry } from '../ink/strokeRenderer';
 import { packedPoints, PACKED_STRIDE } from '../storage/packedPoints';
@@ -301,15 +301,11 @@ export interface CanvasFrameReq {
   surface?: [number, number, number];
 }
 
-/** A key per stroke object for the native canvas: a changed stroke is a new object, so a new key. */
-const sceneKeys = new WeakMap<Stroke, number>();
-let nextSceneKey = 1;
-const sceneKey = (s: Stroke) => {
-  let k = sceneKeys.get(s);
-  if (k === undefined) sceneKeys.set(s, (k = nextSceneKey++));
-  return k;
-};
-/** The keys the canvas holds for each page: those of the page's last scene (crates/native SCENE_OPS). */
+/**
+ * The strokes the canvas holds for each page, those of the page's last scene (crates/native
+ * SCENE_OPS), by `itemKey`: a changed stroke is a new object, so a new key, and Rust's copy of the
+ * note has the same keys, so the native editor changes the scenes itself (`show_native_ink`).
+ */
 const canvasHolds = new Map<string, Set<number>>();
 
 const imageKeys = new Map<string, number>();
@@ -322,6 +318,29 @@ export const imageKey = (dataUrl: string) => {
 /** The picture keys whose file the canvas holds (sent with `canvasImage`). */
 const imagesHeld = new Set<number>();
 /**
+ * The pictures Rust draws itself (no file), by the name the page gives them, and the call that made
+ * each: the canvas drops a picture no scene shows, so one made just before its page's scene (while
+ * another page's scene went) or shown again after its scene was let go is asked for again.
+ */
+const rustDrawn = new Map<string, { method: string; req: object }>();
+/** Has Rust make a picture (`rustDrawn`); null when it cannot. */
+async function drawnByRust(name: string, method: 'pdfPicture' | 'textPicture', req: object): Promise<string | null> {
+  const key = imageKey(name);
+  try {
+    const call = { method, req: { key, ...req } };
+    if ((await rustCall(method, call.req)).meta.ok === true) {
+      rustDrawn.set(name, call);
+      imagesHeld.add(key);
+      return name;
+    }
+  } catch (err) {
+    crashLog.event(method === 'pdfPicture' ? 'pdf-picture' : 'text-picture', { error: err instanceof Error ? err.message : String(err) });
+  }
+  forgetImage(name);
+  return null;
+}
+
+/**
  * A picture the page will not show again (a PDF page's drawing replaced by one at another zoom):
  * its data URL leaves the page's keys. The canvas lets the file go with the next scene that no
  * longer shows it.
@@ -331,6 +350,7 @@ export function forgetImage(dataUrl: string): void {
   if (k === undefined) return;
   imageKeys.delete(dataUrl);
   imagesHeld.delete(k);
+  rustDrawn.delete(dataUrl);
 }
 
 /**
@@ -372,8 +392,16 @@ const docHeld = new Map<string, NotePage>();
 /** The note whose fields and pages (sheets) Rust holds (`documentNote`), and where it comes from. */
 let docNote: NoteDocument | null = null;
 let docSource: (() => NoteDocument) | null = null;
+/**
+ * The editor takes a change of the native editor's (useNoteEditor `native`): `apply` makes it on any
+ * version of the note the editor holds, finding the objects an undo puts back in `from` (the
+ * editor's own snapshot of the note it goes back to). False: not now (an answer of Rust's is awaited).
+ */
+export type NativeApply = (kind: 'commit' | 'undo' | 'redo', apply: (d: NoteDocument, from?: NoteDocument) => NoteDocument) => boolean;
+let docNative: NativeApply | null = null;
 /** The editor's document, for Rust's copy of the note's fields and pages (useNoteEditor). */
-export function setDocumentSource(get: (() => NoteDocument) | null): void {
+export function setDocumentSource(get: (() => NoteDocument) | null, native: NativeApply | null = null): void {
+  docNative = native;
   docSource = get;
 }
 let docOn = false;
@@ -494,7 +522,7 @@ const noteFields = (d: NoteDocument): Record<string, unknown> => {
 
 /** Rust's copy takes the note's fields and pages (sheets) as they are in `d`. */
 async function docSendNote(d: NoteDocument): Promise<void> {
-  await rustCall('documentNote', { note: noteFields(d), sheets: d.sheets.map(withKey) });
+  if ((await rustCall('documentNote', { note: noteFields(d), sheets: d.sheets.map(withKey) })).meta.native) return takeNative(true);
   docNote = d;
 }
 
@@ -536,7 +564,12 @@ async function docSendWhole(pages: readonly NotePage[], only: boolean): Promise<
     // The page's own work (its main thread): the fields and points made ready (the fields' JSON
     // is made in rustCall).
     const encodeMs = Math.round((performance.now() - t0) * 10) / 10;
-    await rustCall('documentPage', meta, data);
+    const reply = (await rustCall('documentPage', meta, data)).meta;
+    if (reply.dropped) crashLog.event('doc-native', { dropped: reply.dropped });
+    if (reply.native) {
+      for (const q of pages) docHeld.set(q.id, q);
+      return takeNative(true);
+    }
     docHeld.set(p.id, p);
     first = false;
     // What sending a page whole costs (on open): its strokes and points, the time to the reply.
@@ -568,6 +601,7 @@ async function docSendChange(kind: DocKind, to: NoteDocument): Promise<void> {
   const note = noteEdit(to);
   if (edits.length || note || kind !== 'preview') {
     const { meta } = await rustCall('documentChange', { kind, pages: edits, ...note }, pts.bytes());
+    if (meta.native) return takeNative(true);
     if (meta.historyReset) crashLog.event('doc-history', { reset: 'silent', kind });
     if (meta.missing) {
       crashLog.event('doc-history', { reset: meta.note ? 'note' : 'whole', kind });
@@ -582,6 +616,69 @@ async function docResync(to: NoteDocument): Promise<void> {
   await docSendWhole(pages, true);
   if (docNote) await docSendNote(to);
 }
+
+/** The last of the native editor's changes this page has (`documentTake`). */
+let nativeSeq = 0;
+/** Times Rust's copy was sent whole after a merge: what was queued before it is in it already. */
+let docMerges = 0;
+/** Changes of the native editor taken, those merged into changes of the page's own, those that found nothing to change. */
+export const docNativeTaken = { taken: 0, merged: 0, lost: 0 };
+if (typeof window !== 'undefined') (window as unknown as { __opennoteDocNative?: unknown }).__opennoteDocNative = docNativeTaken;
+
+/**
+ * Takes what the native editor did to Rust's copy (crates/native editor_service.rs, document_service.rs
+ * `documentTake`) into the page's note, which saves it: each an undo step of the editor's as it is
+ * one of Rust's. `behind`: the page has changes of its own Rust has not (it refused them until
+ * these are taken): both are kept, and the copy is sent whole again.
+ */
+async function takeNative(behind: boolean): Promise<void> {
+  let tries = 0;
+  for (;;) {
+    const { meta } = await rustCall('documentTake', { seq: nativeSeq });
+    const edits = (meta.edits ?? []) as NativeEdit[];
+    // A gesture still changing the copy (an eraser on the glass): its change comes at its end.
+    if (!edits.length && !meta.busy) break;
+    if (!edits.length && !behind) return;
+    const get = docSource, give = docNative;
+    if (!get || !give) throw new Error('native edits with no editor to take them');
+    for (const e of edits) {
+      if (e.kind === 'lost') {
+        behind = true;
+        continue;
+      }
+      // Nothing of the page's on its way to Rust: Rust's answer fits as it is.
+      let exact = !behind && docNote === get();
+      while (!give(e.kind, (d, from) => applyNative(d, e, from))) {
+        await new Promise((r) => setTimeout(r, 5));
+        exact = !behind && docNote === get();
+      }
+      docNativeTaken.taken++;
+      const now = get();
+      if (exact) {
+        docNote = now;
+        for (const p of now.pages) if (docHeld.has(p.id)) docHeld.set(p.id, p);
+      } else {
+        docNativeTaken.merged++;
+        behind = true;
+      }
+    }
+    if (edits.length) nativeSeq = meta.seq as number;
+    else if (++tries > 600) break;
+    else await new Promise((r) => setTimeout(r, 50));
+  }
+  if (!behind || !docSource) return;
+  crashLog.event('doc-native', { merged: true });
+  docMerges++;
+  await docResync(docSource());
+}
+
+/** The native editor changed the note (a shell says so after each of its edits, undo and redo). */
+export function documentNative(): Promise<void> {
+  if (!docOn) return Promise.resolve();
+  docFlush();
+  return docQueue(() => takeNative(false));
+}
+if (typeof window !== 'undefined') (window as unknown as { __opennoteNativeEdits?: unknown }).__opennoteNativeEdits = documentNative;
 
 function docQueue(f: () => Promise<void>): Promise<void> {
   const run = docTail.then(f).catch((err) => {
@@ -599,7 +696,8 @@ function docFlush(): void {
   docTimer = null;
   const p = docPending;
   docPending = null;
-  if (p) void docQueue(() => docSendChange('preview', p.to));
+  const merges = docMerges;
+  if (p) void docQueue(async () => { if (merges === docMerges) await docSendChange('preview', p.to); });
 }
 
 /**
@@ -619,7 +717,7 @@ export function documentStart(pages: readonly NotePage[], check = false): void {
     // The note's fields and pages (sheets), so its history covers the whole note. Read here, not
     // when called: the canvas starts the copy in its effect, before the editor's own has run.
     const doc = docSource?.();
-    if (doc && list.every((p) => doc.pages.includes(p))) await docSendNote(doc);
+    if (doc && list.every((p) => doc.pages.includes(docHeld.get(p.id)!))) await docSendNote(doc);
   });
 }
 
@@ -948,6 +1046,7 @@ export function documentStop(): void {
   docPending = null;
   docHeld.clear();
   docNote = null;
+  for (const fileId of [...pdfRegs.keys()]) forgetPdf(fileId);
 }
 
 /**
@@ -1008,13 +1107,21 @@ export function documentMirror(kind: DocKind, to?: NoteDocument, push?: boolean,
       if (!answered) answer?.(d);
       answered = true;
     };
+    const merges = docMerges;
     void docQueue(async () => {
+      if (merges !== docMerges) return reply(null);
       const digest = Object.fromEntries(pages.map((p) => [p.id, docDigest(p)]));
       const pts = new DocPoints();
       // Whole pages only where the exact check cannot run (Rust not holding the whole note): it
       // compares every object, and sending a long page whole made each undo wait a second.
       const full = docCheckWhole && !docNote ? pages.map((p) => pts.page(p)) : undefined;
       const { meta } = await rustCall('documentChange', { kind, digest, ...(full ? { full } : {}) }, pts.bytes());
+      if (meta.native) {
+        // The editor's own result first: what is taken goes on top of it.
+        reply(null);
+        await takeNative(true);
+        return;
+      }
       pages.forEach((p) => docHeld.set(p.id, p));
       const held = docNote;
       if (held && to) docNote = to;
@@ -1047,7 +1154,10 @@ export function documentMirror(kind: DocKind, to?: NoteDocument, push?: boolean,
     }).finally(() => reply(null));
     return;
   }
-  void docQueue(() => (to ? docSendChange(kind, to) : rustCall('documentChange', { kind, pages: [], ...(push !== undefined ? { push } : {}) }).then(() => undefined)));
+  const merges = docMerges;
+  void docQueue(async () => {
+    if (merges === docMerges) await (to ? docSendChange(kind, to) : rustCall('documentChange', { kind, pages: [], ...(push !== undefined ? { push } : {}) }).then(({ meta }) => (meta.native ? takeNative(true) : undefined)));
+  });
 }
 
 /** One list's edit in Rust's answer: out by index (its id checked), in by index as an object's key and the fields set on it since. */
@@ -1134,6 +1244,74 @@ export function applyResult(d: NoteDocument, result: readonly ResultChange[], by
   return doc;
 }
 
+/** One of the native editor's changes (document_service.rs `tell_page`): what to apply, and the objects Rust made for it. */
+type NativeEdit = {
+  kind: 'commit' | 'undo' | 'redo' | 'lost';
+  changes: ResultChange[];
+  made: { v: number; item?: Record<string, unknown>; id?: string; set?: Record<string, unknown>; unset?: string[] }[];
+};
+
+const LISTS = ['strokes', 'latexBlocks', 'textBlocks', 'imageBlocks'] as const;
+
+/**
+ * The note `d` with a change of the native editor's in it. The objects Rust made become the page's
+ * own under Rust's keys: a new one whole, a changed one the page's object with the fields set and
+ * taken away. Where the page has changed the same lists meanwhile the indices no longer fit: the
+ * change is then made item by item, by id.
+ */
+export function applyNative(d: NoteDocument, e: NativeEdit, from?: NoteDocument): NoteDocument {
+  const byKey = keysOf(...(from ? [from, d] : [d]));
+  const now = new Map<string, object>();
+  for (const p of d.pages) for (const k of LISTS) for (const x of p[k] ?? []) now.set(x.id, x);
+  for (const m of e.made) {
+    if (byKey.has(m.v)) continue;
+    const base = m.id === undefined ? undefined : now.get(m.id);
+    if (m.id !== undefined && !base) continue;
+    const o: Record<string, unknown> = m.item ? withoutNulls(m.item) : { ...base, ...withoutNulls(m.set ?? {}) };
+    for (const f of m.unset ?? []) delete o[f];
+    itemKeys.set(o, m.v);
+    byKey.set(m.v, o);
+  }
+  const fits = applyResult(d, e.changes, byKey);
+  if (typeof fits !== 'string') return fits;
+  let doc = d;
+  for (const c of e.changes) {
+    const pages = doc.pages.map((p) => {
+      if (p.id !== c.page) return p;
+      let page = p;
+      for (const k of LISTS) if (c[k]) page = { ...page, [k]: mergeList((page[k] ?? []) as Listed[], c[k]!, byKey) };
+      return page;
+    });
+    doc = { ...doc, pages };
+    if (c.sheets) doc = { ...doc, sheets: mergeList(doc.sheets, c.sheets, byKey) };
+    if (c.note) {
+      const n = { ...doc, ...c.note.set } as Record<string, unknown>;
+      for (const k of c.note.unset) delete n[k];
+      doc = n as unknown as NoteDocument;
+    }
+  }
+  return doc;
+}
+
+/** `applyList` by id alone: what is to go goes if it is there, what comes takes its place or the nearest. */
+function mergeList<T extends Listed>(list: readonly T[], e: NonNullable<ResultList>, byKey: Map<number, object>): T[] {
+  const out = [...list];
+  const gone = new Set(e.remove.map(([, id]) => id));
+  for (const [i, v, fields] of e.add) {
+    const o = byKey.get(v) as T | undefined;
+    if (!o) {
+      docNativeTaken.lost++;
+      continue;
+    }
+    const x = fields && !holds(o, fields) ? { ...o, ...fields } : o;
+    const at = out.findIndex((y) => y.id === x.id);
+    if (at >= 0) out[at] = x;
+    else if (!gone.has(x.id)) out.splice(Math.min(i, out.length), 0, x);
+    gone.delete(x.id);
+  }
+  return out.filter((x) => !gone.has(x.id));
+}
+
 /** Two values alike: the same object, or alike field for field (numbers as numbers). */
 function sameValue(a: unknown, b: unknown): boolean {
   if (Object.is(a, b)) return true;
@@ -1183,9 +1361,17 @@ let nextRustText = 1;
 let nextRustPdf = 1;
 const pdfRegs = new Map<string, Promise<boolean>>();
 
+/** PDFs Rust holds at once (whole files; the pictures on the canvas keep theirs until they go). */
+const PDFS_HELD = 4;
+
 async function ensurePdfRegistered(fileId: string): Promise<boolean> {
   const cached = pdfRegs.get(fileId);
-  if (cached) return cached;
+  if (cached) {
+    // The most recently asked for last.
+    pdfRegs.delete(fileId);
+    pdfRegs.set(fileId, cached);
+    return cached;
+  }
   const p = (async () => {
     const f = await getFile(fileId).catch(() => null);
     if (!f || f.password) return false;
@@ -1198,8 +1384,9 @@ async function ensurePdfRegistered(fileId: string): Promise<boolean> {
   })();
   pdfRegs.set(fileId, p);
   void p.then((ok) => {
-    if (!ok) pdfRegs.delete(fileId);
+    if (!ok && pdfRegs.get(fileId) === p) pdfRegs.delete(fileId);
   });
+  while (pdfRegs.size > PDFS_HELD) forgetPdf(pdfRegs.keys().next().value!);
   return p;
 }
 
@@ -1220,26 +1407,46 @@ export async function rustPdfPicture(
   const m = await rustMethods();
   if (!m.has('pdfRegister') || !m.has('pdfPicture')) return null;
   if (!(await ensurePdfRegistered(fileId))) return null;
-  const name = `${RUST_PDF}${nextRustPdf++}`;
+  return drawnByRust(`${RUST_PDF}${nextRustPdf++}`, 'pdfPicture', { pdfId: fileId, page, width, height, paper, sheet, region });
+}
+
+/**
+ * Whether the canvas has drawn a picture Rust draws itself: false once it failed (a font or image
+ * hayro cannot read, an annotation only pdf.js draws), null when no longer asked (`live`) or never
+ * decided (it left the view before it was drawn).
+ */
+export async function rustPictureDrawn(name: string, live: () => boolean): Promise<boolean | null> {
   const key = imageKey(name);
-  try {
-    const { meta } = await rustCall('pdfPicture', { key, pdfId: fileId, page, width, height, paper, sheet, region });
-    if (meta.ok === true) {
-      imagesHeld.add(key);
-      return name;
-    }
-  } catch (err) {
-    crashLog.event('pdf-picture', { error: err instanceof Error ? err.message : String(err) });
+  for (let round = 0; live() && round < 200; round++) {
+    const st = await rustCanvasImageStatus([key]);
+    if (!st) return null;
+    if (st.failed.includes(key)) return false;
+    if (st.ready.includes(key)) return true;
+    await new Promise((r) => setTimeout(r, round < 20 ? 50 : 250));
   }
-  forgetImage(name);
   return null;
 }
 
-/** Drops Rust's cached PDF bytes for `fileId`. */
-export async function rustPdfForget(fileId: string): Promise<void> {
+/** Rust lets go of a PDF's file (whole, tens of MB for a scanned book). */
+function forgetPdf(fileId: string): void {
+  const registered = pdfRegs.get(fileId);
   pdfRegs.delete(fileId);
-  if (!(await rustMethods()).has('pdfForget')) return;
-  await rustCall('pdfForget', { pdfId: fileId }).catch(() => undefined);
+  // Asked for again meanwhile, it is registered anew after this and stays.
+  void registered?.then((ok) => (ok && !pdfRegs.has(fileId) ? rustCall('pdfForget', { pdfId: fileId }) : undefined)).catch(() => undefined);
+}
+
+/**
+ * A PDF page `width` px wide as a PNG data URL, see-through where the PDF draws nothing, drawn by
+ * Rust off the main thread; null where it cannot (no library, a password, a page only pdf.js draws).
+ */
+export async function rustPdfImage(fileId: string, page: number, width: number): Promise<string | null> {
+  if (!(await rustMethods()).has('pdfImage') || !(await ensurePdfRegistered(fileId))) return null;
+  try {
+    const { meta, data } = await rustCall('pdfImage', { pdfId: fileId, page, width });
+    return meta.ok === true ? `data:image/png;base64,${bytesToBase64(data)}` : null;
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -1255,19 +1462,7 @@ export async function rustTextPicture(page: NotePage, block: TextBlock, ink: str
   docFlush();
   await docTail;
   if (docHeld.get(page.id) !== page) return null;
-  const name = `${RUST_TEXT}${nextRustText++}`;
-  const key = imageKey(name);
-  try {
-    const { meta } = await rustCall('textPicture', { key, pageId: page.id, id: block.id, ink, box, fonts });
-    if (meta.ok === true) {
-      imagesHeld.add(key);
-      return name;
-    }
-  } catch (err) {
-    crashLog.event('text-picture', { error: err instanceof Error ? err.message : String(err) });
-  }
-  forgetImage(name);
-  return null;
+  return drawnByRust(`${RUST_TEXT}${nextRustText++}`, 'textPicture', { pageId: page.id, id: block.id, ink, box, fonts });
 }
 
 /**
@@ -1471,9 +1666,14 @@ async function sendImages(blocks: ImageBlock[], force: ReadonlySet<number> = new
   for (const b of blocks) {
     const k = imageKey(b.dataUrl);
     if (imagesHeld.has(k) && !force.has(k)) continue;
-    // Drawn by Rust itself (rustTextPicture / rustPdfPicture): no file to send. One the canvas let go
-    // stays missing, and the page keeps showing its own box.
-    if (b.dataUrl.startsWith(RUST_TEXT) || b.dataUrl.startsWith(RUST_PDF)) continue;
+    // Drawn by Rust itself: no file to send, one the canvas let go is made again (`rustDrawn`).
+    if (b.dataUrl.startsWith(RUST_TEXT) || b.dataUrl.startsWith(RUST_PDF)) {
+      const made = rustDrawn.get(b.dataUrl);
+      if (!made || !force.has(k)) continue;
+      if ('pdfId' in made.req) await ensurePdfRegistered(String(made.req.pdfId));
+      await rustCall(made.method, made.req).catch(() => undefined);
+      continue;
+    }
     const t0 = performance.now();
     try {
       const { meta } = await rustCall('canvasImage', { key: k }, new TextEncoder().encode(b.dataUrl));
@@ -1555,7 +1755,7 @@ async function setCanvasScene(
       } else if (l.kind === 'image' && !hiddenImages?.has(l.block.id)) {
         const b = l.block;
         images.push(b);
-        z.push({ img: { k: imageKey(b.dataUrl), x: b.x, y: b.y, w: b.width, h: b.height, r: b.rotation ?? 0 } });
+        z.push({ img: { k: imageKey(b.dataUrl), t: itemTime(b), x: b.x, y: b.y, w: b.width, h: b.height, r: b.rotation ?? 0 } });
       }
     }
     strokes = strokeList;
@@ -1572,7 +1772,7 @@ async function setCanvasScene(
   }
 
   const send = async (held: ReadonlySet<number>) => {
-    const keys = strokes.map(sceneKey);
+    const keys = strokes.map(itemKey);
     const fresh = strokes.filter((_, i) => !held.has(keys[i]));
     const parts = fresh.map(pointsOf);
     total = parts.reduce((n, p) => n + p.n, 0);
@@ -1617,6 +1817,7 @@ async function setCanvasScene(
     if (!items.length) {
       imagesHeld.clear();
       imageKeys.clear();
+      rustDrawn.clear();
     }
     crashLog.event('canvas-scene', { strokes: strokes.length, images: images.length, sent: meta.built ?? null, points: total, capsules: meta.capsules ?? null, attached: meta.attached ?? null, error: meta.error ?? null, ms: Math.round(performance.now() - t0) });
     return Boolean(meta.ok);

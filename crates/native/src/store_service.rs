@@ -584,6 +584,7 @@ mod tests {
     #[test]
     fn sqlite_store_opens_note_into_native_canvas_edits_and_persists() {
         let _guard = document_service::test_lock();
+        let _view = viewport_service::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (open_res, _) = store_open(r#"{"path":":memory:"}"#).unwrap();
         assert_eq!(serde_json::from_str::<Value>(&open_res).unwrap()["ok"], true);
 

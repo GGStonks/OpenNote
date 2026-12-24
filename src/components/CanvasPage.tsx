@@ -27,7 +27,7 @@ import { prewarmTools } from '../editor/prewarm';
 import { ShapeHandle, SnapAdjust, adjustSnappedShape, dragHandle, shapeHandles } from '../editor/shapeEdit';
 import { XY } from '../ink/spline';
 import { haptic } from '../platform';
-import { cameraFeed, canvasFellBack, canvasHealth, deskRgba, documentErase, documentEraseCheck, documentDraw, documentDrawCheck, documentHandle, documentPen, documentSnap, documentSelect, documentSnapCheck, documentTransform, documentTransformCheck, documentStart, documentStop, fallBackFromNativeCanvas, forgetImage, imageKey, mirrorLaser, rustCanvasImageStatus, rustGetCanvasStats, rustSetCanvasFrame, rustSetCanvasOverlay, rustSetCanvasScene, rustSetCanvasSelection, rustTextHit } from '../services/rustCore';
+import { cameraFeed, canvasFellBack, canvasHealth, deskRgba, documentErase, documentEraseCheck, documentDraw, documentDrawCheck, documentHandle, documentPen, documentSnap, documentSelect, documentSnapCheck, documentTransform, documentTransformCheck, documentStart, documentStop, fallBackFromNativeCanvas, forgetImage, imageKey, mirrorLaser, rustCanvasImageStatus, rustGetCanvasStats, rustSetCanvasFrame, rustSetCanvasOverlay, rustSetCanvasScene, rustSetCanvasSelection } from '../services/rustCore';
 import { useCanvasPageStream, useSheetWindow } from '../services/canvasPages';
 import { GestureBus } from '../editor/gestures';
 import {
@@ -36,7 +36,7 @@ import {
 import { HANDLE_DOT, ImageBlockView, LatexBlockView, RESIZE_HANDLES, TextBlockView, handleBox, layoutZoom } from './Blocks';
 import { checkboxAt, compactParas, paragraphsOf, parasOf } from '../editor/richText';
 import { SheetBox, SurfaceLayout, sheetIndexAt } from '../editor/sheets';
-import { ZLayer, zLayers } from '../editor/zorder';
+import { itemTime, ZLayer, zLayers } from '../editor/zorder';
 import { useDragInk, usePinchInk } from '../editor/usePinchInk';
 import { frameRate } from '../services/frameRate';
 import { PdfBackground, PdfPicture } from './PdfBackground';
@@ -1590,10 +1590,10 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
   const nativeLayers = useMemo(() => {
     if (!hasImages) return null;
     nativeLayersRef.current = zLayers({ ...page, strokes: shownStrokes }, nativeLayersRef.current);
-    const imageOf = (p: BlockPicture, rotation: number | undefined): ZLayer => {
+    const imageOf = (p: BlockPicture, block: LatexBlock | TextBlock): ZLayer => {
       let im = blockImages.current.get(p);
       if (!im) {
-        im = { id: `blk:${p.src.id}`, x: p.x, y: p.y, width: p.w, height: p.h, dataUrl: p.dataUrl, rotation, createdAt: 0 };
+        im = { id: `blk:${p.src.id}`, x: p.x, y: p.y, width: p.w, height: p.h, dataUrl: p.dataUrl, rotation: block.rotation, createdAt: itemTime(block) };
         blockImages.current.set(p, im);
       }
       return { kind: 'image', key: `${im.id}:${p.scale}`, block: im };
@@ -1604,7 +1604,7 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
           const p = blockPicFor(l);
           if (!p) return [l];
           // The picture it replaces under it until it is decoded (never a blank block meanwhile).
-          return p.prev ? [imageOf(p.prev, l.block.rotation), imageOf(p, l.block.rotation)] : [imageOf(p, l.block.rotation)];
+          return p.prev ? [imageOf(p.prev, l.block), imageOf(p, l.block)] : [imageOf(p, l.block)];
         })
       : nativeLayersRef.current;
     // The same layers as last time keep their array: the scene is sent again only on a change.
@@ -2683,14 +2683,8 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
       // drawing layer lies over the boxes, so they never saw the tap.
       const hit = [...(pageRef.current.textBlocks ?? [])].reverse().find((t) => pt.x >= t.x - 6 && pt.x <= t.x + t.width + 6 && pt.y >= t.y - 6 && pt.y <= t.y + textHeight(t) + 6);
       if (hit) {
-        if (nativeBlocks.has(hit.id) && hit.id !== editingTextId) {
-          const curPage = pageRef.current;
-          void rustTextHit(curPage, hit.id, pt.x, pt.y).then((res) => {
-            if (res?.checkboxPara != null) toggleCheck(hit.id, res.checkboxPara);
-            else if (editingTextId !== hit.id) setEditingTextId(hit.id);
-          });
-          return;
-        }
+        // Now, not after an answer from Rust: iOS shows the keyboard only for a focus made within
+        // the touch itself (its checkboxes were looked for above).
         if (hit.id !== editingTextId) setEditingTextId(hit.id);
         return;
       }

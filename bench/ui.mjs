@@ -22,6 +22,7 @@
 import { execFileSync, spawn } from 'node:child_process';
 import { readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
+import { createServer } from 'node:net';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -38,7 +39,16 @@ const HEADED = process.argv.includes('--headed');
 const PROFILE = process.argv.includes('--profile');
 /** Prints the main thread's time by trace event for the warm scroll (rendering work JS profiles miss). */
 const TRACE = process.argv.includes('--trace');
-const PORT = 4179;
+// A port of its own: runs that only check what is drawn or stored can go side by side (those that
+// measure time go alone).
+const PORT = await new Promise((done) => {
+  const s = createServer().listen(0, () => {
+    const { port } = s.address();
+    s.close(() => done(port));
+  });
+});
+/** The stand-in shell's library, with the text engine as in the apps (scripts/build-rust.sh). */
+const buildShell = () => execFileSync('cargo', ['build', '--release', '-q', '-p', 'opennote_native', '--bin', 'opennote_native_cli', '--features', 'text'], { cwd: ROOT, stdio: 'inherit' });
 
 const require = createRequire(import.meta.url);
 const { chromium } = require(process.env.PLAYWRIGHT_CORE ?? '/home/ds/AI/camofox-browser/node_modules/playwright-core');
@@ -101,7 +111,7 @@ function frameStats(label, frames) {
 }
 
 // ---------------------------------------------------------------------------------- run
-const server = spawn('npx', ['vite', 'preview', '--port', String(PORT), '--strictPort'], { cwd: ROOT, stdio: 'ignore' });
+const server = spawn(process.execPath, [join(ROOT, 'node_modules/vite/bin/vite.js'), 'preview', '--port', String(PORT), '--strictPort'], { cwd: ROOT, stdio: 'ignore' });
 const cleanup = () => server.kill();
 process.on('exit', cleanup);
 await new Promise((r) => setTimeout(r, 1500));
@@ -1187,9 +1197,9 @@ if (ONLY.has('pdfimport') && arg('shots')) {
   await page.locator('button[title="Pages"]:visible').first().click();
   await sleep(2500);
   await page.screenshot({ path: join(arg('shots'), 'pdf-pages.png') });
-  await page.locator('button[title="Pages"]:visible').first().click();
+  await page.locator('button[title="Close"]:visible').first().click(); // the panel lies over the top bar's button
   await sleep(300);
-  await page.evaluate(() => [...document.querySelectorAll('button')].find((b) => b.className.includes('text-blue-600') && b.querySelector('svg'))?.click());
+  await page.locator('button[title="Back to notes"]').click();
   await sleep(3000);
   await page.screenshot({ path: join(arg('shots'), 'pdf-library.png') });
 }
@@ -1383,9 +1393,9 @@ if (ONLY.has('pdfinsert') && arg('shots')) {
   await sleep(1200);
   await page.locator('button[title="More actions"]').first().click();
   await sleep(400);
-  console.log(`pdfinsert before: ${await page.evaluate(() => document.body.innerText.match(/Page \d+ of \d+/)?.[0])}`);
+  console.log(`pdfinsert before: ${await page.evaluate(() => document.body.innerText.match(/\d+ \/ \d+/)?.[0])}`);
   const chooser = page.waitForEvent('filechooser');
-  await page.getByText('Insert PDF after this page').click();
+  await page.getByText('Insert PDF After Current Page').click();
   await (await chooser).setFiles({ name: 'Insert.pdf', mimeType: 'application/pdf', buffer: await make(['X1', 'X2'], rgb(1, 0.95, 0.85)) });
   await sleep(3000);
   const order = await page.evaluate(() => [...document.querySelectorAll('[data-pdf-page]')].map((e) => e.getAttribute('data-pdf-page')));
@@ -1535,7 +1545,7 @@ for (const mode of ['glcompare', 'svgcompare'].filter((m) => ONLY.has(m))) {
 // canvas's picture must show ink where the page would draw it (the page's own drawing hides).
 if (ONLY.has('nativecanvas')) {
   const root = join(dirname(fileURLToPath(import.meta.url)), '..');
-  execFileSync('cargo', ['build', '--release', '-q', '-p', 'opennote_native', '--bin', 'opennote_native_cli'], { cwd: root, stdio: 'inherit' });
+  buildShell();
   const vp = page.viewportSize(), dpr = Number(arg('dpr', 2));
   const W = vp.width * dpr, H = vp.height * dpr;
   const shell = spawn(join(root, 'target/release/opennote_native_cli'), ['--serve', String(W), String(H), '--tick', '60'], { stdio: ['pipe', 'pipe', 'inherit'] });
@@ -1872,7 +1882,7 @@ if (ONLY.has('nativecanvas')) {
 // the mean absolute difference inside it under 2% of 255, and nothing missing.
 if (ONLY.has('nativeimages')) {
   const root = join(dirname(fileURLToPath(import.meta.url)), '..');
-  execFileSync('cargo', ['build', '--release', '-q', '-p', 'opennote_native', '--bin', 'opennote_native_cli'], { cwd: root, stdio: 'inherit' });
+  buildShell();
   await cdp.send('Emulation.setCPUThrottlingRate', { rate: 1 });
   const vp = page.viewportSize(), dpr = Number(arg('dpr', 2));
   const W = vp.width * dpr, H = vp.height * dpr;
@@ -1948,6 +1958,9 @@ if (ONLY.has('nativeimages')) {
     await page.getByText('Images note').first().click();
     await sleep(1500);
     if (native) {
+      // The stand-in shell draws only for a snapshot: without one the page finds a canvas that has
+      // presented nothing and draws the note itself.
+      await rust('canvasSnapshot', framed({}));
       // The page hides each <img> once the canvas has decoded its file.
       for (let i = 0; i < 100 && (await page.evaluate(() => document.querySelectorAll('img[data-image]').length)) > 0; i++) await sleep(100);
     }
@@ -2088,7 +2101,10 @@ if (ONLY.has('nativeimages')) {
       worstMad = Math.max(worstMad, r.mad);
       console.log(`nativeimages ${v.name.padEnd(16)} ${r.id.padEnd(10)} placed ${r.shift.toFixed(2)} device px (${r.dx.toFixed(2)}, ${r.dy.toFixed(2)}), mean abs difference ${r.mad.toFixed(2)} (${((100 * r.mad) / 255).toFixed(2)}%) over ${r.px} px${r.missing ? ', MISSING' : ''}${bad ? '  FAIL' : ''}`);
     }
-    if (shown) console.log(`nativeimages ${v.name}: the page still draws ${shown} picture(s) itself`);
+    if (shown) {
+      fails++;
+      console.log(`nativeimages ${v.name}: the page still draws ${shown} picture(s) itself FAIL`);
+    }
   }
   const stats = meta(await rust('canvasStats', framed({})));
   console.log(`nativeimages canvas pictures ${JSON.stringify(stats.pictures)}, errors ${stats.errors}`);
@@ -2107,9 +2123,9 @@ if (ONLY.has('nativeimages')) {
 // Between the bars, over the PDF: the mean absolute difference under 2% of 255, no page missing.
 if (ONLY.has('nativepdf')) {
   const root = join(dirname(fileURLToPath(import.meta.url)), '..');
-  execFileSync('cargo', ['build', '--release', '-q', '-p', 'opennote_native', '--bin', 'opennote_native_cli'], { cwd: root, stdio: 'inherit' });
+  buildShell();
   await cdp.send('Emulation.setCPUThrottlingRate', { rate: 1 });
-  const { PDFDocument, StandardFonts, rgb } = await import('pdf-lib');
+  const { PDFDocument, PDFName, PDFString, StandardFonts, rgb } = await import('pdf-lib');
   const mk = await PDFDocument.create();
   const font = await mk.embedFont(StandardFonts.Helvetica);
   for (const [w, h, label] of [[612, 792, 'Page one: Letter'], [842, 595, 'Page two: A4 landscape']]) {
@@ -2118,6 +2134,19 @@ if (ONLY.has('nativepdf')) {
     pg.drawText(label, { x: 40, y: h - 80, size: 36, font, color: rgb(0, 0, 0) });
     for (let i = 0; i < 12; i++) pg.drawText(`line ${i + 1}: small text that must stay sharp when zoomed in`, { x: 40, y: h - 130 - i * 16, size: 9, font });
     pg.drawCircle({ x: w / 2, y: h / 3, size: 60, color: rgb(0.9, 0.2, 0.2) });
+    // Annotations without an appearance of their own, as many readers write them: Rust draws them
+    // as pdf.js does (pdf_annotations.rs); a FreeText (page two) only pdf.js can, so the page is its.
+    const box = (y) => [40, y + 11, 300, y + 11, 40, y - 3, 300, y - 3];
+    const annots = [
+      { Subtype: 'Highlight', C: [1, 1, 0], QuadPoints: box(h - 130) },
+      { Subtype: 'Underline', C: [1, 0, 0], QuadPoints: box(h - 162) },
+      { Subtype: 'StrikeOut', C: [0, 0, 1], QuadPoints: box(h - 194) },
+      { Subtype: 'Squiggly', C: [0, 0.6, 0], QuadPoints: box(h - 226) },
+      { Subtype: 'Circle', C: [0, 0, 0], IC: [0.6, 0.8, 1], BS: { W: 5 }, Rect: [400, 60, 500, 120] },
+      { Subtype: 'Ink', C: [0.5, 0, 0.5], CA: 0.5, BS: { W: 8 }, InkList: [[60, 60, 120, 110, 180, 60]], Rect: [50, 50, 190, 120] },
+      ...(label.startsWith('Page two') ? [{ Subtype: 'FreeText', Contents: PDFString.of('A note on the page'), DA: PDFString.of('/Helv 18 Tf 0 g'), Rect: [500, 200, 780, 240] }] : []),
+    ];
+    pg.node.set(PDFName.of('Annots'), mk.context.obj(annots.map((a) => mk.context.obj({ Type: 'Annot', Rect: [40, h - 240, 300, h - 110], F: 4, ...a }))));
   }
   const pdfBytes = await mk.save();
   await page.reload();
@@ -2154,6 +2183,20 @@ if (ONLY.has('nativepdf')) {
     return [x0, y0, x1, y1].map((v) => Math.round(v * dpr));
   }, dpr);
   const pageShots = [];
+  // The stored preview of page one (thumbnails), taken out: made again by who asks next.
+  const takePreview = () => page.evaluate(() => new Promise((done) => {
+    const o = indexedDB.open('OpenNote_Database');
+    o.onsuccess = () => {
+      const st = o.result.transaction('thumbs', 'readwrite').objectStore('thumbs');
+      const all = st.getAll();
+      all.onsuccess = () => {
+        const mine = all.result.filter((t) => t.id.startsWith('pdfa|'));
+        mine.forEach((t) => st.delete(t.id));
+        o.result.close();
+        done(mine.find((t) => t.id.endsWith('|1'))?.url ?? null);
+      };
+    };
+  }));
   for (const v of views) {
     await openAt(v);
     pageShots.push({ shot: (await page.screenshot()).toString('base64'), box: await region() });
@@ -2188,6 +2231,27 @@ if (ONLY.has('nativepdf')) {
   });
   const cpage = await ctx.newPage();
   let fails = 0;
+  // Page one's preview (its library card): pdf.js's, then Rust's, both over white.
+  const byPage = await takePreview();
+  await page.reload();
+  let byRust = null;
+  for (let t = 0; t < 40 && !byRust; t++) { await sleep(250); byRust = await takePreview(); }
+  const pv = !byPage || !byRust ? null : await cpage.evaluate(async (urls) => {
+    const [a, b] = await Promise.all(urls.map(async (u) => {
+      const im = new Image(); im.src = u; await im.decode();
+      const c = document.createElement('canvas'); c.width = im.width; c.height = im.height;
+      const x = c.getContext('2d'); x.drawImage(im, 0, 0);
+      const clear = x.getImageData(5, 5, 1, 1).data[3];
+      x.globalCompositeOperation = 'destination-over'; x.fillStyle = '#fff'; x.fillRect(0, 0, c.width, c.height);
+      return { w: im.width, h: im.height, clear, d: x.getImageData(0, 0, c.width, c.height).data };
+    }));
+    let mad = 0;
+    for (let i = 0; i < a.d.length; i++) mad += Math.abs(a.d[i] - b.d[i]);
+    return { size: `${b.w}x${b.h}`, same: a.w === b.w && a.h === b.h, clear: b.clear === 0, pct: (100 * mad) / (a.d.length * 0.75) / 255 };
+  }, [byPage, byRust]);
+  const pvOk = pv && byRust.startsWith('data:image/png') && pv.same && pv.clear && pv.pct < 2;
+  if (!pvOk) fails++;
+  console.log(`nativepdf preview by Rust: ${pv ? `${pv.size}, see-through ${pv.clear}, ${pv.pct.toFixed(2)}% from pdf.js's` : `none (pdf.js's ${!!byPage})`}${pvOk ? '  ok' : '  FAIL'}`);
   for (let vi = 0; vi < views.length; vi++) {
     const v = views[vi];
     await openAt(v, () => rust('canvasSnapshot', framed({})));
@@ -2228,6 +2292,10 @@ if (ONLY.has('nativepdf')) {
     if (bad) fails++;
     console.log(`nativepdf ${v.name.padEnd(8)} ${String(v.zoomShown).padStart(4)}% mean abs difference ${res.mad.toFixed(2)} (${((100 * res.mad) / 255).toFixed(2)}%) over ${res.n} px, dark px canvas ${res.inkA} page ${res.inkB}${missing ? ', MISSING' : ''}, drawn by the page itself ${shownByPage}${bad ? '  FAIL' : ''}`);
   }
+  // Page two, which Rust fails (its FreeText), was handed to pdf.js; page one was not.
+  const byPdfJs = await page.evaluate(() => [...new Set(Object.values(JSON.parse(localStorage.getItem('opennote_crashlog_v1') || '{}')).flatMap((x) => x?.crumbs ?? []).filter((c) => c.kind === 'pdf-picture' && c.by === 'pdf.js').map((c) => c.page))].join());
+  if (byPdfJs !== '2') fails++;
+  console.log(`nativepdf pages left to pdf.js: ${byPdfJs || 'none'}${byPdfJs === '2' ? '  ok' : '  FAIL (page 2 expected)'}`);
   const stats = meta(await rust('canvasStats', framed({})));
   console.log(`nativepdf canvas pictures ${JSON.stringify(stats.pictures)}, errors ${stats.errors}${fails || stats.errors ? '  FAIL' : '  ok'}`);
   if (fails || stats.errors) process.exitCode = 1;
@@ -2242,7 +2310,7 @@ if (ONLY.has('nativepdf')) {
 // absolute difference under 2% of 255, nothing missing, and the page shows none of the blocks.
 if (ONLY.has('nativeblocks')) {
   const root = join(dirname(fileURLToPath(import.meta.url)), '..');
-  execFileSync('cargo', ['build', '--release', '-q', '-p', 'opennote_native', '--bin', 'opennote_native_cli', '--features', 'text'], { cwd: root, stdio: 'inherit' });
+  buildShell();
   await cdp.send('Emulation.setCPUThrottlingRate', { rate: 1 });
   const T = 1700000000000;
   const line = (id, y0, t, color) => ({
@@ -2409,13 +2477,169 @@ if (ONLY.has('nativeblocks')) {
   shell.stdin.end();
 }
 
+// --native --only nativeedit. The native editor (crates/native editor_service.rs) on the note the page
+// holds open (docs/native-editor.md S3 step 7): what it writes, erases, undoes and redoes on Rust's
+// copy reaches the page (rustCore documentNative), which shows and saves it, in one history with the
+// page's own edits, also when both change the note at once. A pen stroke through the same glass
+// points as one of the page's must land where the page's does, on a page down the note, zoomed in.
+if (ONLY.has('nativeedit')) {
+  const root = join(dirname(fileURLToPath(import.meta.url)), '..');
+  buildShell();
+  await cdp.send('Emulation.setCPUThrottlingRate', { rate: 1 });
+  const vp = page.viewportSize(), dpr = Number(arg('dpr', 2));
+  const shell = spawn(join(root, 'target/release/opennote_native_cli'), ['--serve', String(vp.width * dpr), String(vp.height * dpr)], { stdio: ['pipe', 'pipe', 'inherit'] });
+  let buf = Buffer.alloc(0);
+  const waiting = [];
+  shell.stdout.on('data', (d) => {
+    buf = Buffer.concat([buf, d]);
+    while (buf.length >= 4 && buf.length >= 4 + buf.readUInt32LE(0)) {
+      const n = buf.readUInt32LE(0);
+      waiting.shift()(buf.subarray(4, 4 + n));
+      buf = buf.subarray(4 + n);
+    }
+  });
+  const rust = (method, req) => new Promise((res) => {
+    waiting.push(res);
+    const m = Buffer.from(method), a = Buffer.alloc(4), b = Buffer.alloc(4);
+    a.writeUInt32LE(m.length);
+    b.writeUInt32LE(req.length);
+    shell.stdin.write(Buffer.concat([a, m, b, req]));
+  });
+  const framed = (obj) => { const m = Buffer.from(JSON.stringify(obj)), h = Buffer.alloc(4); h.writeUInt32LE(m.length); return Buffer.concat([h, m]); };
+  const call = async (method, obj = {}) => { const r = await rust(method, framed(obj)); return JSON.parse(r.subarray(4, 4 + r.readUInt32LE(0)).toString()); };
+  await page.route('**/__rust/*', async (route) => route.fulfill({
+    status: 200, contentType: 'application/octet-stream',
+    body: await rust(route.request().url().split('/__rust/')[1], route.request().postDataBuffer() ?? Buffer.alloc(0)),
+  }));
+  await page.addInitScript(() => {
+    window.OpenNoteNative = { platform: 'ios', version: 'bench', nativeCanvas: true, nativeViewport: true };
+    window.webkit = { messageHandlers: { opennote: { postMessage: async (m) => (m.cmd === 'pendingFiles' ? { files: [] } : {}) } } };
+  });
+  await page.reload();
+  // The third page, at 200 %.
+  await page.evaluate(() => localStorage.setItem('opennote_note_views_v1', JSON.stringify({ doc_bench: { zoom: 2, cx: 200, cy: 2400, fit: null, at: Date.now() } })));
+  await page.reload();
+  await page.getByText('Bench note').first().click();
+  for (let t = 0; t < 2400; t += 300) { await rust('canvasSnapshot', framed({})); await sleep(300); }
+
+  // The note as saved: each stroke's id and points (x, y).
+  const saved = async () => {
+    await sleep(1100);
+    return page.evaluate(async () => {
+      const db = await new Promise((res, rej) => { const r = indexedDB.open('OpenNote_Database'); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
+      const n = await new Promise((res) => { const q = db.transaction('notes').objectStore('notes').get('doc_bench'); q.onsuccess = () => res(q.result); });
+      return n.pages[0].strokes.map((s) => ({ id: s.id, createdAt: s.createdAt, penStyle: s.penStyle, lineStyle: s.lineStyle, width: s.width, color: s.color, pts: s.points ? s.points.map((p) => [p.x, p.y]) : Array.from({ length: Math.floor(s.pts.length / 6) }, (_, i) => [s.pts[6 * i], s.pts[6 * i + 1]]) }));
+    });
+  };
+  const ids = (n) => n.map((s) => s.id).join(' ');
+  const took = () => page.evaluate(() => window.__opennoteNativeEdits());
+  const path = (y0) => Array.from({ length: 40 }, (_, i) => [260 + i * 8, y0 + 30 * Math.sin(i / 5)]);
+  const byPage = async (pts) => {
+    await page.mouse.move(...pts[0]);
+    await page.mouse.down();
+    for (const q of pts.slice(1)) await page.mouse.move(...q);
+    await page.mouse.up();
+  };
+  const byRust = async (pts, tell = true) => {
+    let last;
+    for (const [i, [x, y]] of pts.entries()) last = await call('editorTouch', { phase: i ? 1 : 0, x, y, force: 0.5, t: i * 8, web: true });
+    last = await call('editorTouch', { phase: 2, x: pts[pts.length - 1][0], y: pts[pts.length - 1][1], force: 0, t: pts.length * 8, web: true });
+    if (tell) await took();
+    return last;
+  };
+  let bad = 0;
+  const check = (what, ok, more = '') => { if (!ok) bad++; console.log(`nativeedit ${what}${more ? `: ${more}` : ''}${ok ? '  ok' : '  FAIL'}`); };
+
+  const n0 = await saved();
+  await page.click('[title^="Pen"]');
+  const line = path(500);
+  await byPage(line);
+  const n1 = await saved();
+  await call('editorConfig', { tool: 'pen', color: '#c1121f', width: n1.at(-1).width });
+  const up = await byRust(line);
+  const n2 = await saved();
+  const a = n1.at(-1), b = n2.at(-1);
+  const off = Math.max(...b.pts.map(([x, y]) => Math.min(...a.pts.map(([u, v]) => Math.hypot(x - u, y - v)))));
+  check('stroke', n1.length === n0.length + 1 && n2.length === n1.length + 1 && b.id === up.committed && b.color === '#c1121f' && b.createdAt >= a.createdAt && b.lineStyle === a.lineStyle && off < 3,
+    `saved by the page as ${b.id}, ${b.pts.length} points (the page's ${a.pts.length}), at most ${off.toFixed(2)} page px from the page's along the same glass points`);
+  await rust('canvasSnapshot', framed({}));
+  await sleep(300);
+  const caps = (await call('canvasStats')).capsules;
+  // Undone by the native editor, then by the page: one history; done again by each.
+  await call('editorUndo'); await took();
+  const n3 = await saved();
+  check('undo of its stroke', ids(n3) === ids(n1));
+  await rust('canvasSnapshot', framed({}));
+  await sleep(300);
+  const caps2 = (await call('canvasStats')).capsules;
+  check('canvas', caps2 < caps, `${caps} capsules with the stroke, ${caps2} without`);
+  await call('editorUndo'); await took();
+  check('undo of the page\'s stroke', ids(await saved()) === ids(n0));
+  await page.keyboard.press('Control+Shift+z');
+  await sleep(300);
+  await call('editorRedo'); await took();
+  check('redo by the page, then natively', ids(await saved()) === ids(n2));
+  await page.keyboard.press('Control+z');
+  await sleep(300);
+  check('undo of its stroke by the page', ids(await saved()) === ids(n1));
+  await page.keyboard.press('Control+Shift+z');
+  await sleep(300);
+  // Erased natively: one step, undone by the page.
+  await call('editorConfig', { tool: 'eraser', eraserMode: 'stroke', eraserRadius: 12 });
+  await byRust(line);
+  const n4 = await saved();
+  check('erase', !ids(n4).includes(a.id) && !ids(n4).includes(b.id) && n4.length < n2.length, `${n2.length - n4.length} strokes erased`);
+  await page.keyboard.press('Control+z');
+  await sleep(300);
+  check('erase undone by the page', ids(await saved()) === ids(n2));
+  // Both at once: a native stroke the page has not heard of when it commits its own.
+  await call('editorConfig', { tool: 'pen', color: '#c1121f', width: 3 });
+  // The canvas has it already, the page not told: with the next frame drawn, and once only after
+  // the page has taken it, merged it and sent the sheet again.
+  const drawn = async () => { await rust('canvasSnapshot', framed({})); return (await call('canvasStats')).capsules; };
+  await sleep(300);
+  const caps3 = await drawn();
+  const c = await byRust(path(700), false);
+  const caps4 = await drawn();
+  await call('editorConfig', { tool: 'eraser', eraserMode: 'stroke', eraserRadius: 6 });
+  const mid = path(700)[20];
+  await call('editorTouch', { phase: 0, x: mid[0], y: mid[1], t: 0, web: true });
+  const caps5 = await drawn();
+  await call('editorTouch', { phase: 3, x: mid[0], y: mid[1], t: 8, web: true });
+  const caps6 = await drawn();
+  check('on the canvas at once', caps4 > caps3 && caps5 < caps4 && caps6 === caps4, `${caps3} capsules, ${caps4} with a native stroke, ${caps5} with the eraser on it, ${caps6} the eraser given up; the page told of none`);
+  await byPage(path(800));
+  await sleep(300);
+  const n5 = await saved();
+  check('both at once', n5.length === n2.length + 2 && ids(n5).includes(c.committed), `${n5.length - n2.length} strokes more, both kept`);
+  const caps7 = await drawn();
+  // (The merge sent the whole copy again: the first undo and redo after it each wait for that. The
+  // native stroke, which the page heard of last, is the newest step.)
+  const until = async (ok) => { let c = await drawn(); for (let t = 0; !ok(c) && t < 6000; t += 200) { await sleep(200); c = await drawn(); } return c; };
+  await page.keyboard.press('Control+z');
+  const caps8 = await until((c) => c < caps7);
+  await page.keyboard.press('Control+Shift+z');
+  const caps9 = await until((c) => c === caps7);
+  check('the page\'s sheets after it', caps7 > caps4 && caps7 - caps8 === caps4 - caps3 && caps9 === caps7, `${caps7} capsules, ${caps8} with the native stroke undone, ${caps9} done again`);
+  const st = await call('documentStatus');
+  const own = await page.evaluate(() => ({ native: window.__opennoteDocNative, exact: window.__opennoteDocExact }));
+  await byPage(path(900));
+  await page.keyboard.press('Control+z');
+  await sleep(400);
+  const own2 = await page.evaluate(() => window.__opennoteDocExact);
+  check('in step after it', ids(await saved()) === ids(n5) && own2.same === own.exact.same + 1 && own2.differ === 0 && own.native.merged === 1 && own.native.lost === 0,
+    `taken ${own.native.taken}, merged ${own.native.merged}, lost ${own.native.lost}; undo answers applied ${own2.same}, ${own2.differ} differing${own2.last ? ` (${own2.last})` : ''}; checks differing ${st.differ}`);
+  if (bad) process.exitCode = 1;
+  shell.stdin.end();
+}
+
 // --native --only doccheck. docs/native-editor.md S2 step 1: lassos answered by Rust's copy of the
 // page (document_service.rs, rustCore documentSync / documentSelect), with `opennote_doc_check` on
 // so the page computes each one too: every lasso the same selection, answered by Rust, also after
 // strokes are written (the copy follows the page's commits).
 if (ONLY.has('doccheck')) {
   const root = join(dirname(fileURLToPath(import.meta.url)), '..');
-  execFileSync('cargo', ['build', '--release', '-q', '-p', 'opennote_native', '--bin', 'opennote_native_cli'], { cwd: root, stdio: 'inherit' });
+  buildShell();
   await cdp.send('Emulation.setCPUThrottlingRate', { rate: 1 });
   const vp = page.viewportSize(), dpr = Number(arg('dpr', 2));
   const shell = spawn(join(root, 'target/release/opennote_native_cli'), ['--serve', String(vp.width * dpr), String(vp.height * dpr)], { stdio: ['pipe', 'pipe', 'inherit'] });
@@ -2821,7 +3045,7 @@ if (ONLY.has('rustcamera')) {
   }
 
   // 2. The Rust camera.
-  execFileSync('cargo', ['build', '--release', '-q', '-p', 'opennote_native', '--bin', 'opennote_native_cli'], { cwd: root, stdio: 'inherit' });
+  buildShell();
   const vp = page.viewportSize(), dpr = Number(arg('dpr', 2));
   const shell = spawn(join(root, 'target/release/opennote_native_cli'), ['--serve', String(vp.width * dpr), String(vp.height * dpr), '--tick', '120'], { stdio: ['pipe', 'pipe', 'inherit'] });
   let buf = Buffer.alloc(0);
@@ -2974,7 +3198,7 @@ if (ONLY.has('rustcamera')) {
 
 if (ONLY.has('rustcore')) {
   const root = join(dirname(fileURLToPath(import.meta.url)), '..');
-  execFileSync('cargo', ['build', '--release', '-q', '-p', 'opennote_native', '--bin', 'opennote_native_cli'], { cwd: root, stdio: 'inherit' });
+  buildShell();
   const cli = join(root, 'target/release/opennote_native_cli');
   await page.exposeFunction('__benchRust', (method, b64) =>
     execFileSync(cli, [method], { input: Buffer.from(b64, 'base64'), maxBuffer: 1 << 30 }).toString('base64'));
@@ -3040,7 +3264,7 @@ if (ONLY.has('probe')) {
 // every 50 pages) against the small note: open time, ticks, the canvas's draw time (ADR-007).
 if (ONLY.has('cameracoherence')) {
   const root = join(dirname(fileURLToPath(import.meta.url)), '..');
-  execFileSync('cargo', ['build', '--release', '-q', '-p', 'opennote_native', '--bin', 'opennote_native_cli'], { cwd: root, stdio: 'inherit' });
+  buildShell();
   const monoMs = () => Number(process.hrtime.bigint()) / 1e6;
   const bigPages = Number(arg('big', 0));
   // BENCH_CANVAS_OFF=1: the same notes on the page's own path (no native canvas, its own gestures).
@@ -4065,7 +4289,7 @@ if (ONLY.has('inkplace') && process.argv.includes('--native')) {
 // engines are compared, not the fonts (bench/textprobe.mjs measures where each line starts).
 if (ONLY.has('textlayout')) {
   const root = join(dirname(fileURLToPath(import.meta.url)), '..');
-  execFileSync('cargo', ['build', '--release', '-q', '-p', 'opennote_native', '--bin', 'opennote_native_cli', '--features', 'text'], { cwd: root, stdio: 'inherit' });
+  buildShell();
   const cli = join(root, 'target/release/opennote_native_cli');
   const rust = (method, meta) => {
     const m = Buffer.from(JSON.stringify(meta)), head = Buffer.alloc(4);
@@ -4192,7 +4416,7 @@ if (ONLY.has('textlayout')) {
     if (process.argv.includes('--write')) writeFileSync(file, gen);
     console.log(`textlayout WebKit ${w.version} ASCII break table: ${w.breaks.length} pairs; crates/text's ${same ? 'the same' : process.argv.includes('--write') ? 'rewritten' : 'DIFFERS  FAIL'}`);
     if (!same && !process.argv.includes('--write')) process.exitCode = 1;
-    execFileSync('cargo', ['build', '--release', '-q', '-p', 'opennote_native', '--bin', 'opennote_native_cli', '--features', 'text'], { cwd: root, stdio: 'inherit' });
+    buildShell();
   }
   for (const engine of engines) {
     const out = join(io, `${engine}.json`);
@@ -4307,7 +4531,7 @@ if (ONLY.has('textlayout')) {
 }
 if (ONLY.has('rustlive') && process.argv.includes('--native')) {
   const root = join(dirname(fileURLToPath(import.meta.url)), '..');
-  execFileSync('cargo', ['build', '--release', '-q', '-p', 'opennote_native', '--bin', 'opennote_native_cli'], { cwd: root, stdio: 'inherit' });
+  buildShell();
   const cli = join(root, 'target/release/opennote_native_cli');
   const rust = (method, meta) => {
     const m = Buffer.from(JSON.stringify(meta)), head = Buffer.alloc(4);
@@ -4419,7 +4643,7 @@ if (ONLY.has('rustlive') && process.argv.includes('--native')) {
 // landing meanwhile is not taken, and the saved stroke is straight and lies where the pen was.
 if (ONLY.has('penpin') && process.argv.includes('--native')) {
   const root = join(dirname(fileURLToPath(import.meta.url)), '..');
-  execFileSync('cargo', ['build', '--release', '-q', '-p', 'opennote_native', '--bin', 'opennote_native_cli'], { cwd: root, stdio: 'inherit' });
+  buildShell();
   const vp = page.viewportSize(), dpr = Number(arg('dpr', 2));
   const shell = spawn(join(root, 'target/release/opennote_native_cli'), ['--serve', String(vp.width * dpr), String(vp.height * dpr), '--tick', '120'], { stdio: ['pipe', 'pipe', 'inherit'] });
   let buf = Buffer.alloc(0);
@@ -4567,7 +4791,7 @@ if (ONLY.has('penpin') && process.argv.includes('--native')) {
 // awaited). The reports of ink vanishing and of an eraser that did nothing (2026-12).
 if (ONLY.has('inkerase') && process.argv.includes('--native')) {
   const root = join(dirname(fileURLToPath(import.meta.url)), '..');
-  execFileSync('cargo', ['build', '--release', '-q', '-p', 'opennote_native', '--bin', 'opennote_native_cli'], { cwd: root, stdio: 'inherit' });
+  buildShell();
   const vp = page.viewportSize(), dpr = Number(arg('dpr', 2));
   const W = vp.width * dpr, H = vp.height * dpr;
   const shell = spawn(join(root, 'target/release/opennote_native_cli'), ['--serve', String(W), String(H), '--tick', '60'], { stdio: ['pipe', 'pipe', 'inherit'] });

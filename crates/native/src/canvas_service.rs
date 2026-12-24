@@ -23,6 +23,7 @@
 //! device, loses it, or reports errors in its first frames is replaced by GLES for the rest of
 //! the run (Mali drivers).
 
+use crate::document_service::{self, NativeInk, NativeStroke};
 use crate::{clock_ms, f64s};
 use canvas::host::{CanvasHost, DragTransform, FrameSpec, PagePlacement};
 use canvas::{ImageItem, Library, OpsLayer, Scene};
@@ -212,6 +213,11 @@ fn collect_pictures() {
 
 fn with_page<R>(f: impl FnOnce(&mut Page) -> R) -> R {
     f(lock(&PAGE).get_or_insert_with(Default::default))
+}
+
+/// Whether the canvas has a scene of this id.
+pub(crate) fn holds_scene(page_id: &str) -> bool {
+    with_page(|p| p.scenes.contains_key(page_id))
 }
 
 /// Extracts any image items already attached to `page_id`'s scene (e.g. PDF background layers).
@@ -719,7 +725,7 @@ pub fn status_json() -> Value {
     });
     let rust_ops: usize = lock(&SCENE_OPS)
         .as_ref()
-        .map(|m| m.values().map(|v| v.len()).sum())
+        .map(|m| m.values().map(|v| v.ops.len()).sum())
         .unwrap_or(0);
     let (gpu_budget, cpu_budget) = budgets();
 
@@ -1388,16 +1394,26 @@ fn draw_locked(present_ms: f64) -> bool {
 // The page's bridge methods (crates/native `call`).
 
 /// Each page's strokes as the canvas last got them: the page's key for a stroke object
-/// (rustCore.ts `sceneKey`) to its ops (`build_stroke_ops`, its drawn line: the costly part).
+/// (rustCore.ts `itemKey`, the key Rust's copy of the note knows it by too) to its ops (`build_stroke_ops`, its drawn line: the costly part).
 /// rs.22-25 rebuilt every stroke of the note at each lift (140-200 ms on the iPad for a
 /// 6,000-stroke note, the stroke missing from the screen meanwhile). Used by the bridge alone.
 type StrokeOps = Arc<Vec<renderer::builder::RenderOp>>;
 type PageOps = Arc<Vec<(u64, StrokeOps)>>;
-static SCENE_OPS: Mutex<Option<HashMap<String, PageOps>>> = Mutex::new(None);
+static SCENE_OPS: Mutex<Option<HashMap<String, PageScene>>> = Mutex::new(None);
+/// Held while a scene is put in place, so one the page sends and the native editor's change to it
+/// (`show_native_ink`) do not undo each other. Taken before `SCENE_OPS`.
+static SCENE_PUT: Mutex<()> = Mutex::new(());
+
+/// A scene as the page sent it: its strokes, and with pictures its layers (None: one ink layer).
+#[derive(Clone, Default)]
+struct PageScene {
+    ops: PageOps,
+    z: Option<Arc<Vec<ZLayer>>>,
+}
 
 /// One of the page's z-layers as `canvasSceneBin` sends them (rustCore.ts `setCanvasScene`): the
 /// next `n` strokes as one ink layer, or a picture (zorder.ts).
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(untagged)]
 enum ZLayer {
     Ink { n: usize },
@@ -1405,11 +1421,13 @@ enum ZLayer {
 }
 
 /// A picture's block (Blocks.tsx `ImageBlockView`): its file's key, box, rotation (degrees,
-/// clockwise); crop (u0, v0, u1, v1), flips and opacity when given. A number sent as null (NaN on
-/// the page) leaves the picture out.
-#[derive(Deserialize)]
+/// clockwise); crop (u0, v0, u1, v1), flips and opacity when given; `t` when the block was made
+/// (0: under everything). A number sent as null (NaN on the page) leaves the picture out.
+#[derive(Clone, Deserialize)]
 struct ZImage {
     k: u64,
+    #[serde(default)]
+    t: Option<f64>,
     x: Option<f32>,
     y: Option<f32>,
     w: Option<f32>,
@@ -1440,9 +1458,9 @@ impl ZImage {
 
 /// The scene of a page's strokes (their ops, in z-order) and pictures: `z` the layers (None: the
 /// strokes as one layer).
-fn scene_of(ops: &PageOps, z: Option<&[ZLayer]>) -> Result<Scene, String> {
-    let all: Vec<&[renderer::builder::RenderOp]> = ops.iter().map(|(_, o)| o.as_slice()).collect();
-    let Some(z) = z else {
+fn scene_of(page: &PageScene) -> Result<Scene, String> {
+    let all: Vec<&[renderer::builder::RenderOp]> = page.ops.iter().map(|(_, o)| o.as_slice()).collect();
+    let Some(z) = page.z.as_deref() else {
         return Ok(Scene::from_ops(&[all]));
     };
     let mut at = 0;
@@ -1468,6 +1486,132 @@ fn scene_of(ops: &PageOps, z: Option<&[ZLayer]>) -> Result<Scene, String> {
         return Err(format!("layers of {at} strokes, {} sent", all.len()));
     }
     Ok(Scene::from_layers(&layers))
+}
+
+impl PageScene {
+    /// This scene (`id`) with the native edits the page has not taken: the strokes they took out of
+    /// it, those they brought where the page's order and age (zorder.ts) put them. None when it
+    /// has them already. A scene of the whole surface has every stroke, a sheet's its own.
+    fn with_native(&self, id: &str, ink: &NativeInk) -> Option<PageScene> {
+        let sheet = id.strip_prefix(ink.surface.as_str())?;
+        let sheet = if sheet.is_empty() { None } else { Some(sheet.strip_prefix(':')?) };
+        let held: HashSet<u64> = self.ops.iter().map(|(k, _)| *k).filter(|k| ink.concerns(*k)).collect();
+        let come: Vec<&NativeStroke> = ink
+            .strokes
+            .iter()
+            .filter(|s| !held.contains(&s.key) && (sheet.is_none() || s.sheet.as_deref() == sheet))
+            .collect();
+        let gone: HashSet<u64> = held.iter().copied().filter(|k| !ink.strokes.iter().any(|s| s.key == *k)).collect();
+        if come.is_empty() && gone.is_empty() {
+            return None;
+        }
+        enum Layer {
+            Ink(Vec<(u64, StrokeOps)>),
+            Image(ZImage),
+        }
+        let mut left = self.ops.iter().cloned();
+        let mut layers: Vec<Layer> = match self.z.as_deref() {
+            None => vec![Layer::Ink(left.collect())],
+            Some(z) => z
+                .iter()
+                .map(|l| match l {
+                    ZLayer::Ink { n } => Layer::Ink(left.by_ref().take(*n).collect()),
+                    ZLayer::Image { img } => Layer::Image(img.clone()),
+                })
+                .collect(),
+        };
+        for l in &mut layers {
+            if let Layer::Ink(v) = l {
+                v.retain(|(k, _)| !gone.contains(k));
+            }
+        }
+        for s in come {
+            // Over the pictures older than it, under the newer ones.
+            let from = layers
+                .iter()
+                .rposition(|l| matches!(l, Layer::Image(im) if im.t.unwrap_or(0.0) <= s.time))
+                .map_or(0, |i| i + 1);
+            let to = layers[from..].iter().position(|l| matches!(l, Layer::Image(_))).map_or(layers.len(), |i| from + i);
+            // After the last stroke before it there, else before them all.
+            let after = (from..to).rev().find_map(|l| match &layers[l] {
+                Layer::Ink(v) => v.iter().rposition(|(k, _)| ink.before(*k, s)).map(|i| (l, i + 1)),
+                Layer::Image(_) => None,
+            });
+            if after.is_none() && from == to {
+                layers.insert(from, Layer::Ink(Vec::new()));
+            }
+            let (l, i) = after.unwrap_or((from, 0));
+            if let Layer::Ink(v) = &mut layers[l] {
+                v.insert(i, (s.key, Arc::new(renderer::builder::build_stroke_ops(&s.stroke()))));
+            }
+        }
+        let mut ops = Vec::with_capacity(self.ops.len() + ink.strokes.len());
+        let mut z = Vec::with_capacity(layers.len());
+        for l in layers {
+            match l {
+                Layer::Ink(v) => {
+                    z.push(ZLayer::Ink { n: v.len() });
+                    ops.extend(v);
+                }
+                Layer::Image(img) => z.push(ZLayer::Image { img }),
+            }
+        }
+        Some(PageScene { ops: Arc::new(ops), z: self.z.is_some().then(|| Arc::new(z)) })
+    }
+}
+
+/// The scenes the page sent, each brought to what the native editor did to Rust's copy of the note
+/// (docs/native-editor.md S3 step 8): on the screen with the next frame, not once the page has taken
+/// the edit, drawn it and sent the sheets again. Pictures (text boxes, formulas) stay the page's.
+pub(crate) fn show_native_ink() {
+    let Some(ink) = document_service::native_ink(&crate::viewport_service::sheet_tops()) else {
+        return;
+    };
+    let _put = lock(&SCENE_PUT);
+    let held: Vec<(String, PageScene)> = lock(&SCENE_OPS)
+        .iter()
+        .flatten()
+        .filter(|(id, _)| id.starts_with(ink.surface.as_str()))
+        .map(|(id, p)| (id.clone(), p.clone()))
+        .collect();
+    for (id, page) in held {
+        let Some(next) = page.with_native(&id, &ink) else {
+            continue;
+        };
+        if let Ok(scene) = scene_of(&next) {
+            lock(&SCENE_OPS).get_or_insert_with(Default::default).insert(id.clone(), next);
+            put_scene(&id, Some(scene));
+        }
+    }
+    document_service::native_ink_shown();
+}
+
+/// A scene the page is sending, with the native edits it was made without.
+fn with_native_edits(id: &str, page: PageScene) -> PageScene {
+    document_service::native_ink(&crate::viewport_service::sheet_tops())
+        .and_then(|ink| page.with_native(id, &ink))
+        .unwrap_or(page)
+}
+
+/// A scene's strokes (their keys) and pictures (`p` and their key), bottom to top.
+#[cfg(test)]
+pub(crate) fn scene_order(id: &str) -> String {
+    let page = lock(&SCENE_OPS).as_ref().and_then(|m| m.get(id).cloned()).unwrap_or_default();
+    let mut keys = page.ops.iter().map(|(k, _)| k.to_string());
+    let all = [ZLayer::Ink { n: page.ops.len() }];
+    let mut out = Vec::new();
+    for l in page.z.as_deref().map_or(&all[..], |z| z) {
+        match l {
+            ZLayer::Ink { n } => out.extend(keys.by_ref().take(*n)),
+            ZLayer::Image { img } => out.push(format!("p{}", img.k)),
+        }
+    }
+    out.join(" ")
+}
+
+/// Whether the page sent the scene of `page_id` (else it was made from the native store).
+pub(crate) fn page_sent(page_id: &str) -> bool {
+    lock(&SCENE_OPS).as_ref().is_some_and(|m| m.contains_key(page_id))
 }
 
 /// `canvasScene`: a page's strokes (or z-layers of strokes) as JSON, the scene built here.
@@ -1544,15 +1688,17 @@ pub fn canvas_scene_bin(meta: &str, data: &[u8]) -> Result<(String, Vec<u8>), St
             })
             .collect();
     if r.strokes.is_empty() && pictures.is_empty() {
+        let _put = lock(&SCENE_PUT);
+        let page = r.keep.then(|| with_native_edits(&r.page, PageScene::default()));
+        let scene = page.as_ref().map(scene_of).transpose()?;
         let mut ops = lock(&SCENE_OPS);
         let map = ops.get_or_insert_with(Default::default);
-        if r.keep {
-            map.insert(r.page.clone(), Arc::new(Vec::new()));
-        } else {
-            map.remove(&r.page);
-        }
+        match page {
+            Some(p) => map.insert(r.page.clone(), p),
+            None => map.remove(&r.page),
+        };
         drop(ops);
-        put_scene(&r.page, r.keep.then(Scene::default));
+        put_scene(&r.page, scene);
         collect_pictures();
         let attached = attached();
         return Ok((json!({ "ok": attached, "capsules": 0, "attached": attached, "strokes": 0, "built": 0, "dropped": [] }).to_string(), Vec::new()));
@@ -1561,8 +1707,8 @@ pub fn canvas_scene_bin(meta: &str, data: &[u8]) -> Result<(String, Vec<u8>), St
     // (append/erase) and build a fallback HashMap index only if keys appear out of order.
     let held: PageOps = lock(&SCENE_OPS)
         .as_ref()
-        .and_then(|m| m.get(&r.page).cloned())
-        .unwrap_or_else(|| Arc::new(Vec::new()));
+        .and_then(|m| m.get(&r.page).map(|p| p.ops.clone()))
+        .unwrap_or_default();
     let mut cursor = 0usize;
     let mut by_key: Option<HashMap<u64, usize>> = None;
     let mut lookup = |k: u64| -> Option<&StrokeOps> {
@@ -1635,9 +1781,11 @@ pub fn canvas_scene_bin(meta: &str, data: &[u8]) -> Result<(String, Vec<u8>), St
         };
         ops_vec.push((h.k, o));
     }
-    let ops: PageOps = Arc::new(ops_vec);
-    let scene = scene_of(&ops, r.z.as_deref())?;
-    let strokes = ops.len();
+    let strokes = ops_vec.len();
+    let pictured = r.z.is_some();
+    let put = lock(&SCENE_PUT);
+    let page = with_native_edits(&r.page, PageScene { ops: Arc::new(ops_vec), z: r.z.map(Arc::new) });
+    let scene = scene_of(&page)?;
     // Pictures whose file the canvas does not hold: the page sends them (`canvasImage`); the scene
     // shows them once they come.
     let lib = library();
@@ -1645,12 +1793,13 @@ pub fn canvas_scene_bin(meta: &str, data: &[u8]) -> Result<(String, Vec<u8>), St
     let count = scene.caps.len();
     lock(&SCENE_OPS)
         .get_or_insert_with(Default::default)
-        .insert(r.page.clone(), ops);
+        .insert(r.page.clone(), page);
     put_scene(&r.page, Some(scene));
+    drop(put);
     // A scene with pictures may leave files no scene shows any more: a PDF page drawn again at
     // another zoom replaces the earlier drawing (docs/native-editor.md S1). They go now, not when
     // the note closes.
-    if r.z.is_some() {
+    if pictured {
         collect_pictures();
     }
     let dropped = evict_for_memory(&r.page);

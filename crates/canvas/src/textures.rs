@@ -97,9 +97,9 @@ impl Pictures {
         (self.map.len(), self.bytes, self.budget)
     }
 
-    /// Decoded pictures wait to be uploaded: the frame must be drawn again.
+    /// Pictures wait to be asked for or uploaded: the frame must be drawn again.
     pub(crate) fn arrived(&self) -> bool {
-        self.lib.has_done()
+        !self.pending.is_empty() || self.lib.has_news()
     }
 
     fn upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, d: Decoded) {
@@ -236,6 +236,8 @@ impl Pictures {
                         self.lib.request(&src, want);
                     }
                 }
+                // Decoded, its upload left for the next frame: not decoded again meanwhile.
+                None if self.pending.iter().any(|d| d.id == id) => {}
                 None => self.lib.request(&src, want),
             }
         }

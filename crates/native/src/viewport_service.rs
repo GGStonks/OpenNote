@@ -987,41 +987,29 @@ pub fn status() -> Value {
     })
 }
 
-/// Maps view/web coordinates `(vx, vy)` through the live viewport camera into `(sheet_idx, page_x, page_y, zoom)`.
-pub(crate) fn hit_page_at(vx: f64, vy: f64, is_web: bool) -> Option<(usize, f64, f64, f64)> {
+/// A point on the glass (the web view's points when `is_web`, else the page's client px) on the
+/// note's surface (surface px, as its ink is stored: types.ts `NoteDocument.pages`), with the zoom.
+/// `on_sheet`: None unless it is on one of the pages.
+pub(crate) fn surface_point(vx: f64, vy: f64, is_web: bool, on_sheet: bool) -> Option<(f64, f64, f64)> {
     with_view(|v| {
         let lay = v.vp.layout();
         if lay.sheets.is_empty() {
             return None;
         }
-        let (cx, cy) = if is_web { lay.client_of_web(vx, vy) } else { (vx, vy) };
+        let (wx, wy) = if is_web { (vx, vy) } else { lay.web_of_client(vx, vy) };
         let cam = v.vp.camera();
-        let (sx0, sy0, _) = lay.surface_at(cam.x, cam.y, cam.ez);
-        let ez = cam.ez.max(1e-6);
-        let sx = (cx - sx0) / ez;
-        let sy = (cy - sy0) / ez;
-        for (i, sh) in lay.sheets.iter().enumerate() {
-            if sx >= sh[0] && sx <= sh[0] + sh[2] && sy >= sh[1] && sy <= sh[1] + sh[3] {
-                return Some((i, sx - sh[0], sy - sh[1], cam.zoom.max(0.1)));
-            }
-        }
-        None
+        // Device px, as the canvas places the surface.
+        let (scale, ox, oy) = lay.surface_at(cam.x, cam.y, cam.ez);
+        let k = scale.max(1e-6);
+        let (x, y) = ((wx * lay.dpr - ox) / k, (wy * lay.dpr - oy) / k);
+        let inside = |s: &[f64; 4]| x >= s[0] && x <= s[0] + s[2] && y >= s[1] && y <= s[1] + s[3];
+        (!on_sheet || lay.sheets.iter().any(inside)).then(|| (x, y, cam.ez.max(0.1)))
     })
 }
 
-/// Projects `(vx, vy)` into an already-selected `sheet_idx`'s page coordinates `(page_x, page_y, zoom)`.
-pub(crate) fn sheet_page_coords(sheet_idx: usize, vx: f64, vy: f64, is_web: bool) -> Option<(f64, f64, f64)> {
-    with_view(|v| {
-        let lay = v.vp.layout();
-        let sh = *lay.sheets.get(sheet_idx)?;
-        let (cx, cy) = if is_web { lay.client_of_web(vx, vy) } else { (vx, vy) };
-        let cam = v.vp.camera();
-        let (sx0, sy0, _) = lay.surface_at(cam.x, cam.y, cam.ez);
-        let ez = cam.ez.max(1e-6);
-        let sx = (cx - sx0) / ez;
-        let sy = (cy - sy0) / ez;
-        Some((sx - sh[0], sy - sh[1], cam.zoom.max(0.1)))
-    })
+/// Where each of the note's sheets begins on its surface (surface px), as the page laid them out.
+pub(crate) fn sheet_tops() -> Vec<f64> {
+    with_view(|v| v.vp.layout().sheets.iter().map(|s| s[1]).collect())
 }
 
 /// Applies a pure-Rust note layout directly (fit width, camera owned by Rust with zero DOM follow).
@@ -1416,11 +1404,13 @@ pub unsafe extern "C" fn opennote_viewport_free(p: *mut std::ffi::c_char) {
     }
 }
 
+/// The one camera every test that moves it shares.
+#[cfg(test)]
+pub(crate) static TEST_LOCK: Mutex<()> = Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    static TEST_LOCK: Mutex<()> = Mutex::new(());
 
     fn layout() -> String {
         json!({

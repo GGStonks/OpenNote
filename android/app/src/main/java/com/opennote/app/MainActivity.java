@@ -133,6 +133,7 @@ public class MainActivity extends BridgeActivity {
     private SurfaceView rustCanvasSurface;
     private OpenNoteNativeChrome nativeChrome;
     private boolean nativeEditorActive = false;
+    private boolean nativeStoreOpen = false;
     private int nativePointerId = -1;
 
     public void setNativeEditorMode(boolean active, String noteId) {
@@ -146,11 +147,17 @@ public class MainActivity extends BridgeActivity {
                 double h = root != null ? root.getHeight() / density : 1000.0;
                 int night = getResources().getConfiguration().uiMode & android.content.res.Configuration.UI_MODE_NIGHT_MASK;
                 boolean dark = night == android.content.res.Configuration.UI_MODE_NIGHT_YES;
+                // The store is opened with the first note asked of it, not at every start of the app.
+                if (!nativeStoreOpen) nativeStoreOpen = OpenNoteRustPlugin.storeOpen(new java.io.File(getFilesDir(), "opennote.sqlite").getAbsolutePath());
                 String res = OpenNoteRustPlugin.storeOpenNoteInCanvas(noteId, w, h, density, dark);
                 try {
                     org.json.JSONObject info = new org.json.JSONObject(res);
+                    // A note the store does not hold stays in the page.
+                    if (!info.optBoolean("ok")) return;
                     if (info.has("title")) nativeChrome.setTitleText(info.getString("title"));
-                } catch (Throwable ignored) {}
+                } catch (Throwable ignored) {
+                    return;
+                }
             }
             nativeEditorActive = true;
             OpenNoteRustPlugin.nativeEditorActive = true;
@@ -207,7 +214,17 @@ public class MainActivity extends BridgeActivity {
             if (root != null) {
                 root.addView(surfaceView, 0, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
                 rustCanvasSurface = surfaceView;
-                nativeChrome = new OpenNoteNativeChrome(this, () -> setNativeEditorMode(false, null));
+                nativeChrome = new OpenNoteNativeChrome(this, new OpenNoteNativeChrome.Listener() {
+                    @Override
+                    public void onExitNative() {
+                        setNativeEditorMode(false, null);
+                    }
+
+                    @Override
+                    public void onNativeEdit() {
+                        tellPageOfNativeEdit();
+                    }
+                });
                 nativeChrome.setVisibility(View.GONE);
                 root.addView(nativeChrome, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
                 preferFastestMode();
@@ -301,8 +318,20 @@ public class MainActivity extends BridgeActivity {
         }
         OpenNoteRustPlugin.editorTouch(phase, ev.getX(pIdx) / density, ev.getY(pIdx) / density,
                 ev.getPressure(pIdx), (double) ev.getEventTime());
-        if (phase >= 2) nativePointerId = -1;
+        if (phase >= 2) {
+            nativePointerId = -1;
+            tellPageOfNativeEdit();
+        }
         return true;
+    }
+
+    /**
+     * The native editor changed the note the page holds: the page takes the change and saves it
+     * (rustCore.ts documentNative).
+     */
+    private void tellPageOfNativeEdit() {
+        WebView web = getBridge() != null ? getBridge().getWebView() : null;
+        if (web != null) web.evaluateJavascript("window.__opennoteNativeEdits&&void window.__opennoteNativeEdits()", null);
     }
 
     /**

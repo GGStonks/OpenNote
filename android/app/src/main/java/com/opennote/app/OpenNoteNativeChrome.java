@@ -38,6 +38,8 @@ public class OpenNoteNativeChrome extends FrameLayout {
 
     public interface Listener {
         void onExitNative();
+        /** The native editor changed the note (undo, redo, typing). */
+        void onNativeEdit();
     }
 
     private final Listener listener;
@@ -105,11 +107,17 @@ public class OpenNoteNativeChrome extends FrameLayout {
         topBar.addView(titleView, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         ChipButton undoBtn = new ChipButton(ctx, IconKind.UNDO, colTextMuted, Color.TRANSPARENT);
-        undoBtn.setOnClickListener(v -> OpenNoteRustPlugin.editorUndo());
+        undoBtn.setOnClickListener(v -> {
+            OpenNoteRustPlugin.editorUndo();
+            listener.onNativeEdit();
+        });
         topBar.addView(undoBtn, new LinearLayout.LayoutParams(dp(40), dp(40)));
 
         ChipButton redoBtn = new ChipButton(ctx, IconKind.REDO, colTextMuted, Color.TRANSPARENT);
-        redoBtn.setOnClickListener(v -> OpenNoteRustPlugin.editorRedo());
+        redoBtn.setOnClickListener(v -> {
+            OpenNoteRustPlugin.editorRedo();
+            listener.onNativeEdit();
+        });
         topBar.addView(redoBtn, new LinearLayout.LayoutParams(dp(40), dp(40)));
 
         LayoutParams topLp = new LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(52), Gravity.TOP | Gravity.START);
@@ -236,7 +244,7 @@ public class OpenNoteNativeChrome extends FrameLayout {
     private void exitNative() {
         imeHost.clearImeFocus();
         OpenNoteRustPlugin.storeSaveActive();
-        if (listener != null) listener.onExitNative();
+        listener.onExitNative();
     }
 
     private GradientDrawable pillDrawable(int color, float radius) {
@@ -372,7 +380,7 @@ public class OpenNoteNativeChrome extends FrameLayout {
         }
     }
 
-    private static class NativeImeHost extends View {
+    private class NativeImeHost extends View {
         NativeImeHost(Context ctx) {
             super(ctx);
             setFocusable(true);
@@ -435,6 +443,7 @@ public class OpenNoteNativeChrome extends FrameLayout {
                 JSONObject o = new JSONObject();
                 o.put(k, v);
                 OpenNoteRustPlugin.editorKey(o.toString());
+                listener.onNativeEdit();
             } catch (Throwable ignored) {}
         }
     }

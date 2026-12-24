@@ -34,9 +34,15 @@ use std::sync::Mutex;
 static EDITOR: Mutex<Option<EditorState>> = Mutex::new(None);
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
+/// An id no stored item has: the count starts over with the app, the time does not.
 fn gen_id(prefix: &str) -> String {
     let n = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    format!("{prefix}_rs_{n:x}")
+    format!("{prefix}_rs_{:x}_{n:x}", now_ms() as u64)
+}
+
+/// Date.now(): an item's `createdAt`, its place in the z-order.
+fn now_ms() -> f64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as f64
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -64,7 +70,7 @@ pub struct EditorConfig {
     pub tool: ToolKind,
     pub color: String,
     pub width: f64,
-    pub opacity: f64,
+    pub highlight_alpha: f64,
     pub pen_style: PenStyle,
     pub eraser_mode: String,
     pub eraser_radius: f64,
@@ -74,7 +80,6 @@ pub struct EditorConfig {
     pub line_style: LineStyle,
     pub snap: bool,
     pub grid: Option<f64>,
-    pub active_page: Option<String>,
     pub fonts: HashMap<String, String>,
 }
 
@@ -84,7 +89,7 @@ impl Default for EditorConfig {
             tool: ToolKind::Pen,
             color: "#1E293B".into(),
             width: 2.2,
-            opacity: 1.0,
+            highlight_alpha: 0.35,
             pen_style: PenStyle::Fountain,
             eraser_mode: "partial".into(),
             eraser_radius: 12.0,
@@ -94,7 +99,6 @@ impl Default for EditorConfig {
             line_style: LineStyle::Solid,
             snap: true,
             grid: None,
-            active_page: None,
             fonts: HashMap::new(),
         }
     }
@@ -132,7 +136,7 @@ struct ActiveText {
 enum ActiveGesture {
     Ink {
         page_id: String,
-        sheet_idx: Option<usize>,
+        seen: bool,
         stroke_num: u32,
         live: Live,
         is_highlighter: bool,
@@ -140,36 +144,39 @@ enum ActiveGesture {
     },
     Erase {
         page_id: String,
-        sheet_idx: Option<usize>,
+        seen: bool,
         stroke_seq: usize,
         made_fills: HashSet<String>,
         zoom: f64,
         last_pt: [f64; 2],
-        before: Option<model::NotePage>,
+        /// The copy before the gesture (it is cut as the eraser goes): one undo step at its end.
+        before: document_service::Before,
         changed: bool,
     },
     Lasso {
         page_id: String,
-        sheet_idx: Option<usize>,
+        seen: bool,
         zoom: f64,
         points: Vec<[f64; 2]>,
     },
     DragSelection {
         page_id: String,
-        sheet_idx: Option<usize>,
+        seen: bool,
         zoom: f64,
         kind: DragKind,
         base: ActiveSelection,
         orig_page: model::NotePage,
+        /// Its strokes have left their scenes (`hide_dragged`): the canvas draws them moving.
+        hidden: bool,
     },
     Shape {
         page_id: String,
-        sheet_idx: Option<usize>,
+        seen: bool,
         zoom: f64,
         pen: DrawPen,
     },
     Laser {
-        sheet_idx: Option<usize>,
+        seen: bool,
         zoom: f64,
         points: Vec<[f64; 2]>,
     },
@@ -183,23 +190,24 @@ struct EditorState {
     #[cfg(feature = "text")]
     text: Option<ActiveText>,
     last_zoom: f64,
-    undo_stack: Vec<(String, model::NotePage)>,
-    redo_stack: Vec<(String, model::NotePage)>,
 }
 
-const MAX_UNDO: usize = 100;
-
-fn push_undo_snapshot(st: &mut EditorState, page_id: &str, snap: model::NotePage) {
-    st.undo_stack.push((page_id.to_string(), snap));
-    if st.undo_stack.len() > MAX_UNDO {
-        st.undo_stack.remove(0);
+/// An edit of `page_id` on the canvas. The scenes the web page sent for the note it holds open take
+/// the edit's strokes; a page opened from the native store is drawn whole.
+fn show_edit(page_id: &str, cfg: &EditorConfig) {
+    canvas_service::show_native_ink();
+    if !canvas_service::page_sent(page_id) {
+        sync_full_page_scene(page_id, cfg);
     }
-    st.redo_stack.clear();
 }
 
 /// Rebuilds `page_id`'s complete GPU `Scene` directly from `document_service` using `shapes::zorder`,
-/// preserving background PDF images while rendering ink, math formulas (`math_service`), and text (`text`).
-pub(crate) fn sync_full_page_scene(page_id: &str, cfg: &EditorConfig) {
+/// preserving background PDF images while rendering ink, math formulas (`math_service`), and text (`text`):
+/// a page opened from the native store.
+fn sync_full_page_scene(page_id: &str, cfg: &EditorConfig) {
+    if !canvas_service::holds_scene(page_id) {
+        return;
+    }
     let Some(snap) = document_service::page_snapshot(page_id) else {
         return;
     };
@@ -289,7 +297,56 @@ pub(crate) fn sync_full_page_scene(page_id: &str, cfg: &EditorConfig) {
     let _ = store_service::save_page_snapshot(&snap);
 }
 
+/// A selection's strokes leave their scenes once the canvas draws them moving over the page.
+fn hide_dragged(page_id: &str, sel: &ActiveSelection, hidden: &mut bool) {
+    if !std::mem::replace(hidden, true) {
+        document_service::native_hide(page_id, &sel.stroke_ids);
+        canvas_service::show_native_ink();
+    }
+}
+
+/// One stroke added to the note, an undo step: how many the page has then.
+fn add_stroke(page_id: &str, stroke: Stroke, cfg: &EditorConfig) -> Option<usize> {
+    let before = document_service::native_before(page_id, false)?;
+    let n = document_service::append_stroke(page_id, stroke)?;
+    document_service::native_commit(before);
+    show_edit(page_id, cfg);
+    Some(n)
+}
+
+/// A text box as edited, an undo step; false when the page does not let it (a gesture of its own).
+#[cfg(feature = "text")]
+fn set_text_block(page_id: &str, block: &TextBlock, cfg: &EditorConfig) -> bool {
+    let Some(before) = document_service::native_before(page_id, false) else {
+        return false;
+    };
+    document_service::update_text_block(page_id, block.clone());
+    document_service::native_commit(before);
+    show_edit(page_id, cfg);
+    true
+}
+
 impl EditorState {
+    /// The gesture given up (the system took the touch, another tool was chosen): the note as it
+    /// was before it.
+    fn drop_gesture(&mut self) {
+        match self.gesture.take() {
+            Some(ActiveGesture::Erase { page_id, before, changed, .. }) => {
+                document_service::native_cancel(before);
+                if changed {
+                    show_edit(&page_id, &self.cfg);
+                }
+            }
+            Some(ActiveGesture::DragSelection { page_id, .. }) => {
+                document_service::native_hide(&page_id, &[]);
+                canvas_service::show_native_ink();
+                canvas_service::set_selection_drag(None);
+            }
+            _ => {}
+        }
+        canvas_service::set_overlay_spec(None, None);
+    }
+
     fn zoom_k(&self) -> f32 {
         (1.0 / self.last_zoom.max(0.25)) as f32
     }
@@ -420,33 +477,23 @@ fn parse_color_u32(hex: &str) -> u32 {
     (to_u8(r.r) << 24) | (to_u8(r.g) << 16) | (to_u8(r.b) << 8) | to_u8(r.a)
 }
 
-fn resolved_target(
-    explicit_page: Option<&str>,
-    vx: f64,
-    vy: f64,
-    is_web: bool,
-    cfg: &EditorConfig,
-) -> Option<(String, Option<usize>, f64, f64, f64)> {
-    if explicit_page.is_none() {
-        if let Some((sheet_idx, px, py, zoom)) = viewport_service::hit_page_at(vx, vy, is_web) {
-            if let Some(pid) = document_service::resolve_page_id(sheet_idx, cfg.active_page.as_deref()) {
-                return Some((pid, Some(sheet_idx), px, py, zoom));
-            }
-        }
+/// Where a touch begins: the page holding the note's surface, the point on it, the zoom, and whether
+/// the point came through the camera. A caller naming its page (`pageId`) gives surface px itself.
+fn resolved_target(inp: &TouchInput) -> Option<(String, bool, f64, f64, f64)> {
+    if let Some(pid) = &inp.page_id {
+        return Some((pid.clone(), false, inp.x, inp.y, 1.0));
     }
-    let pid = explicit_page
-        .map(str::to_string)
-        .or_else(|| cfg.active_page.clone())
-        .or_else(|| document_service::resolve_page_id(0, None))?;
-    Some((pid, None, vx, vy, 1.0))
+    let (px, py, zoom) = viewport_service::surface_point(inp.x, inp.y, inp.web, true)?;
+    Some((document_service::surface_page()?, true, px, py, zoom))
 }
 
-fn current_page_xy(sheet_idx: Option<usize>, vx: f64, vy: f64, is_web: bool, fallback_zoom: f64) -> (f64, f64, f64) {
-    match sheet_idx {
-        Some(idx) => viewport_service::sheet_page_coords(idx, vx, vy, is_web)
-            .unwrap_or((vx, vy, fallback_zoom.max(0.25))),
-        None => (vx, vy, fallback_zoom.max(0.25)),
+/// The same for the rest of the gesture, which may leave the pages.
+fn surface_xy(seen: bool, inp: &TouchInput, zoom: f64) -> (f64, f64, f64) {
+    let zoom = zoom.max(0.25);
+    if !seen {
+        return (inp.x, inp.y, zoom);
     }
+    viewport_service::surface_point(inp.x, inp.y, inp.web, false).unwrap_or((inp.x, inp.y, zoom))
 }
 
 fn hit_selection_drag(sel: &ActiveSelection, px: f64, py: f64, zoom: f64) -> Option<DragKind> {
@@ -554,7 +601,7 @@ pub fn editor_config(meta: &str) -> Result<(String, Vec<u8>), String> {
     let cfg: EditorConfig = serde_json::from_str(meta).map_err(|e| format!("editorConfig: {e}"))?;
     with_editor(|st| {
         if cfg.tool != st.cfg.tool {
-            st.gesture = None;
+            st.drop_gesture();
             if cfg.tool != ToolKind::Lasso && cfg.tool != ToolKind::Hand {
                 st.clear_selection_state();
             }
@@ -598,7 +645,6 @@ pub fn editor_state(_meta: &str) -> Result<(String, Vec<u8>), String> {
         Ok((
             json!({
                 "tool": st.cfg.tool,
-                "activePage": st.cfg.active_page,
                 "selection": sel,
                 "text": text,
                 "gestureActive": st.gesture.is_some(),
@@ -641,19 +687,21 @@ fn erase_batched(
     seq: &mut usize,
     made: &mut HashSet<String>,
 ) -> bool {
-    if let Some(updated) =
-        document_service::erase_page_strokes_in_place(page_id, radius, mode, pts, seq, made)
-    {
-        canvas_service::put_page_strokes(page_id, &updated);
-        true
-    } else {
-        false
+    if !document_service::erase_page_strokes_in_place(page_id, radius, mode, pts, seq, made) {
+        return false;
     }
+    canvas_service::show_native_ink();
+    if canvas_service::holds_scene(page_id) && !canvas_service::page_sent(page_id) {
+        if let Some(p) = document_service::page_snapshot(page_id) {
+            canvas_service::put_page_strokes(page_id, &p.strokes);
+        }
+    }
+    true
 }
 
 fn handle_down(st: &mut EditorState, inp: &TouchInput) -> Value {
-    let Some((page_id, sheet_idx, px, py, zoom)) =
-        resolved_target(inp.page_id.as_deref(), inp.x, inp.y, inp.web, &st.cfg)
+    let Some((page_id, seen, px, py, zoom)) =
+        resolved_target(inp)
     else {
         return json!({ "handled": false });
     };
@@ -667,11 +715,12 @@ fn handle_down(st: &mut EditorState, inp: &TouchInput) -> Value {
                     if let Some(orig_page) = document_service::page_snapshot(&page_id) {
                         st.gesture = Some(ActiveGesture::DragSelection {
                             page_id,
-                            sheet_idx,
+                            seen,
                             zoom,
                             kind,
                             base: sel,
                             orig_page,
+                            hidden: false,
                         });
                         return json!({ "handled": true, "action": "selectionDragBegin" });
                     }
@@ -706,15 +755,18 @@ fn handle_down(st: &mut EditorState, inp: &TouchInput) -> Value {
                 tool: if is_hl { "highlighter" } else { "pen" }.into(),
                 color: st.cfg.color.clone(),
                 width: st.cfg.width,
-                opacity: if is_hl { 0.4 } else { st.cfg.opacity },
+                // As the page stores them (CanvasPage): a highlighter's look is its alpha.
+                opacity: 1.0,
                 points: live.points().to_vec(),
-                pen_style: Some(st.cfg.pen_style),
+                pen_style: Some(if is_hl { PenStyle::Ballpoint } else { st.cfg.pen_style }),
+                line_style: Some(if is_hl { LineStyle::Solid } else { st.cfg.line_style }),
+                highlight_alpha: is_hl.then_some(st.cfg.highlight_alpha),
                 ..Default::default()
             };
             canvas_service::set_overlay_spec(None, Some(&preview));
             st.gesture = Some(ActiveGesture::Ink {
                 page_id: page_id.clone(),
-                sheet_idx,
+                seen,
                 stroke_num: snum,
                 live,
                 is_highlighter: is_hl,
@@ -728,7 +780,9 @@ fn handle_down(st: &mut EditorState, inp: &TouchInput) -> Value {
             {
                 st.text = None;
             }
-            let before = document_service::page_snapshot(&page_id);
+            let Some(before) = document_service::native_before(&page_id, true) else {
+                return json!({ "handled": false });
+            };
             let mut seq = NEXT_ID.fetch_add(100, Ordering::Relaxed) as usize;
             let mut made = HashSet::new();
             let r = st.cfg.eraser_radius / zoom.max(0.25);
@@ -740,7 +794,7 @@ fn handle_down(st: &mut EditorState, inp: &TouchInput) -> Value {
             canvas_service::set_overlay_spec(Some(&ov), None);
             st.gesture = Some(ActiveGesture::Erase {
                 page_id: page_id.clone(),
-                sheet_idx,
+                seen,
                 stroke_seq: seq,
                 made_fills: made,
                 zoom,
@@ -759,7 +813,7 @@ fn handle_down(st: &mut EditorState, inp: &TouchInput) -> Value {
             let pts = vec![[px as f32, py as f32]];
             st.gesture = Some(ActiveGesture::Lasso {
                 page_id: page_id.clone(),
-                sheet_idx,
+                seen,
                 zoom,
                 points: vec![[px, py]],
             });
@@ -799,7 +853,7 @@ fn handle_down(st: &mut EditorState, inp: &TouchInput) -> Value {
                 });
             }
             canvas_service::set_overlay_spec(Some(&ov), shape.as_ref());
-            st.gesture = Some(ActiveGesture::Shape { page_id: page_id.clone(), sheet_idx, zoom, pen });
+            st.gesture = Some(ActiveGesture::Shape { page_id: page_id.clone(), seen, zoom, pen });
             json!({ "handled": true, "pageId": page_id, "action": "shapeBegin" })
         }
         ToolKind::Laser => {
@@ -816,7 +870,7 @@ fn handle_down(st: &mut EditorState, inp: &TouchInput) -> Value {
                 ..Default::default()
             };
             canvas_service::set_overlay_spec(Some(&ov), None);
-            st.gesture = Some(ActiveGesture::Laser { sheet_idx, zoom, points: vec![[px, py]] });
+            st.gesture = Some(ActiveGesture::Laser { seen, zoom, points: vec![[px, py]] });
             json!({ "handled": true, "pageId": page_id, "action": "laserBegin" })
         }
         ToolKind::Text => {
@@ -845,10 +899,8 @@ fn handle_text_down(st: &mut EditorState, page_id: &str, px: f64, py: f64) -> Va
                     sp.family = orig.font.clone();
                 }
                 if text::toggle_checkbox(&mut b, cp) {
-                    push_undo_snapshot(st, page_id, snap.clone());
                     sync_box_to_text_block(&b, &mut edited);
-                    document_service::update_text_block(page_id, edited.clone());
-                    sync_full_page_scene(page_id, &st.cfg);
+                    set_text_block(page_id, &edited, &st.cfg);
                 }
                 st.refresh_idle_overlay();
                 return json!({
@@ -967,9 +1019,9 @@ fn handle_move_core(st: &mut EditorState, inp: &TouchInput) -> MoveOutcome {
         return MoveOutcome::Ignored;
     };
     match g {
-        ActiveGesture::Ink { sheet_idx, stroke_num, live, preview, .. } => {
+        ActiveGesture::Ink { seen, stroke_num, live, preview, .. } => {
             let (px, py, zoom) =
-                current_page_xy(*sheet_idx, inp.x, inp.y, inp.web, last_zoom);
+                surface_xy(*seen, inp, last_zoom);
             st.last_zoom = zoom;
             live.add_at(px, py, inp.force, inp.t, inp.alt.zip(inp.az));
             remote_service::broadcast_live_point(
@@ -985,8 +1037,8 @@ fn handle_move_core(st: &mut EditorState, inp: &TouchInput) -> MoveOutcome {
             canvas_service::set_overlay_spec(None, Some(preview));
             MoveOutcome::Ink(preview.points.len())
         }
-        ActiveGesture::Erase { page_id, sheet_idx, stroke_seq, made_fills, zoom, last_pt, changed, .. } => {
-            let (px, py, z) = current_page_xy(*sheet_idx, inp.x, inp.y, inp.web, *zoom);
+        ActiveGesture::Erase { page_id, seen, stroke_seq, made_fills, zoom, last_pt, changed, .. } => {
+            let (px, py, z) = surface_xy(*seen, inp, *zoom);
             *zoom = z;
             st.last_zoom = z;
             let r = st.cfg.eraser_radius / z.max(0.25);
@@ -1008,8 +1060,8 @@ fn handle_move_core(st: &mut EditorState, inp: &TouchInput) -> MoveOutcome {
             canvas_service::set_overlay_spec(Some(&ov), None);
             MoveOutcome::Erase(any)
         }
-        ActiveGesture::Lasso { sheet_idx, zoom, points, .. } => {
-            let (px, py, z) = current_page_xy(*sheet_idx, inp.x, inp.y, inp.web, *zoom);
+        ActiveGesture::Lasso { seen, zoom, points, .. } => {
+            let (px, py, z) = surface_xy(*seen, inp, *zoom);
             *zoom = z;
             if points.last().is_none_or(|p| (px - p[0]).hypot(py - p[1]) >= 2.0) {
                 points.push([px, py]);
@@ -1022,8 +1074,8 @@ fn handle_move_core(st: &mut EditorState, inp: &TouchInput) -> MoveOutcome {
             canvas_service::set_overlay_spec(Some(&ov), None);
             MoveOutcome::Lasso(points.len())
         }
-        ActiveGesture::DragSelection { page_id, sheet_idx, zoom, kind, base, orig_page } => {
-            let (px, py, z) = current_page_xy(*sheet_idx, inp.x, inp.y, inp.web, *zoom);
+        ActiveGesture::DragSelection { page_id, seen, zoom, kind, base, orig_page, hidden } => {
+            let (px, py, z) = surface_xy(*seen, inp, *zoom);
             *zoom = z;
             if let DragKind::ShapeHandle { index } = *kind {
                 if let Some((sid, shs)) = &base.shape_handles {
@@ -1050,6 +1102,7 @@ fn handle_move_core(st: &mut EditorState, inp: &TouchInput) -> MoveOutcome {
                         let made = drag_handle(orig_s, h, to);
                         let ov = OverlaySpec { guides, snap_dots: dots, ..Default::default() };
                         canvas_service::set_overlay_spec(Some(&ov), Some(&made));
+                        hide_dragged(page_id, base, hidden);
                     }
                 }
                 return MoveOutcome::ShapeHandleDrag;
@@ -1071,6 +1124,7 @@ fn handle_move_core(st: &mut EditorState, inp: &TouchInput) -> MoveOutcome {
                 rot: rot_deg as f32,
             };
             canvas_service::set_selection_drag(Some(tf));
+            hide_dragged(page_id, base, hidden);
             let ov = OverlaySpec {
                 rects: vec![RectOverlay {
                     x: (base.bounds.x + dx) as f32,
@@ -1090,8 +1144,8 @@ fn handle_move_core(st: &mut EditorState, inp: &TouchInput) -> MoveOutcome {
             let _ = page_id;
             MoveOutcome::SelectionDrag
         }
-        ActiveGesture::Shape { sheet_idx, zoom, pen, .. } => {
-            let (px, py, z) = current_page_xy(*sheet_idx, inp.x, inp.y, inp.web, *zoom);
+        ActiveGesture::Shape { seen, zoom, pen, .. } => {
+            let (px, py, z) = surface_xy(*seen, inp, *zoom);
             *zoom = z;
             pen.move_to(&Point { x: px, y: py, pressure: inp.force, t: Some(inp.t), ..Default::default() });
             let opts = draw_options(&st.cfg);
@@ -1108,8 +1162,8 @@ fn handle_move_core(st: &mut EditorState, inp: &TouchInput) -> MoveOutcome {
             canvas_service::set_overlay_spec(Some(&ov), shape.as_ref());
             MoveOutcome::ShapeMove
         }
-        ActiveGesture::Laser { sheet_idx, zoom, points } => {
-            let (px, py, z) = current_page_xy(*sheet_idx, inp.x, inp.y, inp.web, *zoom);
+        ActiveGesture::Laser { seen, zoom, points } => {
+            let (px, py, z) = surface_xy(*seen, inp, *zoom);
             *zoom = z;
             points.push([px, py]);
             if points.len() > 64 {
@@ -1138,16 +1192,15 @@ fn handle_up(st: &mut EditorState, inp: &TouchInput) -> Value {
     let cfg = st.cfg.clone();
     let k = st.zoom_k();
     match g {
-        ActiveGesture::Ink { page_id, sheet_idx, stroke_num, mut live, is_highlighter, mut preview } => {
-            let (px, py, _) = current_page_xy(sheet_idx, inp.x, inp.y, inp.web, st.last_zoom);
+        ActiveGesture::Ink { page_id, seen, stroke_num, mut live, is_highlighter, mut preview } => {
+            let (px, py, _) = surface_xy(seen, inp, st.last_zoom);
             live.add_at(px, py, 0.0, inp.t, inp.alt.zip(inp.az));
             let id = gen_id("st");
             preview.id = id.clone();
             preview.tool = if is_highlighter { "highlighter" } else { "pen" }.into();
             preview.color = cfg.color.clone();
             preview.width = cfg.width;
-            preview.opacity = if is_highlighter { 0.4 } else { cfg.opacity };
-            preview.pen_style = Some(cfg.pen_style);
+            preview.created_at = Some(now_ms());
             preview.points.clear();
             preview.points.extend_from_slice(live.points());
             let stroke = preview;
@@ -1158,23 +1211,19 @@ fn handle_up(st: &mut EditorState, inp: &TouchInput) -> Value {
                 0,
                 [bb.min_x as f32, bb.min_y as f32, bb.max_x as f32, bb.max_y as f32],
             );
+            // The stroke is in its scene before the live line goes.
+            let added = add_stroke(&page_id, stroke, &cfg);
             canvas_service::set_overlay_spec(None, None);
-            if let Some(before) = document_service::page_snapshot(&page_id) {
-                push_undo_snapshot(st, &page_id, before);
-            }
-            if let Some(all) = document_service::append_stroke(&page_id, stroke) {
-                sync_full_page_scene(&page_id, &cfg);
-                return json!({ "handled": true, "pageId": page_id, "committed": id, "strokes": all.len() });
+            if let Some(n) = added {
+                return json!({ "handled": true, "pageId": page_id, "committed": id, "strokes": n });
             }
             json!({ "handled": false, "reason": "page missing" })
         }
         ActiveGesture::Erase { page_id, before, changed, .. } => {
             canvas_service::set_overlay_spec(None, None);
+            document_service::native_commit(before);
             if changed {
-                if let Some(b) = before {
-                    push_undo_snapshot(st, &page_id, b);
-                }
-                sync_full_page_scene(&page_id, &cfg);
+                show_edit(&page_id, &cfg);
             }
             let n = document_service::page_snapshot(&page_id).map_or(0, |p| p.strokes.len());
             json!({ "handled": true, "pageId": page_id, "strokes": n })
@@ -1218,8 +1267,8 @@ fn handle_up(st: &mut EditorState, inp: &TouchInput) -> Value {
             st.refresh_idle_overlay();
             json!({ "handled": true, "pageId": page_id, "selected": total, "strokeIds": stroke_ids, "bounds": bounds })
         }
-        ActiveGesture::DragSelection { page_id, sheet_idx, zoom, kind, base, orig_page } => {
-            let (px, py, z) = current_page_xy(sheet_idx, inp.x, inp.y, inp.web, zoom);
+        ActiveGesture::DragSelection { page_id, seen, zoom, kind, base, orig_page, .. } => {
+            let (px, py, z) = surface_xy(seen, inp, zoom);
             let next_page = if let DragKind::ShapeHandle { index } = kind {
                 let mut edited = orig_page.clone();
                 if let Some((sid, shs)) = &base.shape_handles {
@@ -1254,9 +1303,15 @@ fn handle_up(st: &mut EditorState, inp: &TouchInput) -> Value {
                     fy_opt,
                 )
             };
-            push_undo_snapshot(st, &page_id, orig_page);
+            document_service::native_hide(&page_id, &[]);
+            let Some(before) = document_service::native_before(&page_id, false) else {
+                canvas_service::show_native_ink();
+                canvas_service::set_selection_drag(None);
+                return json!({ "handled": false });
+            };
             document_service::apply_page_snapshot(&page_id, &next_page);
-            sync_full_page_scene(&page_id, &cfg);
+            document_service::native_commit(before);
+            show_edit(&page_id, &cfg);
             let new_bounds = compute_bounds(&next_page, &base.stroke_ids, &base.latex_ids, &base.text_ids, &base.image_ids, 6.0)
                 .unwrap_or(base.bounds);
             let shs = base.shape_handles.as_ref().and_then(|(sid, _)| {
@@ -1272,20 +1327,18 @@ fn handle_up(st: &mut EditorState, inp: &TouchInput) -> Value {
             st.refresh_idle_overlay();
             json!({ "handled": true, "pageId": page_id, "bounds": new_bounds })
         }
-        ActiveGesture::Shape { page_id, sheet_idx, zoom, mut pen } => {
-            let (px, py, _) = current_page_xy(sheet_idx, inp.x, inp.y, inp.web, zoom);
+        ActiveGesture::Shape { page_id, seen, zoom, mut pen } => {
+            let (px, py, _) = surface_xy(seen, inp, zoom);
             pen.move_to(&Point { x: px, y: py, pressure: 0.5, t: Some(inp.t), ..Default::default() });
             let opts = draw_options(&cfg);
             let id = gen_id("sh");
+            let added = pen.stroke(&opts, &id).and_then(|mut stroke| {
+                stroke.created_at = Some(now_ms());
+                add_stroke(&page_id, stroke, &cfg)
+            });
             canvas_service::set_overlay_spec(None, None);
-            if let Some(stroke) = pen.stroke(&opts, &id) {
-                if let Some(before) = document_service::page_snapshot(&page_id) {
-                    push_undo_snapshot(st, &page_id, before);
-                }
-                if let Some(all) = document_service::append_stroke(&page_id, stroke) {
-                    sync_full_page_scene(&page_id, &cfg);
-                    return json!({ "handled": true, "pageId": page_id, "committed": id, "strokes": all.len() });
-                }
+            if let Some(n) = added {
+                return json!({ "handled": true, "pageId": page_id, "committed": id, "strokes": n });
             }
             json!({ "handled": true, "committed": null })
         }
@@ -1307,7 +1360,7 @@ fn dispatch_touch_value(st: &mut EditorState, inp: &TouchInput) -> Value {
         1 => handle_move(st, inp),
         2 => handle_up(st, inp),
         _ => {
-            st.gesture = None;
+            st.drop_gesture();
             st.refresh_idle_overlay();
             json!({ "handled": true, "cancelled": true })
         }
@@ -1372,9 +1425,6 @@ pub fn editor_key(meta: &str) -> Result<(String, Vec<u8>), String> {
         let Some(at) = st.text.as_mut() else {
             return Ok((json!({ "ok": false, "reason": "no active text block" }).to_string(), Vec::new()));
         };
-        let Some(snap) = document_service::page_snapshot(&at.page_id) else {
-            return Ok((json!({ "ok": false, "reason": "page missing" }).to_string(), Vec::new()));
-        };
         let Some(tb) = document_service::text_block(&at.page_id, &at.id) else {
             return Ok((json!({ "ok": false, "reason": "text block missing" }).to_string(), Vec::new()));
         };
@@ -1424,10 +1474,8 @@ pub fn editor_key(meta: &str) -> Result<(String, Vec<u8>), String> {
         let focus = at.focus;
         let anchor = at.anchor;
         let page_id = at.page_id.clone();
-        if mutated {
-            push_undo_snapshot(st, &page_id, snap);
-            document_service::update_text_block(&page_id, updated.clone());
-            sync_full_page_scene(&page_id, &st.cfg);
+        if mutated && !set_text_block(&page_id, &updated, &st.cfg) {
+            return Ok((json!({ "ok": false, "reason": "page busy" }).to_string(), Vec::new()));
         }
         st.refresh_idle_overlay();
         Ok((
@@ -1450,61 +1498,285 @@ pub fn editor_key(_meta: &str) -> Result<(String, Vec<u8>), String> {
     Ok((json!({ "ok": false, "reason": "text feature disabled" }).to_string(), Vec::new()))
 }
 
-/// Undoes the last native editor mutation (`editorUndo`).
+/// Undoes the note's last change (`editorUndo`): the page's too, one history.
 pub fn editor_undo(_meta: &str) -> Result<(String, Vec<u8>), String> {
-    with_editor(|st| {
-        let Some((page_id, prev)) = st.undo_stack.pop() else {
-            return Ok((json!({ "ok": false, "undoDepth": 0, "redoDepth": st.redo_stack.len() }).to_string(), Vec::new()));
-        };
-        if let Some(cur) = document_service::page_snapshot(&page_id) {
-            st.redo_stack.push((page_id.clone(), cur));
-        }
-        document_service::apply_page_snapshot(&page_id, &prev);
-        sync_full_page_scene(&page_id, &st.cfg);
-        st.clear_selection_state();
-        st.refresh_idle_overlay();
-        Ok((
-            json!({
-                "ok": true,
-                "pageId": page_id,
-                "undoDepth": st.undo_stack.len(),
-                "redoDepth": st.redo_stack.len(),
-            })
-            .to_string(),
-            Vec::new(),
-        ))
-    })
+    editor_history(true)
 }
 
-/// Redoes the last undone native editor mutation (`editorRedo`).
+/// Does the last undone change again (`editorRedo`).
 pub fn editor_redo(_meta: &str) -> Result<(String, Vec<u8>), String> {
+    editor_history(false)
+}
+
+fn editor_history(back: bool) -> Result<(String, Vec<u8>), String> {
     with_editor(|st| {
-        let Some((page_id, next)) = st.redo_stack.pop() else {
-            return Ok((json!({ "ok": false, "undoDepth": st.undo_stack.len(), "redoDepth": 0 }).to_string(), Vec::new()));
-        };
-        if let Some(cur) = document_service::page_snapshot(&page_id) {
-            st.undo_stack.push((page_id.clone(), cur));
+        let pages = document_service::native_history(back);
+        let (undo, redo) = document_service::history_depth();
+        if let Some(pages) = &pages {
+            for p in pages {
+                show_edit(p, &st.cfg);
+            }
+            st.clear_selection_state();
+            st.refresh_idle_overlay();
         }
-        document_service::apply_page_snapshot(&page_id, &next);
-        sync_full_page_scene(&page_id, &st.cfg);
-        st.clear_selection_state();
-        st.refresh_idle_overlay();
-        Ok((
-            json!({
-                "ok": true,
-                "pageId": page_id,
-                "undoDepth": st.undo_stack.len(),
-                "redoDepth": st.redo_stack.len(),
-            })
-            .to_string(),
-            Vec::new(),
-        ))
+        Ok((json!({ "ok": pages.is_some(), "pages": pages, "undoDepth": undo, "redoDepth": redo }).to_string(), Vec::new()))
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn j(r: Result<(String, Vec<u8>), String>) -> Value {
+        serde_json::from_str(&r.unwrap().0).unwrap()
+    }
+
+    fn take(seq: u64) -> Value {
+        j(document_service::document_take(&json!({ "seq": seq }).to_string()))
+    }
+
+    /// A note the page holds open: its page with a picture and a stroke, each with the page's key.
+    fn open_note(page: &str) {
+        let stroke = json!({ "id": "s1", "v": 7, "tool": "pen", "color": "#000", "width": 2, "opacity": 1, "createdAt": 1, "n": 3 });
+        let pts: Vec<u8> = [10.0, 1010.0, 30.0, 1010.0, 50.0, 1010.0]
+            .chunks_exact(2)
+            .flat_map(|p| [p[0], p[1], 0.5, 0.0, f64::NAN, f64::NAN])
+            .flat_map(f64::to_le_bytes)
+            .collect();
+        let v = json!({ "only": true, "page": { "id": page, "pageNumber": 1, "strokes": [stroke], "latexBlocks": [],
+            "imageBlocks": [{ "id": "im", "v": 9, "x": 100, "y": 1000, "width": 50, "height": 50, "dataUrl": "", "createdAt": 2 }] } });
+        document_service::document_page(&v.to_string(), &pts).unwrap();
+    }
+
+    fn touch(phase: i32, x: f64, y: f64, t: f64) -> Value {
+        j(editor_touch(&json!({ "phase": phase, "x": x, "y": y, "force": if phase == 2 { 0.0 } else { 0.6 }, "t": t, "web": true }).to_string()))
+    }
+
+    #[test]
+    fn native_edits_are_the_notes_history_and_the_page_takes_them() {
+        let _guard = document_service::test_lock();
+        let _view = viewport_service::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        open_note("nat1");
+        // Two pages down the surface, the view on the second at 200 %: ink goes where the pen is on
+        // the surface, not on the page it is on.
+        let layout = json!({ "layout": { "view": [0, 0, 800, 600], "content": [848, 2182], "surface": [24, 24],
+            "sheets": [[0, 0, 800, 1056], [0, 1074, 800, 1056]], "pull": true, "single": false, "holes": [], "dpr": 2, "frameMs": 16.7,
+            "owned": true, "vv": [0, 0, 1], "follow": false },
+            "adopt": { "zoom": 2, "sl": 100, "st": 2300, "fit": null } });
+        viewport_service::viewport_layout(&layout.to_string()).unwrap();
+        editor_config(&json!({ "tool": "pen", "width": 3.0 }).to_string()).unwrap();
+        assert_eq!(touch(0, 200.0, 100.0, 0.0)["handled"], true);
+        for i in 1..10 {
+            touch(1, 200.0 + 20.0 * i as f64, 100.0, 8.0 * i as f64);
+        }
+        let up = touch(2, 400.0, 100.0, 80.0);
+        assert_eq!(up["strokes"], 2, "{up}");
+        // (200 + 100) / 2 - 24, (100 + 2300) / 2 - 24
+        let p0 = &document_service::page_snapshot("nat1").unwrap().strokes[1].points[0];
+        assert!((p0.x - 126.0).abs() < 1e-6 && (p0.y - 1176.0).abs() < 1e-6, "{p0:?}");
+
+        // The page's own changes wait until it has taken this one.
+        let change = json!({ "kind": "commit", "pages": [{ "pageId": "nat1", "strokes": { "remove": [[0, "s1"]], "add": [] } }] }).to_string();
+        assert_eq!(j(document_service::document_change(&change, &[]))["native"], true);
+        let got = take(0);
+        let e = &got["edits"][0];
+        assert_eq!((got["edits"].as_array().unwrap().len(), e["kind"].as_str()), (1, Some("commit")));
+        let made = &e["made"][0];
+        assert_eq!(e["changes"][0]["strokes"], json!({ "remove": [], "add": [[1, made["v"], null]] }));
+        assert!(made["v"].as_u64().unwrap() >= 1 << 40);
+        assert_eq!((made["item"]["width"].as_f64(), made["item"]["tool"].as_str()), (Some(3.0), Some("pen")));
+        assert!(made["item"]["createdAt"].as_f64().unwrap() > 1e12);
+        // Kept until the page says it has it.
+        assert_eq!(take(0)["edits"].as_array().unwrap().len(), 1);
+        assert_eq!(take(got["seq"].as_u64().unwrap())["edits"], json!([]));
+
+        // Undone and done again by the note's history: the page's objects by their keys.
+        assert_eq!(j(editor_undo("{}"))["ok"], true);
+        assert_eq!(j(editor_undo("{}"))["ok"], false);
+        assert_eq!(j(editor_redo("{}"))["redoDepth"], 0);
+        let got = take(got["seq"].as_u64().unwrap());
+        let kinds: Vec<&str> = got["edits"].as_array().unwrap().iter().map(|e| e["kind"].as_str().unwrap()).collect();
+        assert_eq!(kinds, ["undo", "redo"]);
+        assert_eq!(got["edits"][1]["changes"][0]["strokes"]["add"][0][1], made["v"]);
+        take(got["seq"].as_u64().unwrap());
+
+        // The page's change goes through again, and the native editor undoes that one too.
+        assert_eq!(j(document_service::document_change(&change, &[])), json!({}));
+        assert_eq!(j(editor_undo("{}"))["undoDepth"], 1);
+        let got = take(0);
+        assert_eq!(got["edits"][0]["changes"][0]["strokes"]["add"], json!([[0, 7, null]]));
+        take(got["seq"].as_u64().unwrap());
+    }
+
+    #[test]
+    fn a_changed_object_is_told_as_the_fields_that_changed() {
+        let _guard = document_service::test_lock();
+        open_note("nat2");
+        let at = |phase: i32, x: f64, y: f64| j(editor_touch(&json!({ "phase": phase, "x": x, "y": y, "pageId": "nat2" }).to_string()));
+        editor_config(&json!({ "tool": "lasso" }).to_string()).unwrap();
+        for (ph, x, y) in [(0, 80.0, 980.0), (1, 170.0, 980.0), (1, 170.0, 1070.0), (1, 80.0, 1070.0), (2, 80.0, 980.0)] {
+            at(ph, x, y);
+        }
+        for (ph, x) in [(0, 125.0), (1, 140.0), (2, 145.0)] {
+            assert_eq!(at(ph, x, 1025.0)["handled"], true);
+        }
+        let got = take(0);
+        // The picture's pixels are the page's: nothing here may stand for them.
+        let made = &got["edits"][0]["made"][0];
+        assert_eq!((made["id"].as_str(), &made["set"], &made["unset"]), (Some("im"), &json!({ "x": 120.0 }), &json!([])));
+        take(got["seq"].as_u64().unwrap());
+    }
+
+    /// Three horizontal lines (keys 1, 2, 3; made at 10, 20, 30) at the heights given, 200 px long.
+    fn lines(page: &str, ys: [f64; 3]) -> (Value, Vec<u8>, Vec<u8>) {
+        let line = |k: usize| json!({ "id": format!("l{k}"), "v": k, "tool": "pen", "color": "#000", "width": 2, "opacity": 1, "createdAt": 10 * k, "n": 21 });
+        let (mut doc, mut scene) = (Vec::new(), Vec::new());
+        for y in ys {
+            for i in 0..21 {
+                let p = [100.0 + 10.0 * i as f64, y, 0.5, i as f64 * 8.0];
+                scene.extend(p.iter().flat_map(|v| v.to_le_bytes()));
+                doc.extend(p.iter().chain(&[f64::NAN, f64::NAN]).flat_map(|v| v.to_le_bytes()));
+            }
+        }
+        (json!({ "only": true, "page": { "id": page, "pageNumber": 1, "strokes": [line(1), line(2), line(3)], "latexBlocks": [] } }), doc, scene)
+    }
+
+    /// `canvasSceneBin`'s heads for `keys` of `lines`.
+    fn heads(keys: &[usize]) -> Value {
+        let style = |k: usize| json!({ "id": format!("l{k}"), "tool": "pen", "color": "#000", "width": 2, "opacity": 1, "points": [] });
+        keys.iter().map(|&k| json!({ "k": k, "n": 21, "s": style(k) })).collect()
+    }
+
+    #[test]
+    fn native_ink_shows_in_the_scenes_the_page_sent_in_its_place() {
+        let _guard = document_service::test_lock();
+        let _view = viewport_service::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (doc, pts, xy) = lines("ink1", [100.0, 200.0, 300.0]);
+        document_service::document_page(&doc.to_string(), &pts).unwrap();
+        // A note with a picture is one scene: a picture made between the second line and the third.
+        let scene = json!({ "page": "ink1", "strokes": heads(&[1, 2, 3]), "z": [{ "n": 2 }, { "img": { "k": 5, "t": 25, "x": 0, "y": 0, "w": 9, "h": 9 } }, { "n": 1 }] }).to_string();
+        let send = || canvas_service::canvas_scene_bin(&scene, &xy).unwrap();
+        let order = || canvas_service::scene_order("ink1");
+        let at = |phase: i32, x: f64, y: f64| j(editor_touch(&json!({ "phase": phase, "x": x, "y": y, "force": 0.5, "t": x, "pageId": "ink1" }).to_string()));
+        send();
+        assert_eq!(order(), "1 2 p5 3");
+
+        // Cut in two as the eraser passes, where the line was; back when the gesture is given up.
+        editor_config(&json!({ "tool": "eraser", "eraserMode": "partial", "eraserRadius": 8.0 }).to_string()).unwrap();
+        at(0, 200.0, 100.0);
+        let cut = order();
+        let parts: Vec<&str> = cut.split(' ').collect();
+        assert!(parts.len() == 5 && parts[0] != "1" && parts[2..] == ["2", "p5", "3"], "{cut}");
+        // What the page sends meanwhile (it does not know yet) shows it too, once.
+        send();
+        assert_eq!(order(), cut);
+        at(3, 200.0, 100.0);
+        assert_eq!(order(), "1 2 p5 3");
+
+        // Erased whole: the others keep their order, though the eraser's reach met them.
+        editor_config(&json!({ "tool": "eraser", "eraserMode": "stroke", "eraserRadius": 95.0 }).to_string()).unwrap();
+        at(0, 200.0, 100.0);
+        at(2, 200.0, 100.0);
+        assert_eq!(order(), "2 p5 3");
+        assert_eq!(document_service::page_snapshot("ink1").unwrap().strokes.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["l2", "l3"]);
+
+        // Written: over everything. Undone, both: as the page sent it.
+        editor_config(&json!({ "tool": "pen", "width": 3.0 }).to_string()).unwrap();
+        at(0, 100.0, 400.0);
+        at(1, 150.0, 400.0);
+        at(2, 200.0, 400.0);
+        let wrote = order();
+        assert!(wrote.starts_with("2 p5 3 ") && wrote.split(' ').count() == 4, "{wrote}");
+        editor_undo("{}").unwrap();
+        assert_eq!(order(), "2 p5 3");
+        editor_undo("{}").unwrap();
+        assert_eq!(order(), "1 2 p5 3");
+
+        // Dragged: out of its scene while the canvas draws it moving, back moved.
+        editor_config(&json!({ "tool": "lasso" }).to_string()).unwrap();
+        for (ph, x, y) in [(0, 80.0, 180.0), (1, 320.0, 180.0), (1, 320.0, 220.0), (1, 80.0, 220.0), (2, 80.0, 180.0)] {
+            at(ph, x, y);
+        }
+        at(0, 200.0, 200.0);
+        assert_eq!(order(), "1 2 p5 3");
+        at(1, 210.0, 210.0);
+        assert_eq!(order(), "1 p5 3");
+        at(3, 210.0, 210.0);
+        assert_eq!(order(), "1 2 p5 3");
+        at(0, 200.0, 200.0);
+        at(1, 210.0, 210.0);
+        at(2, 220.0, 210.0);
+        let moved = order();
+        assert!(moved.starts_with("1 ") && moved.ends_with(" p5 3") && moved.split(' ').count() == 4 && moved != "1 2 p5 3", "{moved}");
+
+        // Taken by the page: from here its scenes are as it sends them.
+        let seq = take(0)["seq"].as_u64().unwrap();
+        take(seq);
+        send();
+        assert_eq!(order(), "1 2 p5 3");
+    }
+
+    #[test]
+    fn native_ink_goes_to_the_scene_of_the_sheet_that_owns_it() {
+        let _guard = document_service::test_lock();
+        let _view = viewport_service::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (doc, pts, xy) = lines("ink2", [100.0, 1200.0, 1300.0]);
+        document_service::document_page(&doc.to_string(), &pts).unwrap();
+        document_service::document_note(&json!({ "note": {}, "sheets": [{ "id": "a", "v": 11 }, { "id": "b", "v": 12 }, { "id": "c", "v": 13 }] }).to_string()).unwrap();
+        let layout = json!({ "layout": { "view": [0, 0, 800, 600], "content": [848, 3256], "surface": [24, 24],
+            "sheets": [[0, 0, 800, 1056], [0, 1074, 800, 1056], [0, 2148, 800, 1056]], "pull": true, "single": false, "holes": [], "dpr": 2, "frameMs": 16.7,
+            "owned": true, "vv": [0, 0, 1], "follow": false } });
+        viewport_service::viewport_layout(&layout.to_string()).unwrap();
+        // The third sheet is far from the view: the canvas has no scene of it.
+        let n = xy.len() / 3;
+        canvas_service::canvas_scene_bin(&json!({ "page": "ink2:a", "strokes": heads(&[1]), "keep": true }).to_string(), &xy[..n]).unwrap();
+        canvas_service::canvas_scene_bin(&json!({ "page": "ink2:b", "strokes": heads(&[2, 3]), "keep": true }).to_string(), &xy[n..]).unwrap();
+        let order = || ["a", "b", "c"].map(|s| canvas_service::scene_order(&format!("ink2:{s}")));
+        let line = |y: f64| {
+            for (ph, x) in [(0, 100.0), (1, 150.0), (2, 200.0)] {
+                editor_touch(&json!({ "phase": ph, "x": x, "y": y, "force": 0.5, "t": x, "pageId": "ink2" }).to_string()).unwrap();
+            }
+        };
+        editor_config(&json!({ "tool": "pen", "width": 3.0 }).to_string()).unwrap();
+        line(1400.0);
+        let [a, b, c] = order();
+        assert!(a == "1" && b.starts_with("2 3 ") && b.split(' ').count() == 3 && c.is_empty(), "{a} | {b} | {c}");
+        line(2400.0);
+        assert_eq!(order(), [a, b, c]);
+        editor_config(&json!({ "tool": "eraser", "eraserMode": "stroke", "eraserRadius": 8.0 }).to_string()).unwrap();
+        line(1200.0);
+        assert!(order()[1].starts_with("3 ") && order()[0] == "1");
+        // Undone: between the strokes it was between.
+        editor_undo("{}").unwrap();
+        assert!(order()[1].starts_with("2 3 "));
+        take(take(0)["seq"].as_u64().unwrap());
+    }
+
+    #[test]
+    fn an_eraser_gesture_is_one_step_and_a_cancelled_one_none() {
+        let _guard = document_service::test_lock();
+        open_note("nat3");
+        let at = |phase: i32, x: f64| j(editor_touch(&json!({ "phase": phase, "x": x, "y": 1010.0, "pageId": "nat3" }).to_string()));
+        editor_config(&json!({ "tool": "eraser", "eraserMode": "stroke", "eraserRadius": 5.0 }).to_string()).unwrap();
+        let strokes = || document_service::page_snapshot("nat3").unwrap().strokes.len();
+        at(0, 30.0);
+        assert_eq!((strokes(), take(0)["busy"].as_bool()), (0, Some(true)));
+        at(3, 30.0);
+        assert_eq!((strokes(), take(0)["edits"].clone(), take(0)["busy"].as_bool()), (1, json!([]), Some(false)));
+        at(0, 200.0);
+        at(2, 200.0);
+        assert_eq!(take(0)["edits"], json!([]), "nothing erased, nothing told");
+        at(0, 200.0);
+        at(1, 30.0);
+        at(2, 30.0);
+        let got = take(0);
+        assert_eq!(got["edits"][0]["changes"][0]["strokes"], json!({ "remove": [[0, "s1"]], "add": [] }));
+        take(got["seq"].as_u64().unwrap());
+        // A gesture of the page's own: the native editor keeps out of it.
+        document_service::document_change(r#"{"kind":"begin"}"#, &[]).unwrap();
+        assert_eq!(at(0, 30.0)["handled"], false);
+        document_service::document_change(r#"{"kind":"end"}"#, &[]).unwrap();
+    }
     use canvas::host::CanvasHost;
     use canvas::frame::{FrameSpec, PagePlacement};
     use renderer::color::Rgba;

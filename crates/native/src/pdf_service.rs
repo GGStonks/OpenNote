@@ -3,14 +3,15 @@
 //! Each PDF is registered once (`pdfRegister`, raw bytes) and rendered lazily on `crates/canvas`'s
 //! decode thread (`pdfPicture`, `picture::Kind::Drawn`) at the zoom band the viewport needs.
 
-use crate::canvas_service;
+use crate::{canvas_service, pdf_annotations};
 use canvas::picture::{Drawer, Level, Size};
 use hayro::hayro_interpret::util::TransformExt;
 use hayro::hayro_interpret::InterpreterSettings;
 use hayro::hayro_syntax::{LoadPdfError, Pdf};
-use hayro::kurbo::Affine;
+use hayro::kurbo::{Affine, Rect};
 use hayro::vello_cpu::color::{palette::css::WHITE, AlphaColor, Srgb};
 use hayro::vello_cpu::{Pixmap, RasterizerSettings, RenderContext, Resources, TargetInit};
+use image::ImageEncoder;
 use hayro::{render_into, RenderCache, RenderSettings};
 use serde::Deserialize;
 use serde_json::json;
@@ -25,10 +26,14 @@ fn store() -> &'static Store {
     STORE.get_or_init(Default::default)
 }
 
+/// The paper a page is drawn on: its `#RRGGBB`, white when not given, nothing for `none`.
 fn parse_paper_bg(paper: Option<&str>) -> AlphaColor<Srgb> {
     let Some(raw) = paper.map(str::trim).filter(|s| !s.is_empty()) else {
         return WHITE;
     };
+    if raw == "none" {
+        return AlphaColor::TRANSPARENT;
+    }
     let h = raw.trim_start_matches('#');
     let byte = |s: &str| u8::from_str_radix(s, 16).ok();
     match h.len() {
@@ -79,24 +84,39 @@ pub fn render_pdf_page(
         * Affine::scale_non_uniform(k * sx, k * sy)
         * page.initial_transform(true).to_kurbo();
 
+    // What hayro could not draw (a font or a picture it cannot read, an annotation's appearance it
+    // cannot find): the picture fails, and the page has pdf.js draw it (PdfBackground).
+    let missed = Arc::new(Mutex::new(None::<String>));
+    let settings = {
+        let missed = Arc::clone(&missed);
+        InterpreterSettings {
+            warning_sink: Arc::new(move |w| {
+                missed.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(|| format!("{w:?}"));
+            }),
+            ..Default::default()
+        }
+    };
+
+    let paper = parse_paper_bg(paper);
     let mut ctx = RenderContext::new(w, h);
+    // The paper is painted, not only cleared to: what multiplies (highlights) needs it beneath.
+    ctx.set_paint(paper);
+    ctx.fill_rect(&Rect::new(0.0, 0.0, f64::from(w), f64::from(h)));
     let cache = RenderCache::new();
-    render_into(
-        page,
-        &cache,
-        &InterpreterSettings::default(),
-        &RenderSettings::default(),
-        &mut ctx,
-        transform,
-    );
+    render_into(page, &cache, &settings, &RenderSettings::default(), &mut ctx, transform);
+    let annotations = pdf_annotations::draw(page, &mut ctx, transform);
     ctx.flush();
+    if let Some(what) = missed.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        return Err(format!("pdf page {page_num}: {what}"));
+    }
+    annotations.map_err(|what| format!("pdf page {page_num}: {what}"))?;
 
     let mut pixmap = Pixmap::new(w, h);
     ctx.render_with(
         &mut pixmap,
         &mut Resources::default(),
         RasterizerSettings {
-            target_init: TargetInit::Clear(parse_paper_bg(paper)),
+            target_init: TargetInit::Clear(paper),
             ..Default::default()
         },
     );
@@ -196,6 +216,47 @@ pub fn pdf_picture(meta: &str) -> Result<(String, Vec<u8>), String> {
     Ok((json!({ "ok": true }).to_string(), Vec::new()))
 }
 
+/// `pdfImage`: a page of a registered PDF as a PNG `width` px wide, see-through where the PDF draws
+/// nothing (the previews in thumbnails and the page manager, over the page's own paper).
+/// Meta `{ pdfId, page, width }` (`page`: 1-based, clamped to the PDF's); replies `{ ok, width,
+/// height }` with the PNG as data, `{ ok: false }` when the PDF is not registered; an error when the
+/// page needs pdf.js.
+pub fn pdf_image(meta: &str) -> Result<(String, Vec<u8>), String> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Req {
+        pdf_id: String,
+        page: usize,
+        width: u32,
+    }
+    let r: Req = serde_json::from_str(meta).map_err(|e| format!("pdfImage request: {e}"))?;
+    let bytes = store().lock().unwrap_or_else(|e| e.into_inner()).get(&r.pdf_id).cloned();
+    let Some(bytes) = bytes else {
+        return Ok((json!({ "ok": false }).to_string(), Vec::new()));
+    };
+    let (page, (pw, ph)) = {
+        let pdf = Pdf::new(Arc::clone(&bytes)).map_err(|e| format!("pdf parse: {e:?}"))?;
+        let page = r.page.clamp(1, pdf.pages().len().max(1));
+        let first = pdf.pages().get(page - 1).ok_or("a PDF without pages")?;
+        (page, first.render_dimensions())
+    };
+    let w = r.width.clamp(1, 4096);
+    let h = (f64::from(w) * f64::from(ph) / f64::from(pw.max(1e-3))).round().clamp(1.0, 16384.0) as u32;
+    let mut lv = render_pdf_page(bytes, page, Size { w, h }, Some("none"), None, None)?;
+    // PNG keeps the colours without their alpha multiplied in.
+    for p in lv.rgba.chunks_exact_mut(4).filter(|p| p[3] != 0 && p[3] != 255) {
+        let a = u32::from(p[3]);
+        for c in &mut p[..3] {
+            *c = ((u32::from(*c) * 255 + a / 2) / a).min(255) as u8;
+        }
+    }
+    let mut png = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut png)
+        .write_image(&lv.rgba, lv.w, lv.h, image::ExtendedColorType::Rgba8)
+        .map_err(|e| format!("png: {e}"))?;
+    Ok((json!({ "ok": true, "width": lv.w, "height": lv.h }).to_string(), png))
+}
+
 /// Registers raw PDF bytes directly from SQLite and schedules a full-page `Kind::Drawn` canvas picture.
 pub(crate) fn register_and_insert_picture(
     key: u64,
@@ -253,11 +314,16 @@ mod tests {
     use crate::canvas_service;
 
     fn minimal_pdf(w: u32, h: u32) -> Vec<u8> {
+        pdf_with(w, h, "")
+    }
+
+    /// `minimal_pdf` with entries added to its page (`/Annots`…).
+    fn pdf_with(w: u32, h: u32, page: &str) -> Vec<u8> {
         let content = b"1 0 0 rg 10 10 80 80 re f\n";
         let o1 = b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n".to_vec();
         let o2 = b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n".to_vec();
         let o3 = format!(
-            "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {w} {h}] /Contents 4 0 R >>\nendobj\n"
+            "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {w} {h}] /Contents 4 0 R {page} >>\nendobj\n"
         )
         .into_bytes();
         let mut o4 = format!("4 0 obj\n<< /Length {} >>\nstream\n", content.len()).into_bytes();
@@ -280,6 +346,67 @@ mod tests {
                 .as_bytes(),
         );
         pdf
+    }
+
+    /// The page 200 x 300 at 1x on `paper`; the pixel at user-space `(x, y)` (y up).
+    fn drawn(annots: &str, paper: &str) -> Result<impl Fn(u32, u32) -> [u8; 3], String> {
+        let raw = Arc::new(pdf_with(200, 300, &format!("/Annots [{annots}]")));
+        let lv = render_pdf_page(raw, 1, Size { w: 200, h: 300 }, Some(paper), None, None)?;
+        Ok(move |x: u32, y: u32| {
+            let i = (((299 - y) * lv.w + x) * 4) as usize;
+            [lv.rgba[i], lv.rgba[i + 1], lv.rgba[i + 2]]
+        })
+    }
+
+    /// Annotations written without an appearance stream (a highlight as its boxes and colour
+    /// alone) are drawn as pdf.js draws them; hayro leaves them out. The red box is 10..90.
+    #[test]
+    fn annotations_without_an_appearance_are_drawn() {
+        let at = drawn(
+            "<< /Type /Annot /Subtype /Highlight /Rect [50 50 190 70] /C [1 1 0] /QuadPoints [50 70 190 70 50 50 190 50] >>
+             << /Type /Annot /Subtype /StrikeOut /Rect [10 200 100 210] /C [0 0 1] /QuadPoints [10 210 100 210 10 200 100 200] >>
+             << /Type /Annot /Subtype /Square /Rect [10 250 60 290] /C [0 1 0] /IC [0 0 1] /BS << /W 4 >> >>
+             << /Type /Annot /Subtype /Ink /Rect [100 100 190 190] /C [0 0 0] /BS << /W 6 >> /InkList [[100 150 190 150]] >>
+             << /Type /Annot /Subtype /Highlight /F 2 /Rect [150 250 190 290] /QuadPoints [150 290 190 290 150 250 190 250] >>",
+            "#ffffff",
+        )
+        .unwrap();
+        assert_eq!(at(150, 60), [255, 255, 0], "the highlight on the paper");
+        assert_eq!(at(70, 60), [255, 0, 0], "multiplied, so what lies under it still reads");
+        assert_eq!(at(150, 80), [255, 255, 255], "nothing beside it");
+        assert!(at(50, 205)[0] < 160 && at(50, 205)[2] == 255, "struck through: {:?}", at(50, 205));
+        assert_eq!((at(12, 270), at(35, 270)), ([0, 255, 0], [0, 0, 255]), "a box's edge and inside");
+        assert_eq!(at(145, 150), [0, 0, 0], "ink");
+        assert_eq!(at(170, 270), [255, 255, 255], "a hidden annotation is not shown");
+        // On coloured paper a highlight multiplies onto the paper, as over pdf.js's canvas.
+        let at = drawn("<< /Subtype /Highlight /Rect [100 100 190 190] /C [1 1 0] /QuadPoints [100 190 190 190 100 100 190 100] >>", "#8080ff").unwrap();
+        assert_eq!(at(150, 150), [128, 128, 0]);
+    }
+
+    /// A preview: the page's shape, see-through where the PDF draws nothing, its colours whole.
+    #[test]
+    fn a_pages_image_is_see_through_where_the_pdf_is_empty() {
+        let raw = pdf_with(200, 300, "/Annots [<< /Subtype /Square /Rect [100 200 180 280] /C [] /BS << /W 0 >> /IC [0 0 1] /CA 0.5 >>]");
+        pdf_register(&json!({ "pdfId": "preview" }).to_string(), &raw).unwrap();
+        // Page 9 of a one-page PDF is its last.
+        let (meta, png) = pdf_image(&json!({ "pdfId": "preview", "page": 9, "width": 100 }).to_string()).unwrap();
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&meta).unwrap(), json!({ "ok": true, "width": 100, "height": 150 }));
+        let im = image::load_from_memory(&png).unwrap().to_rgba8();
+        assert_eq!(im.dimensions(), (100, 150));
+        assert_eq!(im.get_pixel(80, 100).0[3], 0, "empty");
+        assert_eq!(im.get_pixel(25, 125).0, [255, 0, 0, 255], "the red box");
+        let [r, g, b, a] = im.get_pixel(70, 30).0;
+        assert!((r, g) == (0, 0) && b >= 254 && (127..=128).contains(&a), "half blue: {:?}", [r, g, b, a]);
+        pdf_forget(&json!({ "pdfId": "preview" }).to_string()).unwrap();
+        let (gone, _) = pdf_image(&json!({ "pdfId": "preview", "page": 1, "width": 100 }).to_string()).unwrap();
+        assert_eq!(gone, r#"{"ok":false}"#);
+    }
+
+    /// What Rust cannot draw fails the picture, so the page has pdf.js draw it.
+    #[test]
+    fn a_page_only_pdf_js_can_draw_fails() {
+        let e = drawn("<< /Subtype /FreeText /Rect [10 100 90 190] /Contents (a note) /DA (/Helv 12 Tf) >>", "#ffffff").err();
+        assert!(e.as_deref().is_some_and(|e| e.contains("FreeText")), "{e:?}");
     }
 
     #[test]

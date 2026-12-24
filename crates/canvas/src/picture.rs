@@ -106,6 +106,8 @@ struct State {
     pending: HashMap<u64, Size>,
     running: bool,
     done: Vec<Decoded>,
+    /// A key was given its picture since the last draw: a scene may already show it.
+    fresh: bool,
     /// Ids decoded at least once, and those whose file could not be decoded (never asked again).
     ok: HashSet<u64>,
     failed: HashMap<u64, String>,
@@ -196,6 +198,7 @@ impl Library {
         });
         st.by_hash.insert(hash, src.id);
         st.sources.insert(key, src.clone());
+        st.fresh = true;
         Ok(src)
     }
 
@@ -218,6 +221,7 @@ impl Library {
         });
         st.by_hash.insert(hash, src.id);
         st.sources.insert(key, src.clone());
+        st.fresh = true;
         src
     }
 
@@ -227,6 +231,7 @@ impl Library {
         let id = *st.by_hash.get(&hash)?;
         let src = st.sources.values().find(|s| s.id == id)?.clone();
         st.sources.insert(key, src.clone());
+        st.fresh = true;
         Some(src)
     }
 
@@ -337,14 +342,18 @@ impl Library {
         }
     }
 
-    /// Whether decoded pictures wait for the draw.
-    pub fn has_done(&self) -> bool {
-        !lock(&self.inner.state).done.is_empty()
+    /// Whether pictures wait for the draw: decoded ones, or new ones it has to ask for (sent after
+    /// the scene that shows them was drawn).
+    pub fn has_news(&self) -> bool {
+        let st = lock(&self.inner.state);
+        st.fresh || !st.done.is_empty()
     }
 
     /// The decoded pictures, for the render thread to upload.
     pub fn take_done(&self) -> Vec<Decoded> {
-        std::mem::take(&mut lock(&self.inner.state).done)
+        let mut st = lock(&self.inner.state);
+        st.fresh = false;
+        std::mem::take(&mut st.done)
     }
 
     /// Nothing queued or being decoded.
