@@ -125,11 +125,47 @@
    shadow: it takes no room, so nothing inside moves), a soft two-layer shadow under it. */
 .glass-pill {
   background: var(--ui-glass);
-  backdrop-filter: blur(24px) saturate(180%);
-  -webkit-backdrop-filter: blur(24px) saturate(180%);
+  -webkit-backdrop-filter: blur(18px) saturate(190%);
+  backdrop-filter: blur(18px) saturate(190%);
+  border: 0.5px solid var(--ui-border);
+  /* The rim catches light at the top, less all round, as a lens does; two soft shadows under it. */
+  box-shadow: inset 0 1px 0.5px var(--ui-rim), inset 0 0 0 0.5px var(--ui-rim), inset 0 -8px 12px -10px var(--ui-rim), var(--ui-shadow-float);
+}
+/* The ink drawn natively under the page, where no backdrop filter sees it (services/nativeGlass.ts):
+   a denser fill, or a faint tint over the glass the canvas draws there. */
+/* The tool dock held and loose (ToolDock.tsx): it can be dragged now. */
+.glass-pill[data-loose] {
+  scale: 1.04;
+  transition: scale 0.15s ease-out;
+}
+html.canvas-behind .glass-pill {
+  background: var(--ui-glass-dense);
+}
+html.canvas-glass .glass-pill[data-glass] {
+  background: var(--ui-glass-tint);
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  box-shadow: var(--ui-shadow-float);
+}
+
+/* Menus, popovers and the pages panel: the theme's panel colour, opaque. They open from inside the
+   glass bars, where a second blur does nothing (a backdrop filter only sees up to the nearest one
+   above it): as glass, the handwriting under them showed sharp through their labels. */
+.glass-panel {
+  background: rgb(var(--ui-panel));
   border: 0.5px solid var(--ui-border);
   box-shadow: inset 0 0 0 1px var(--ui-rim), var(--ui-shadow-float);
 }
+
+/* A note in the library: its first page as a sheet lying on the desk. */
+.note-sheet {
+  box-shadow: 0 0 0 0.5px rgba(0, 0, 0, 0.14), 0 1px 2px rgba(0, 0, 0, 0.06), 0 6px 16px rgba(0, 0, 0, 0.07);
+  transition: box-shadow 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.group:hover > div > .note-sheet {
+  box-shadow: 0 0 0 0.5px rgba(0, 0, 0, 0.18), 0 2px 4px rgba(0, 0, 0, 0.08), 0 12px 28px rgba(0, 0, 0, 0.13);
+}
+.dark .note-sheet { box-shadow: 0 0 0 0.5px rgba(255, 255, 255, 0.12), 0 6px 16px rgba(0, 0, 0, 0.35); }
 
 /* The lasso's selection bar (SelectionBar.tsx): placed by transform only; it fades out at once
    when the view starts moving and back in, at its new place, once the view rests. */

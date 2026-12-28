@@ -1,6 +1,7 @@
 import { splitIntoPages } from '../editor/sheets';
 import { zLayers } from '../editor/zorder';
 import React, { useEffect, useRef, useState } from 'react';
+import { Switch } from './Switch';
 import { X, FileText, FileCode, Printer, Download, Save, Check, FolderDown, Share2, Sparkles, Loader2 } from 'lucide-react';
 import { NoteDocument } from '../types';
 import { AppSettings } from '../settings';
@@ -175,10 +176,10 @@ async function buildSvg(doc: NoteDocument): Promise<string> {
  * One export format. In the apps (exportOffersBoth): "Save to…" (a folder the user picks) and
  * "Share" (Drive, Mail, a chat…) side by side; in a browser the whole card saves.
  */
-const FormatCard: React.FC<{ icon: React.ReactNode; title: string; sub: string; tint: string; busy: boolean; onExport: (mode?: ExportMode) => void; children?: React.ReactNode }> = ({ icon, title, sub, tint, busy, onExport, children }) => {
+const FormatCard: React.FC<{ icon: React.ReactNode; title: string; sub: string; busy: boolean; onExport: (mode?: ExportMode) => void; children?: React.ReactNode }> = ({ icon, title, sub, busy, onExport, children }) => {
   const head = (
     <>
-      <div className={`p-2.5 rounded-xl mr-3 flex-shrink-0 ${tint}`}>{icon}</div>
+      <div className="p-2.5 rounded-xl mr-3 flex-shrink-0 bg-ui-raised text-gray-600 dark:text-gray-300">{icon}</div>
       <div className="min-w-0">
         <div className="font-semibold text-sm text-gray-900 dark:text-gray-100">{title}</div>
         <div className="text-xs text-gray-500">{sub}</div>
@@ -287,7 +288,6 @@ export const SelectionExportModal: React.FC<{
         <div className="p-5 space-y-2.5 flex-1 min-h-0 overflow-y-auto">
           <FormatCard
             icon={<Download className="w-5 h-5" />}
-            tint="bg-emerald-100 text-emerald-600 dark:bg-emerald-900/40"
             title="Vector SVG"
             sub={`${count} item${count === 1 ? '' : 's'}: ink, shapes, TikZ and math as vectors, text as text, pictures as they are`}
             busy={busy}
@@ -321,7 +321,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({ isOpen, onClose, docum
   if (!isOpen) return null;
 
   const b = baseName(doc);
-  const Format: React.FC<{ icon: React.ReactNode; title: string; sub: string; tint: string; onExport: (mode?: ExportMode) => void; children?: React.ReactNode }> = (props) => <FormatCard {...props} busy={busy} />;
+  const Format: React.FC<{ icon: React.ReactNode; title: string; sub: string; onExport: (mode?: ExportMode) => void; children?: React.ReactNode }> = (props) => <FormatCard {...props} busy={busy} />;
 
   const exportQwenLatex = (m?: ExportMode) => {
     if (!settings) return;
@@ -361,28 +361,26 @@ export const ExportModal: React.FC<ExportModalProps> = ({ isOpen, onClose, docum
           <SavedNote saved={saved} />
           <Format
             icon={<FileText className="w-5 h-5" />}
-            tint="bg-red-100 text-red-600 dark:bg-red-900/40"
             title="PDF"
             sub={canMakePdf() ? 'Vector PDF, every page at its own size and orientation' : 'Vector PDF through the system print dialog (Save as PDF / Save to Files)'}
             onExport={onPdf}
           />
-          <Format icon={<Download className="w-5 h-5" />} tint="bg-emerald-100 text-emerald-600 dark:bg-emerald-900/40" title="Vector SVG" sub="All pages, ink, TikZ diagrams and math" onExport={(m) => run(`${b}.svg`, () => buildSvg(doc), 'image/svg+xml', m)} />
-          <Format icon={<FileCode className="w-5 h-5" />} tint="bg-indigo-100 text-indigo-600 dark:bg-indigo-900/40" title="LaTeX (.tex)" sub="Compilable document: math, text, TikZ" onExport={(m) => run(`${b}.tex`, buildLatex(doc, includeInk), 'application/x-tex', m)}>
-            <label className="flex items-center gap-2 text-xs text-gray-600 dark:text-gray-400">
-              <input type="checkbox" checked={includeInk} onChange={(e) => setIncludeInk(e.target.checked)} />
+          <Format icon={<Download className="w-5 h-5" />} title="Vector SVG" sub="All pages, ink, TikZ diagrams and math" onExport={(m) => run(`${b}.svg`, () => buildSvg(doc), 'image/svg+xml', m)} />
+          <Format icon={<FileCode className="w-5 h-5" />} title="LaTeX (.tex)" sub="Compilable document: math, text, TikZ" onExport={(m) => run(`${b}.tex`, buildLatex(doc, includeInk), 'application/x-tex', m)}>
+            <label className="flex items-center justify-between gap-3 py-1 text-[13px] text-gray-600 dark:text-gray-400 cursor-pointer">
               Include remaining handwriting as TikZ drawings
+              <Switch checked={includeInk} onChange={setIncludeInk} />
             </label>
           </Format>
           {settings && (
             <Format
               icon={<Sparkles className="w-5 h-5" />}
-              tint="bg-violet-100 text-violet-600 dark:bg-violet-900/40"
               title="Whole Note / PDF → LaTeX via Qwen4 (.tex)"
               sub="Reads every page (PDFs, handwriting, text, math) with Qwen4 into one .tex document"
               onExport={exportQwenLatex}
             >
               {qwenProgress && (
-                <div className="flex items-center justify-between gap-2 text-xs rounded-xl bg-violet-50 dark:bg-violet-900/30 text-violet-800 dark:text-violet-200 px-3 py-2">
+                <div className="flex items-center justify-between gap-2 text-xs rounded-xl bg-ui-raised text-gray-700 dark:text-gray-200 px-3 py-2">
                   <div className="flex items-center gap-2 min-w-0">
                     <Loader2 className="w-3.5 h-3.5 animate-spin flex-shrink-0" />
                     <span className="truncate">
@@ -393,7 +391,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({ isOpen, onClose, docum
                   <button
                     type="button"
                     onClick={() => qwenAbortRef.current?.abort()}
-                    className="px-2 py-0.5 rounded-lg bg-white/80 dark:bg-ui-raised text-violet-700 dark:text-violet-200 font-semibold hover:bg-white flex-shrink-0"
+                    className="px-2 py-0.5 rounded-lg bg-ui-panel text-gray-800 dark:text-gray-100 font-semibold flex-shrink-0"
                   >
                     Cancel
                   </button>
@@ -401,8 +399,8 @@ export const ExportModal: React.FC<ExportModalProps> = ({ isOpen, onClose, docum
               )}
             </Format>
           )}
-          <Format icon={<FileText className="w-5 h-5" />} tint="bg-blue-100 text-blue-600 dark:bg-blue-900/40" title="Markdown (.md)" sub="Obsidian / GitHub compatible ($$ math, latex code blocks)" onExport={(m) => run(`${b}.md`, buildMarkdown(doc), 'text/markdown', m)} />
-          <Format icon={<Save className="w-5 h-5" />} tint="bg-gray-100 text-gray-700 dark:bg-gray-800 dark:text-gray-300" title="OpenNote file (.opennote)" sub="Full-fidelity note (ink with pressure, blocks) for backup or another device" onExport={(m) => run(`${b}.opennote`, async () => JSON.stringify({ ...doc, files: await filesForBackup([doc]) }), 'application/json', m)} />
+          <Format icon={<FileText className="w-5 h-5" />} title="Markdown (.md)" sub="Obsidian / GitHub compatible ($$ math, latex code blocks)" onExport={(m) => run(`${b}.md`, buildMarkdown(doc), 'text/markdown', m)} />
+          <Format icon={<Save className="w-5 h-5" />} title="OpenNote file (.opennote)" sub="Full-fidelity note (ink with pressure, blocks) for backup or another device" onExport={(m) => run(`${b}.opennote`, async () => JSON.stringify({ ...doc, files: await filesForBackup([doc]) }), 'application/json', m)} />
           {canMakePdf() && (
             <button disabled={busy} onClick={onPrint} className="w-full flex items-center p-3 rounded-2xl border border-gray-200 dark:border-gray-700 hover:border-blue-500 transition text-left disabled:opacity-50">
               <div className="p-2.5 rounded-xl mr-3 bg-gray-100 text-gray-600 dark:bg-gray-800"><Printer className="w-5 h-5" /></div>

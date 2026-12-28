@@ -12,10 +12,11 @@
 
 use crate::frame::{clamp_rgba, drawable_tf};
 pub use crate::frame::{FrameSpec, PagePlacement};
+use crate::glass::{Glass, GlassSpec};
 use crate::gpu::{device_descriptor, pc_device_backend};
 use crate::pages::{PageStats, PageStore};
 use crate::paper::Paper;
-use crate::scene::Transform;
+use crate::scene::{PageBox, Transform};
 use crate::telemetry::{FrameSample, FrameStats, StatsSummary};
 use crate::{Frame, GpuCanvas, GpuScene, PageDraw, Scene};
 use model::Stroke;
@@ -150,6 +151,11 @@ pub struct CanvasHost {
     /// Optional HUD overlay (laser, lasso, snap guides, reshaped stroke) drawn last.
     overlay_scene: Option<GpuScene>,
     frame: FrameSpec,
+    /// All its sheets' boxes together (surface px).
+    note_box: Option<PageBox>,
+    /// The page's bars drawn as glass over the frame (glass.rs), and what draws them.
+    glass: GlassSpec,
+    glass_gpu: Option<Glass>,
     pub dirty: bool,
     stats: Stats,
     pub telemetry: FrameStats,
@@ -338,6 +344,9 @@ impl CanvasHost {
                 drag_tf: None,
                 overlay_scene: None,
                 frame: FrameSpec::default(),
+                note_box: None,
+                glass: GlassSpec::default(),
+                glass_gpu: None,
                 dirty: false,
                 stats,
                 telemetry: FrameStats::default(),
@@ -381,6 +390,9 @@ impl CanvasHost {
                 drag_tf: None,
                 overlay_scene: None,
                 frame: FrameSpec::default(),
+                note_box: None,
+                glass: GlassSpec::default(),
+                glass_gpu: None,
                 dirty: true,
                 stats: Stats {
                     width: w,
@@ -482,6 +494,11 @@ impl CanvasHost {
         self.pages.set_budget(bytes);
     }
 
+    /// The GPU memory decoded picture textures may take (bytes), clamped to device limits.
+    pub fn set_picture_budget(&mut self, bytes: u64) {
+        self.canvas.set_picture_budget(bytes);
+    }
+
     /// Scene ids near the view the last frame, and those of them not here (in view first).
     pub fn near(&self) -> &[String] {
         self.pages.near()
@@ -541,6 +558,19 @@ impl CanvasHost {
     pub fn set_frame(&mut self, frame: FrameSpec) {
         if frame != self.frame {
             self.pages.set_frame(&frame);
+            // The page's surface, as its sheets' boxes cover it: what sticks out of it (a wide
+            // formula, ink over the edge) is cut there, as the page's own drawing is.
+            self.note_box = frame
+                .pages
+                .iter()
+                .filter_map(|p| Some((p.bx?, p.at.unwrap_or([0.0; 2]))))
+                .map(|([x0, y0, x1, y1], [ax, ay])| PageBox {
+                    x0: (x0 + ax) as f32,
+                    y0: (y0 + ay) as f32,
+                    x1: (x1 + ax) as f32,
+                    y1: (y1 + ay) as f32,
+                })
+                .reduce(PageBox::union);
             self.frame = frame;
             self.dirty = true;
         }
@@ -630,6 +660,23 @@ impl CanvasHost {
     /// Sets or clears the HUD vector overlay scene drawn on top of all pages.
     pub fn set_overlay(&mut self, scene: Option<&Scene>) {
         if Self::upload_or_update(&self.canvas, &mut self.overlay_scene, scene) {
+            self.dirty = true;
+        }
+    }
+
+    /// Whether the bars are drawn as glass: not on GLES, whose GPUs (Malis before Valhall) have
+    /// none to spare for a second full-screen pass while the page scrolls.
+    pub fn draws_glass(&self) -> bool {
+        self.backend != wgpu::Backend::Gl
+    }
+
+    /// The page's bars, drawn as glass over everything (empty: none).
+    pub fn set_glass(&mut self, spec: &GlassSpec) {
+        if self.glass != *spec {
+            self.glass = spec.clone();
+            if spec.bars.is_empty() {
+                self.glass_gpu = None;
+            }
             self.dirty = true;
         }
     }
@@ -789,6 +836,7 @@ impl CanvasHost {
                         scene: under,
                         tf,
                         paper: None,
+                        clip: None,
                     });
                 }
             }
@@ -822,13 +870,27 @@ impl CanvasHost {
                 }
             }
             match store.gpu(&p.page) {
-                Some(scene) => Some(PageDraw { scene, tf, paper }),
+                Some(scene) => Some(PageDraw {
+                    scene,
+                    tf,
+                    paper,
+                    clip: self.note_box.filter(|_| p.bx.is_some()).map(|b| {
+                        let [ax, ay] = p.at.unwrap_or([0.0; 2]).map(|v| v as f32);
+                        PageBox {
+                            x0: b.x0 - ax,
+                            y0: b.y0 - ay,
+                            x1: b.x1 - ax,
+                            y1: b.y1 - ay,
+                        }
+                    }),
+                }),
                 // A sheet's paper is drawn even though its ink is a scene placed apart (or
                 // not here yet: the page sends it).
                 None => paper.map(|_| PageDraw {
                     scene: empty,
                     tf,
                     paper,
+                    clip: None,
                 }),
             }
         }));
@@ -841,6 +903,7 @@ impl CanvasHost {
                     scene: drag_sc,
                     tf: dtf,
                     paper: None,
+                    clip: None,
                 });
             }
         }
@@ -850,6 +913,7 @@ impl CanvasHost {
                     scene: over,
                     tf: stf,
                     paper: None,
+                    clip: None,
                 });
             }
         }
@@ -860,6 +924,12 @@ impl CanvasHost {
             clear: self.frame.clear.map(clamp_rgba),
             pages,
         };
+        let glass = (!self.glass.bars.is_empty() && self.draws_glass()).then(|| {
+            let gpu = self
+                .glass_gpu
+                .get_or_insert_with(|| Glass::new(&self.canvas.device, self.canvas.format()));
+            (gpu, &self.glass)
+        });
         let drawn = match &mut self.target {
             Target::Surface {
                 surface,
@@ -900,7 +970,7 @@ impl CanvasHost {
                 };
                 let view = st.texture.create_view(&Default::default());
                 let (tw, th) = (st.texture.width(), st.texture.height());
-                let drawn = self.canvas.draw_frame(&view, tw, th, &frame);
+                let drawn = draw_with_glass(&mut self.canvas, glass, &view, tw, th, &frame);
                 // Suboptimal (Android's pre-rotation, a size not told yet) is configured again
                 // once; a surface that stays suboptimal is drawn as it is: reconfiguring the
                 // swapchain on every frame of a gesture is what a Mali Vulkan driver crashed on.
@@ -916,7 +986,7 @@ impl CanvasHost {
             Target::Offscreen { texture } => {
                 let view = texture.create_view(&Default::default());
                 let (tw, th) = (texture.width(), texture.height());
-                self.canvas.draw_frame(&view, tw, th, &frame)
+                draw_with_glass(&mut self.canvas, glass, &view, tw, th, &frame)
             }
         };
         if self.paced {
@@ -1024,6 +1094,24 @@ impl CanvasHost {
     }
 }
 
+/// `frame` onto `view`; with bars, through the glass's own picture of it (glass.rs).
+fn draw_with_glass(
+    canvas: &mut GpuCanvas,
+    glass: Option<(&mut Glass, &GlassSpec)>,
+    view: &wgpu::TextureView,
+    w: u32,
+    h: u32,
+    frame: &Frame,
+) -> bool {
+    let Some((gpu, spec)) = glass else {
+        return canvas.draw_frame(view, w, h, frame);
+    };
+    let under = gpu.frame(&canvas.device, w, h);
+    let drawn = canvas.draw_frame(&under, w, h, frame);
+    gpu.draw(&canvas.device, &canvas.queue, view, spec);
+    drawn
+}
+
 /// Draws a capsule through the coverage pass and a sheet's paper offscreen and reads them back:
 /// None when both came out, else what did not.
 fn self_test(canvas: &mut GpuCanvas, empty: &GpuScene) -> Option<String> {
@@ -1034,10 +1122,12 @@ fn self_test(canvas: &mut GpuCanvas, empty: &GpuScene) -> Option<String> {
             [56.0, 20.0, 6.0],
             [0.0, 0.0, 0.0, 1.0],
         )],
+        far: Vec::new(),
         flat: Vec::new(),
         ops: vec![Op::See {
             first: 0,
             count: 1,
+            far: (0, 0),
             col: [0.0, 0.0, 0.0, 1.0],
             bx: PageBox {
                 x0: 0.0,
@@ -1070,11 +1160,13 @@ fn self_test(canvas: &mut GpuCanvas, empty: &GpuScene) -> Option<String> {
                 scene: empty,
                 tf: Transform::scale(1.0, 0.0, 40.0),
                 paper: Some(paper),
+                clip: None,
             },
             PageDraw {
                 scene: &gs,
                 tf: Transform::scale(1.0, 0.0, 0.0),
                 paper: None,
+                clip: None,
             },
         ],
     };

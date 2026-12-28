@@ -277,6 +277,10 @@ public class MainActivity extends BridgeActivity {
             }
             return super.dispatchTouchEvent(ev);
         }
+        // Every sample as it comes: Android otherwise keeps a gesture's samples for the next frame.
+        if (rustCanvasSurface != null && ev.getActionMasked() == MotionEvent.ACTION_DOWN) {
+            getWindow().getDecorView().requestUnbufferedDispatch(ev);
+        }
         OpenNoteRustPlugin.onPen(ev, getBridge() != null ? getBridge().getWebView() : null);
         OpenNoteInkPlugin.onTouch(ev);
         // Fingers to the Rust camera (native canvas only), after the stylus is known.

@@ -4,6 +4,9 @@ type Corner = 'top-right' | 'bottom-right' | 'bottom-left' | 'top-left';
 
 const CORNER_KEY = 'opennote_fps_overlay_corner';
 
+/** The page's frame rate. Nothing on it moves by itself: its dot once pulsed, and Android then drew
+ *  the whole web view again every frame, at rest too (~17 ms each on a Galaxy Tab A8), the touches
+ *  waiting for it. */
 export const FpsOverlay: React.FC = React.memo(() => {
   const [fps, setFps] = useState<number>(0);
   const [ms, setMs] = useState<number>(0);
@@ -28,7 +31,7 @@ export const FpsOverlay: React.FC = React.memo(() => {
     const tick = (now: number) => {
       frames++;
       const elapsed = now - lastUpdate;
-      if (elapsed >= 250) {
+      if (elapsed >= 500) {
         const calculatedFps = (frames * 1000) / elapsed;
         const frameTimeMs = elapsed / frames;
         setFps(Math.round(calculatedFps * 10) / 10);
@@ -78,10 +81,10 @@ export const FpsOverlay: React.FC = React.memo(() => {
       data-no-pan
       data-viewport-hole
       onClick={cycleCorner}
-      className={`fixed z-50 flex items-center justify-center gap-1.5 w-[9.5rem] px-2.5 py-1 rounded-full bg-black/80 text-white backdrop-blur shadow-lg border border-white/20 font-mono text-[11px] font-semibold tabular-nums cursor-pointer select-none active:scale-95 transition-transform ${cornerClasses[corner]}`}
+      className={`fixed z-50 flex items-center justify-center gap-1.5 w-[9.5rem] px-2.5 py-1 rounded-full bg-black/80 text-white shadow-lg border border-white/20 font-mono text-[11px] font-semibold tabular-nums cursor-pointer select-none active:scale-95 transition-transform ${cornerClasses[corner]}`}
       title="Frame rate (tap to move corner)"
     >
-      <span className={`w-2 h-2 rounded-full ${statusDot} animate-pulse`} />
+      <span className={`w-2 h-2 rounded-full ${statusDot}`} />
       <span>{fps.toFixed(0)} FPS</span>
       <span className="text-[9px] text-white/60">({ms.toFixed(1)} ms)</span>
     </div>

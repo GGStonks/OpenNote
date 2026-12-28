@@ -57,11 +57,11 @@ export const CommandPalette: React.FC<CommandPaletteProps> = (p) => {
     { id: 'toggle-theme', title: p.isDarkTheme ? 'Switch to Light Theme' : 'Switch to Dark Theme', category: 'Paper', icon: p.isDarkTheme ? <Sun className="w-4 h-4" strokeWidth={1.75} /> : <Moon className="w-4 h-4" strokeWidth={1.75} />, action: () => { p.onToggleTheme(); p.onClose(); } },
 
     // Actions
-    { id: 'action-mirror', title: 'Cast Note to PC (Rust Mirror)', category: 'Actions', icon: <Monitor className="w-4 h-4" strokeWidth={1.75} />, action: () => { p.onOpenMirror(); p.onClose(); } },
+    { id: 'action-mirror', title: 'Cast note to PC (Rust Mirror)', category: 'Actions', icon: <Monitor className="w-4 h-4" strokeWidth={1.75} />, action: () => { p.onOpenMirror(); p.onClose(); } },
     { id: 'action-export-pdf', title: 'Export Note as PDF', category: 'Actions', icon: <FileDown className="w-4 h-4" strokeWidth={1.75} />, shortcut: '⌘E', action: () => { p.onExportPdf(); p.onClose(); } },
-    { id: 'action-ai', title: 'AI Transcribe Page → LaTeX / TikZ', category: 'Actions', icon: <Sparkles className="w-4 h-4 text-blue-500" strokeWidth={1.75} />, action: () => { p.onConvertAi(); p.onClose(); } },
-    { id: 'action-insert-latex', title: 'Insert LaTeX / TikZ Block', category: 'Actions', icon: <Sigma className="w-4 h-4" strokeWidth={1.75} />, action: () => { p.onInsertLatex(); p.onClose(); } },
-    { id: 'action-insert-img', title: 'Insert Image', category: 'Actions', icon: <Image className="w-4 h-4" strokeWidth={1.75} />, action: () => { p.onInsertImage(); p.onClose(); } },
+    { id: 'action-ai', title: 'AI Transcribe page → LaTeX / TikZ', category: 'Actions', icon: <Sparkles className="w-4 h-4 text-blue-500" strokeWidth={1.75} />, action: () => { p.onConvertAi(); p.onClose(); } },
+    { id: 'action-insert-latex', title: 'Insert LaTeX / TikZ block', category: 'Actions', icon: <Sigma className="w-4 h-4" strokeWidth={1.75} />, action: () => { p.onInsertLatex(); p.onClose(); } },
+    { id: 'action-insert-img', title: 'Insert image', category: 'Actions', icon: <Image className="w-4 h-4" strokeWidth={1.75} />, action: () => { p.onInsertImage(); p.onClose(); } },
   ];
 
   const filtered = commands.filter((cmd) => {

@@ -37,7 +37,7 @@ const Floating: React.FC<{ anchor: DOMRect; width: number; children: React.React
     <OnScreen
       data-no-pan
       data-text-format
-      className="fixed z-[200] glass-pill text-gray-900 dark:text-gray-100 rounded-2xl shadow-2xl p-2 max-h-[calc(100dvh-16px)] overflow-y-auto no-scrollbar pop-enter"
+      className="fixed z-[200] glass-panel text-gray-900 dark:text-gray-100 rounded-2xl shadow-2xl p-2 max-h-[calc(100dvh-16px)] overflow-y-auto no-scrollbar pop-enter"
       style={{ left, top: Math.min(anchor.bottom + 6, window.innerHeight - 60), width }}
       onPointerDown={(e) => {
         e.preventDefault();
@@ -188,7 +188,7 @@ export const TextFormatBar: React.FC<{ block: TextBlock; onChange: (patch: Parti
         <Floating anchor={open.at} width={240}>
           {groups.map((g) => (
             <div key={g}>
-              <div className="px-3 pt-2 pb-1 text-[11px] uppercase tracking-wide text-white/50">{g}</div>
+              <div className="px-3 pt-2 pb-1 text-[13px] font-semibold text-gray-500 dark:text-gray-400">{g}</div>
               {TEXT_FONTS.filter((f) => f.group === g).map((f) => (
                 <button
                   key={f.id}
@@ -254,7 +254,7 @@ export const TextFormatBar: React.FC<{ block: TextBlock; onChange: (patch: Parti
       </button>
       {open?.what === 'box' && (
         <Floating anchor={open.at} width={260}>
-          <div className="px-2 pt-1 pb-1 text-[11px] uppercase tracking-wide text-white/50">Box colour</div>
+          <div className="px-2 pt-1 pb-1 text-[13px] font-semibold text-gray-500 dark:text-gray-400">Box colour</div>
           <div className="grid grid-cols-5 gap-1.5 px-1.5 pb-2">
             {BOX_COLORS.map((c) => (
               <button
@@ -271,9 +271,9 @@ export const TextFormatBar: React.FC<{ block: TextBlock; onChange: (patch: Parti
           <div className="px-1.5 pb-1">
             <Spectrum value={block.background ?? '#FFF4B8'} onChange={(c) => setBox(c)} pointerOnly />
           </div>
-          <div className="px-2 pt-2 flex items-center justify-between text-[11px] uppercase tracking-wide text-white/50">
+          <div className="px-2 pt-2 flex items-center justify-between text-[13px] font-semibold text-gray-500 dark:text-gray-400">
             <span>Corner rounding</span>
-            <span className="tabular-nums normal-case text-white/80 text-xs">{Math.round(block.radius ?? 0)} px</span>
+            <span className="tabular-nums font-normal">{Math.round(block.radius ?? 0)} px</span>
           </div>
           <DragSlider value={Math.min(MAX_RADIUS, block.radius ?? 0)} max={MAX_RADIUS} onChange={(v) => onChange({ radius: v || undefined })} />
         </Floating>

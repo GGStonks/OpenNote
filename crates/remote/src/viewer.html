@@ -335,7 +335,7 @@
     const f32 = () => { const x = v.getFloat32(o, true); o += 4; return x; };
     const f64 = () => { const x = v.getFloat64(o, true); o += 8; return x; };
     const rgba = () => [f32(), f32(), f32(), f32()];
-    if (u32() !== 0x44434E4F || u32() !== 1) return null;
+    if (u32() !== 0x44434E4F || u32() !== 2) return null;
     const d = { w: f32(), h: f32(), viewPx: f32(), clear: rgba(), pages: [] };
     const n = u32();
     for (let i = 0; i < n; i++) {
@@ -356,7 +356,13 @@
       pg.flat = flat;
       const no = u32();
       for (let j = 0; j < no; j++) {
-        const kind = u8(), col = rgba(), first = u32(), count = u32();
+        const kind = u8();
+        if (kind === 3) { // a picture: its key, box, the file's part in it, turn (degrees), opacity
+          const lo = u32(), hi = u32();
+          pg.ops.push({ kind, key: hi.toString(16) + lo.toString(16).padStart(8, '0'), quad: rgba(), uv: rgba(), rot: f32(), alpha: f32() });
+          continue;
+        }
+        const col = rgba(), first = u32(), count = u32();
         if (kind === 1) {
           const mode = u8(), boxFirst = u32(), hatchFirst = u32(), hatchCount = u32();
           void boxFirst;
@@ -377,6 +383,11 @@
         }
         for (let j = 0; j < nf; j++) {
           x0 = Math.min(x0, flat[j * 2]); y0 = Math.min(y0, flat[j * 2 + 1]); x1 = Math.max(x1, flat[j * 2]); y1 = Math.max(y1, flat[j * 2 + 1]);
+        }
+        for (const op of pg.ops) if (op.kind === 3) {
+          const [x, y, w, h] = op.quad, a = (op.rot * Math.PI) / 180, cs = Math.abs(Math.cos(a)), sn = Math.abs(Math.sin(a));
+          const ex = (w * cs + h * sn) / 2, ey = (w * sn + h * cs) / 2;
+          x0 = Math.min(x0, x + w / 2 - ex); y0 = Math.min(y0, y + h / 2 - ey); x1 = Math.max(x1, x + w / 2 + ex); y1 = Math.max(y1, y + h / 2 + ey);
         }
         pg.box = x1 > x0 ? [x0 - 2, y0 - 2, x1 + 2, y1 + 2] : null;
       }
@@ -442,6 +453,8 @@
 
     ws.binaryType = 'arraybuffer';
 
+    let heard = false, opened = false;
+    const sock = ws;
     ws.onopen = () => {
       // Send 0x01 Handshake
       const hash = hashPin(currentPin);
@@ -457,12 +470,14 @@
       u8.set(hash, 16);
       ws.send(buf);
 
-      statusLabel.textContent = 'Live (Vector)';
+      opened = true;
+      statusLabel.textContent = 'Live';
       statusDot.className = 'dot live';
     };
 
     ws.onmessage = (ev) => {
       packetsCount++;
+      heard = true;
       if (!(ev.data instanceof ArrayBuffer)) return;
       const view = new DataView(ev.data);
       if (view.byteLength < 8) return;
@@ -491,7 +506,9 @@
           const count = view.getUint16(21, true);
           let stroke = live.get(strokeId);
           if (!stroke || stroke.done) {
-            stroke = { width: baseWidth, points: [], done: false };
+            const c = view.getUint32(13, true); // 0xRRGGBBAA
+            const color = `rgba(${c >>> 24},${(c >>> 16) & 255},${(c >>> 8) & 255},${(c & 255) / 255})`;
+            stroke = { width: baseWidth, color, points: [], done: false };
             live.set(strokeId, stroke);
           }
           let off = 23;
@@ -527,24 +544,26 @@
     };
 
     ws.onclose = () => {
-      statusLabel.textContent = 'Disconnected';
+      if (sock !== ws) return;
       statusDot.className = 'dot';
-      setTimeout(() => connect(currentPin), 2000);
+      live.clear();
+      dirty = true;
+      // Let in, then shut out before anything was sent: the PIN is not this cast's.
+      if (opened && !heard) {
+        statusLabel.textContent = 'Wrong PIN';
+        askPin();
+        return;
+      }
+      statusLabel.textContent = 'Reconnecting…';
+      setTimeout(() => connect(currentPin), 1000);
     };
 
-    ws.onerror = () => {
-      statusLabel.textContent = 'Error';
-      statusDot.className = 'dot';
-    };
   }
 
-  // URL PIN inspection or prompt
-  const urlParams = new URLSearchParams(window.location.search);
-  const pinFromUrl = urlParams.get('pin');
-  if (pinFromUrl) {
-    connect(pinFromUrl);
-  } else {
+  function askPin() {
     pinModal.style.display = 'flex';
+    pinInput.value = '';
+    pinInput.focus();
     pinSubmit.onclick = () => {
       const val = pinInput.value.trim();
       if (val) {
@@ -555,6 +574,33 @@
     pinInput.onkeydown = (e) => {
       if (e.key === 'Enter') pinSubmit.click();
     };
+  }
+
+  // URL PIN inspection or prompt
+  const urlParams = new URLSearchParams(window.location.search);
+  const pinFromUrl = urlParams.get('pin');
+  if (pinFromUrl) {
+    connect(pinFromUrl);
+  } else {
+    askPin();
+  }
+
+  // The note's pictures (PDF pages, text, formulas, images), each asked of the device once, and
+  // again only where a larger one is needed (text the device draws). One being loaded holds up its
+  // page's new bitmap, the old one staying up; one that cannot be had is left out.
+  const pics = new Map();
+  function picture(key, need) {
+    const want = Math.min(4096, 2 ** Math.ceil(Math.log2(Math.max(64, need))));
+    let p = pics.get(key);
+    if (!p) pics.set(key, (p = { img: null, asked: 0, busy: false, tries: 0, at: 0 }));
+    if (!p.busy && p.tries < 4 && (!p.img || (want > p.asked && p.img.naturalWidth >= p.asked)) && performance.now() >= p.at) {
+      p.busy = true;
+      const img = new Image();
+      img.onload = () => img.decode().catch(() => undefined).then(() => { p.img = img; p.asked = want; p.busy = false; p.tries = 0; });
+      img.onerror = () => { p.busy = false; p.tries++; p.at = performance.now() + 500 * p.tries; };
+      img.src = `/pic/${key}?w=${want}&pin=${encodeURIComponent(currentPin)}`;
+    }
+    return p.img && !p.busy ? p.img : p.tries >= 4 ? p.img ?? false : null;
   }
 
   // The paper's pattern (crates/canvas shaders.wgsl fs_paper), in page px.
@@ -643,7 +689,24 @@
       }
       const op = pg.ops[j.op];
       if (!op) return true;
-      if (op.kind === 0) {
+      if (op.kind === 3) {
+        const [x, y, w, h] = op.quad, [u0, v0, u1, v1] = op.uv;
+        const du = Math.abs(u1 - u0), dv = Math.abs(v1 - v0);
+        const img = picture(op.key, (w * j.scale) / (du || 1));
+        if (img === null) return false;
+        if (img && img.naturalWidth && du && dv) {
+          g.save();
+          g.setTransform(...j.tf);
+          g.globalAlpha = op.alpha;
+          g.imageSmoothingQuality = 'high';
+          g.translate(x + w / 2, y + h / 2);
+          g.rotate((op.rot * Math.PI) / 180);
+          g.scale(u1 < u0 ? -1 : 1, v1 < v0 ? -1 : 1);
+          g.drawImage(img, Math.min(u0, u1) * img.naturalWidth, Math.min(v0, v1) * img.naturalHeight, du * img.naturalWidth, dv * img.naturalHeight, -w / 2, -h / 2, w, h);
+          g.restore();
+          g.setTransform(...j.tf);
+        }
+      } else if (op.kind === 0) {
         const see = op.col[3] < 0.999;
         if (see && !j.layer) {
           j.layer = document.createElement('canvas');
@@ -721,6 +784,9 @@
     // The pages that went: their textures too.
     for (const old of slots.values()) if (old.bitmap) gl.deleteTexture(old.bitmap.tex);
     doc = next;
+    const used = new Set();
+    for (const pg of doc.pages) for (const op of pg.ops) if (op.kind === 3) used.add(op.key);
+    for (const key of pics.keys()) if (!used.has(key)) pics.delete(key);
   }
 
   // The scale a page is drawn at (viewer px per page px) and the part of it (page px): all of it,
@@ -840,13 +906,13 @@
     ctx.rect(ox, oy, doc.w * s, doc.h * s);
     ctx.clip();
     ctx.setTransform(s * vp, 0, 0, s * vp, ox, oy);
-    ctx.strokeStyle = '#111827';
     ctx.lineCap = 'round';
     ctx.lineJoin = 'round';
     for (const st of live.values()) {
       const p = st.points;
       if (p.length < 4) continue;
-      ctx.lineWidth = Math.max(1, st.width * cam.k / vp / 2);
+      ctx.strokeStyle = st.color;
+      ctx.lineWidth = Math.max(1, st.width * cam.k / vp);
       ctx.beginPath();
       ctx.moveTo(p[0], p[1]);
       for (let i = 2; i < p.length; i += 2) ctx.lineTo(p[i], p[i + 1]);

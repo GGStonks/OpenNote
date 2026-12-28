@@ -80,7 +80,7 @@ const LiveThumb: React.FC<{ surface: NotePage; box: SheetBox; root: Element | nu
   );
 };
 
-const BAR_BTN = 'min-w-[36px] min-h-[36px] h-9 w-9 flex items-center justify-center rounded-xl transition active:scale-90 disabled:opacity-30 disabled:active:scale-100 hover:bg-black/5 dark:hover:bg-white/10';
+const BAR_BTN = 'flex-1 min-w-0 h-10 flex items-center justify-center rounded-xl transition active:scale-90 disabled:opacity-30 disabled:active:scale-100 hover:bg-black/5 dark:hover:bg-white/10';
 
 export const PageManager: React.FC<PageManagerProps> = (p) => {
   const { doc, layout, selected, setSelected } = p;
@@ -231,8 +231,8 @@ export const PageManager: React.FC<PageManagerProps> = (p) => {
   const dragLabel = drag ? (drag.ids.size > 1 ? `${drag.ids.size} pages` : `Page ${pages.findIndex((pg) => drag.ids.has(pg.id)) + 1}`) : '';
 
   const containerClasses = isMobile
-    ? 'fixed bottom-0 left-0 right-0 max-h-[72vh] glass-pill rounded-t-3xl shadow-2xl z-50 flex flex-col pop-enter border-t border-gray-200/80 dark:border-white/10 text-gray-900 dark:text-gray-100'
-    : 'h-[calc(100%-24px)] my-3 ml-3 w-64 glass-pill rounded-3xl flex flex-col shadow-2xl select-none text-gray-900 dark:text-gray-100 border border-gray-200/80 dark:border-white/10';
+    ? 'fixed bottom-0 left-0 right-0 max-h-[72vh] glass-panel rounded-t-3xl shadow-2xl z-50 flex flex-col pop-enter border-t border-gray-200/80 dark:border-white/10 text-gray-900 dark:text-gray-100'
+    : 'h-[calc(100%-24px)] my-3 ml-3 w-64 glass-panel rounded-3xl flex flex-col select-none text-gray-900 dark:text-gray-100';
 
   return (
     <aside data-cutout-clear className={containerClasses} data-no-pan>
@@ -375,7 +375,7 @@ export const PageManager: React.FC<PageManagerProps> = (p) => {
             isMobile ? 'col-span-2' : 'w-full'
           }`}
         >
-          <Plus className="w-4 h-4" strokeWidth={1.75} /> Add Page
+          <Plus className="w-4 h-4" strokeWidth={1.75} /> Add page
         </button>
       </div>
 
@@ -396,7 +396,7 @@ export const PageManager: React.FC<PageManagerProps> = (p) => {
             onClick={() => p.onSetup(selected, 'reset')}
             className="mt-3 w-full text-xs font-semibold py-2 rounded-xl border border-gray-200 dark:border-white/10 hover:bg-black/5 dark:hover:bg-white/5 disabled:opacity-40 transition"
           >
-            Reset to Note Paper
+            Reset to the note's paper
           </button>
         </div>
       )}

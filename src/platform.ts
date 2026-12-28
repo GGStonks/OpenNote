@@ -38,6 +38,8 @@ declare global {
       nativeCanvas?: boolean;
       /** N5: the shell hands two-finger touches to the Rust camera and pushes it to the page (ADR-006). */
       nativeViewport?: boolean;
+      /** Settings > Apple Pencil: a hovering Pencil shows what it will draw (PencilTools.tsx). */
+      pencilHover?: boolean;
     };
     webkit?: { messageHandlers?: { opennote?: IosBridge } };
   }
@@ -452,6 +454,16 @@ export async function setLaunchTheme(id: string, background: string, dark: boole
   }
 }
 
+/** Keeps the device's screen on (while casting: a locked device stops serving the PC). */
+export async function keepAwake(on: boolean): Promise<void> {
+  const kind = platformKind();
+  if (kind === 'ios') await window.webkit!.messageHandlers!.opennote!.postMessage({ cmd: 'keepAwake', on });
+  else if (kind === 'capacitor') {
+    const { registerPlugin } = await import('@capacitor/core');
+    await registerPlugin<{ keepAwake(o: { on: boolean }): Promise<void> }>('OpenNoteLaunch').keepAwake({ on });
+  }
+}
+
 /** iOS shell: the page measured under 50 fps with the cap lifted; 'auto' keeps it from the next start. */
 export async function pageUnlockFailed(): Promise<void> {
   if (platformKind() !== 'ios') return;
@@ -460,8 +472,8 @@ export async function pageUnlockFailed(): Promise<void> {
 }
 
 /**
- * Short haptic tick (snap feedback of the smart pen, as in PDEDraw). iOS: UIImpactFeedbackGenerator
- * through the native shell; Android/other: the Vibration API where available. Never awaited.
+ * Short haptic tick (snap feedback of the smart pen, as in PDEDraw). iOS: felt in an Apple Pencil Pro
+ * (UICanvasFeedbackGenerator), through the native shell; Android/other: the Vibration API where available. Never awaited.
  */
 export function haptic(style: 'snap' | 'light' | 'success' = 'snap'): void {
   try {

@@ -223,6 +223,8 @@ pub fn call(method: &str, meta: &str, data: &[u8]) -> Result<(String, Vec<u8>), 
         "mirrorStart" => remote_service::mirror_start(meta),
         "mirrorStop" => remote_service::mirror_stop(meta),
         "mirrorStatus" => remote_service::mirror_status(meta),
+        "canvasGlass" => canvas_service::canvas_glass(meta),
+        "mirrorWake" => remote_service::mirror_wake(meta),
         "mirrorLaser" => remote_service::mirror_laser(meta),
         "shellErase" => eraser::shell_erase(meta),
         "mirrorClean" => remote_service::mirror_clean(meta),
@@ -1192,10 +1194,13 @@ pub extern "C" fn opennote_rs_alloc(len: usize) -> *mut u8 {
 pub struct LiveHandle {
     live: live::Live,
     out: Vec<f64>,
+    /// For the cast's viewers: this stroke's number and the pen's colour (0xRRGGBBAA) and width.
+    cast: (u32, u32, f32),
 }
 
 /// A session for the stroke `r` announced. `params` (13): left, top, w, rw, h, rh, offset, start,
-/// ox, oy, k, width, variable (0 / 1). Null on a bad call.
+/// ox, oy, k, width, variable (0 / 1); then, for the cast's viewers, the pen's colour (17: red,
+/// green, blue 0..255, alpha 0..1; without it a dark ink). Null on a bad call.
 ///
 /// # Safety
 /// `params` must be valid for `n` f64.
@@ -1220,9 +1225,15 @@ pub unsafe extern "C" fn opennote_live_new(params: *const f64, n: usize) -> *mut
         width: v[11],
         variable: v[12] != 0.0,
     };
+    static STROKES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+    let color = match v.get(13..17) {
+        Some(c) => u32::from_be_bytes([c[0] as u8, c[1] as u8, c[2] as u8, (c[3] * 255.0).round() as u8]),
+        None => 0x1118_27FF,
+    };
     Box::into_raw(Box::new(LiveHandle {
         live: live::Live::new(p),
         out: Vec::new(),
+        cast: (STROKES.fetch_add(1, std::sync::atomic::Ordering::Relaxed), color, p.width as f32),
     }))
 }
 
@@ -1239,13 +1250,15 @@ pub unsafe extern "C" fn opennote_live_add(
     t: f64,
 ) -> bool {
     let Some(h) = h.as_mut() else { return false };
+    let (id, color, width) = h.cast;
     remote_service::broadcast_live_point(
-        1,
+        id,
         x as f32,
         y as f32,
         force as f32,
         (t * 1000.0) as f32,
-        3.0,
+        width,
+        color,
     );
     catch_unwind(AssertUnwindSafe(|| h.live.add(x, y, force, t))).is_ok()
 }
@@ -1264,7 +1277,7 @@ pub unsafe extern "C" fn opennote_live_update(
     let Some(h) = h.as_mut() else {
         return std::ptr::null();
     };
-    let LiveHandle { live, out } = h;
+    let LiveHandle { live, out, .. } = h;
     match catch_unwind(AssertUnwindSafe(|| live.update(out))) {
         Ok(f) => {
             *fresh = f;
@@ -1299,7 +1312,7 @@ pub unsafe extern "C" fn opennote_live_finished(
     let Ok(ps) = serde_json::from_value::<PenStyle>(Value::String(name)) else {
         return std::ptr::null();
     };
-    let LiveHandle { live, out } = h;
+    let LiveHandle { live, out, .. } = h;
     match catch_unwind(AssertUnwindSafe(|| live.finished(ps, width))) {
         Ok(line) if !line.is_empty() && width.is_finite() => {
             out.clear();
@@ -1317,8 +1330,8 @@ pub unsafe extern "C" fn opennote_live_finished(
 #[no_mangle]
 pub unsafe extern "C" fn opennote_live_free(h: *mut LiveHandle) {
     if !h.is_null() {
-        remote_service::broadcast_stroke_commit(1, "page", 0, [0.0, 0.0, 0.0, 0.0]);
-        drop(Box::from_raw(h));
+        let h = Box::from_raw(h);
+        remote_service::broadcast_stroke_commit(h.cast.0, "page", 0, [0.0, 0.0, 0.0, 0.0]);
     }
 }
 
@@ -1990,8 +2003,8 @@ mod android {
         }
     }
 
-    /// The fingers of one MotionEvent, historical samples first: `n` x [id, phase, x, y, t]
-    /// (WebView CSS px, `t` seconds of CLOCK_MONOTONIC: getEventTime / 1000). UI thread.
+    /// The fingers of one MotionEvent, historical samples first: `n` x [id, phase, x, y, t,
+    /// radius] (WebView CSS px, `t` seconds of CLOCK_MONOTONIC: getEventTime / 1000). UI thread.
     #[no_mangle]
     pub extern "system" fn Java_com_opennote_app_OpenNoteRustPlugin_viewportTouches<'l>(
         env: JNIEnv<'l>,
@@ -1999,8 +2012,8 @@ mod android {
         samples: JDoubleArray<'l>,
         n: jni::sys::jint,
     ) -> jni::sys::jint {
-        let len = (n.max(0) as usize) * 5;
-        let mut buf = [0f64; 5 * 64];
+        let len = (n.max(0) as usize) * 6;
+        let mut buf = [0f64; 6 * 64];
         if len == 0 || len > buf.len() {
             return 0;
         }

@@ -8,9 +8,10 @@ import { cameraFeed, onRustGesture, rustViewportCamera, rustViewportLayout, rust
 import { frameRate } from '../services/frameRate';
 import {
   FIT_MARGIN, MAX_ZOOM, MIN_ZOOM, MOMENTUM_MIN_SPEED, MOMENTUM_STOP_SPEED, PINCH_START, PULL_EDGE, PULL_RESISTANCE, PULL_THRESHOLD,
-  RELEASE_RECENT_MS, TAP_MAX_MS, TAP_SLOP, VELOCITY_WINDOW_MS, clampZoom, fitWidthZoom as fitZoomFor, momentumStep, pinchZoom, releaseVelocity,
+  BROAD_RADIUS, PALM_RADIUS, RELEASE_RECENT_MS, TAP_MAX_MS, TAP_SLOP, VELOCITY_WINDOW_MS, clampZoom, fitWidthZoom as fitZoomFor, momentumStep, pinchZoom, releaseVelocity,
   shouldRebase, snapsToFit, subPixel,
 } from './viewportMath';
+import { BARS_MOVED } from '../services/nativeGlass';
 
 export { FIT_MARGIN, MAX_ZOOM, MIN_ZOOM, PULL_THRESHOLD };
 
@@ -572,6 +573,11 @@ export function useViewport({ contentWidth, fingersNavigate: fingersNavigateProp
       if (onControl && target.closest('[data-no-pan-strict]')) return;
       if (onControl) controlFingers.add(e.pointerId);
       stopMomentum();
+      // The hand resting to write is no finger: it moves nothing and undoes nothing.
+      if (e.pointerType === 'touch' && e.width / 2 >= PALM_RADIUS) {
+        if (tap.current) tap.current.moved = true;
+        return;
+      }
       if (e.pointerType === 'touch') {
         const now = performance.now();
         if (pointers.current.size === 0) tap.current = { start: now, fingers: 0, moved: false, origins: new Map() };
@@ -579,7 +585,7 @@ export function useViewport({ contentWidth, fingersNavigate: fingersNavigateProp
         if (t) {
           t.origins.set(e.pointerId, rel(e));
           t.fingers = Math.max(t.fingers, pointers.current.size + 1);
-          if (now - t.start > TAP_MAX_MS) t.moved = true;
+          if (now - t.start > TAP_MAX_MS || e.width / 2 >= BROAD_RADIUS) t.moved = true;
         }
       }
       pointers.current.set(e.pointerId, rel(e));
@@ -711,6 +717,9 @@ export function useViewport({ contentWidth, fingersNavigate: fingersNavigateProp
     const onUp = (e: PointerEvent) => {
       controlFingers.delete(e.pointerId);
       if (!pointers.current.delete(e.pointerId)) return;
+      // Touches the system takes back (a palm, its own gestures) are no tap: two of the hand's
+      // contacts, cancelled within 30 ms on an iPad, undid the last stroke.
+      if (e.type === 'pointercancel' && tap.current) tap.current.moved = true;
       gestures.touches = pointers.current.size;
       if (pointers.current.size < 2) endPinch();
       if (pointers.current.size > 0) {
@@ -1101,6 +1110,7 @@ export function useViewport({ contentWidth, fingersNavigate: fingersNavigateProp
     window.visualViewport?.addEventListener('scroll', onLayoutWake);
     window.addEventListener('pointerup', onLayoutWake, { capture: true, passive: true });
     window.addEventListener('keydown', onLayoutWake, { passive: true });
+    window.addEventListener(BARS_MOVED, onLayoutWake);
     const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(onLayoutWake) : null;
     if (ro && el0) ro.observe(el0);
     if (ro && outerRef.current) ro.observe(outerRef.current);
@@ -1116,6 +1126,7 @@ export function useViewport({ contentWidth, fingersNavigate: fingersNavigateProp
       window.visualViewport?.removeEventListener('scroll', onLayoutWake);
       window.removeEventListener('pointerup', onLayoutWake, { capture: true });
       window.removeEventListener('keydown', onLayoutWake);
+      window.removeEventListener(BARS_MOVED, onLayoutWake);
       ro?.disconnect();
       mo?.disconnect();
       el0?.removeEventListener('scroll', onScroll);

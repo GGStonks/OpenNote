@@ -103,6 +103,14 @@ doubled the curve where they differed. `--only curveshots --shots <dir> [--nativ
 Both shells mirror the engine's capsule geometry (`addCapsule`);
 if the engine's look ever differed from them, the fix belongs in the shells, never in the engine.
 
+On Android the overlay is a surface of its own (`InkOverlay` extends SurfaceView, above the window,
+its layer hidden while there is no ink): as a view in the web view's window every sample made
+Android draw the whole page again (Galaxy Tab A8 while writing: 44 `WebViewFunctor::drawGl` a second,
+23 ms a frame; now none, 5 ms). For the same reason nothing over the canvas animates for ever: the
+frame-rate badge's pulsing dot (CSS `animate-pulse`) redrew the page 60 times a second at rest and
+held zooming at 41 fps (59.5 without it). `MainActivity.dispatchTouchEvent` asks for unbuffered
+touches while the canvas shows: they reached Rust 21 ms late, now 2.3.
+
 ## Frame rate
 
 Never assume 60 fps. `src/services/frameRate.ts` measures the rate the page actually gets (the
@@ -222,6 +230,14 @@ Smoothness lives in the camera, which the DOM and the canvas share; never in one
   keeps the old one under it until decoded (`prev`: never a blank block). TikZ on dark paper is darkened
   in its picture as the page's CSS filter darkens it (blockPictures `darkenTikz`: invert(1)
   hue-rotate(180deg) in sRGB, 0 difference from Chromium's filter; the picture keyed `ink|dark`). Each batch logs `block-pictures` (drawn, ms, slowestMs).
+  The page asks whether the canvas has decoded a picture for ~21 s, and again whenever the view
+  moves (CanvasPage, the scene's effect): the canvas decodes only what is near the view, and until
+  2026-12-28 the page stopped asking for good after 46 s, so a formula come to later was drawn by
+  both. Pictures sent but not decoded yet do not make the page follow the camera (`givenBlocks`).
+  Android: `setTextZoom(100)` (OpenNoteInkPlugin): the system's font size stretched the page's text
+  boxes and formulas (1.1x on the owner's tablet) but not their pictures.
+  A formula's size measured as its note opens is saved without making the note newer (useNoteEditor
+  `touched`): opening a note is no edit.
   `--native --only nativeblocks [--shots <dir>]` (now and then, 3 runs in about 15 on 3.0.19 and
   3.1.1, the fit view ends with the page still showing its 5 blocks over the canvas's drawn
   pictures, `block-pictures` 5 of 5: not caught with the poll logged; run it again before chasing).
@@ -379,6 +395,17 @@ Smoothness lives in the camera, which the DOM and the canvas share; never in one
   transform, and the content sat up to 0.5 px off the camera for a frame (a pen landing then
   started its stroke off by that much). Tests: gestures.rs `the_pen_*`,
   `the_pen_pins_a_moving_camera_and_the_page_hears_of_it_first`.
+- The hand resting to write is not a finger (viewport_service `touch_sized`, by the contact's radius:
+  iOS `majorRadius`, the sixth number of each sample). Recorded on the owner's iPad Pro
+  (`crates/native/tests/data/palm.json`): fingertips 10-42 px, a flat thumb in a pinch 52-63, the hand
+  42-115, sliding up to 38 px before iOS cancels it (9-160 ms). Until 3.2.2 one finger scrolled from
+  its first px whatever its size, so 8 of 17 landings moved the page ("everything jitters"). From
+  `PALM_RADIUS` a contact never moves the camera, nor does what landed with it or while it is down (a
+  finger down longer is the other hand's, and goes on); it stops a glide. From `BROAD_RADIUS` it waits
+  for a fingertip beside it (a pinch) or 200 ms. Fingertips are taken as before, without a delay.
+  Android sends 0 (not known: `getTouchMajor` is not measured on the devices). On the page a wide or
+  cancelled touch is no finger tap (useViewport): two of a palm's contacts undid the last stroke
+  (`--only palmtap`). `a_hand_resting_to_write_leaves_the_page_still_and_fingers_move_it`.
 - Three fingers or more (a palm, the three-finger redo tap, the system's gestures) leave the
   content still: no pan, no glide (crates/viewport `moved` and useViewport's onMove alike;
   `three_fingers_or_more_leave_the_page_still`). A gesture whose camera moved less than
@@ -432,6 +459,27 @@ Smoothness lives in the camera, which the DOM and the canvas share; never in one
   indices, and a commit changing the sheets too (a page inserted, deleted, an undo) renumbered
   them, so a sheet in view could be taken for a far one and forgotten. Read a report's crumbs
   before guessing: the bench's stand-in shell reproduces neither report.
+- GLES (Android's Malis before Valhall) drew nothing at all until 2026-12-27: the shaders' uniform
+  block began with a `mat2x2<f32>`, 16 bytes in WGSL and 32 in GLSL's std140, so every field after it
+  was read from the wrong place, without an error. The self-test failed (`ink [255, 255, 255]`), and
+  each run fell back to the page's drawing (`canvas-fallback`, "no canvas host"). Never a matrix with
+  two rows in a uniform block: its columns as a vec4 (`turn` in shaders.wgsl). A frame whose clear has
+  nothing drawn on it sends the clear by itself (ink.rs): a Mali-G52 now and then lost the picture
+  drawn next. The PC's GLES does not stand in for a device: run the tests on one, `cargo ndk -t
+  arm64-v8a -P 24 test --no-run -p canvas`, the binaries pushed to /data/local/tmp and run there with
+  `WGPU_BACKEND=gl RUST_REF=<ink.json>` (43 tests on a Galaxy Tab A8, ~40 s, its screen locked too).
+- A "hole" fill cuts the highlighters and fills under it in its own z-layer, never the paper or a
+  picture: `Op::Group` … `GroupEnd` (scene.rs `cut_holes`) draws them in a texture of their own; a
+  hole over nothing is not drawn at all. Until 2026-12-28 it erased the target, and showed the dark
+  desk. What sticks out of the note's surface is cut at its edge (`PageDraw::clip`, from the
+  sheets' boxes), as the page's `overflow: hidden` does.
+- What a frame costs the GPU is the ink's capsules, not their pixels (Mali-G52: a page of 45,720
+  took 23.5 ms at 1200 x 1920, as long at half the size; blank paper 2.6). So a corner hands the
+  pixels 24 bytes (`Cap` in shaders.wgsl: the distance in the capsule's own axes; it was 80), the
+  quad ends 0.6 device px outside the outline (1.5), and up to `FAR_PX` (2.2 device px a page px)
+  the ink is drawn from `Scene::far`, the same line in fewer capsules (within `FAR_TOLERANCE`, 0.035
+  page px): 11.9 ms. `crates/canvas/tests/gpu_cost.rs` (`--ignored --nocapture`, `--release`) prints
+  it part by part, on the PC or a device: run it there before and after a change to the shaders.
 - Rubber banding (crates/viewport): pans past any edge stretch on UIScrollView's curve
   (`rubber`, `RUBBER_C`), the committed scroll staying in range; a fling reaching an edge runs on
   past it on a critically damped spring (`spring`, `SPRING_W`, at most `BOUNCE_MAX` of the view)
@@ -588,6 +636,9 @@ show the iPad's compositing cost).
   It serves `dist`: `npm run build` first. Each run has a port of its own, so benches that check
   what is drawn or saved can run side by side (four at a time on this PC; eight hit time limits);
   those that time frames (rustcamera, cameracoherence, nativecanvas, the plain bench) run alone.
+  `--native --only rustcamera` needs a real GPU (the AMD line below): in software Chromium stops
+  answering at its deepest zooms (3.2.2 as well). Its "zoom out" misses the page's zoom by
+  0.001-0.002 in most runs, 3.2.2 included: compare with the release before chasing.
   Extra scenarios: `--only canvasmem` (canvas backing memory per zoom; keep every canvas under
   WebKit's GPU limit, 5120x2880 px), `--only stress` (40 zoom/scroll rounds: nothing may pile up),
   and with `--shots <dir>`: `selshots` (an enlarged selection, zoomed in), `dragshots` (resizing a
@@ -667,6 +718,14 @@ show the iPad's compositing cost).
   and bar redrawn under the pen). Any touch reaching the input layer (a finger, the pen, any tool)
   drops the selection: the frame, handles and bar lie over it. `--native --only pen` (the shell's
   drawings, no page canvas, a touch outside, the laser).
+- Apple Pencil (components/PencilTools.tsx, `pencilGesture` in the iOS shell): a double tap and a
+  squeeze do what the user chose for each in the iPad's Settings > Apple Pencil
+  (UIPencilPreferredAction, sent as `opennote:pencil` with the tip's place): the eraser, the last tool,
+  or a palette at the tip. iPadOS 17.5's API is called by name (the SDK is 16.5's). A hovering
+  Pencil shows a dot in the colour and width it will write (page side: WebKit sends its hover as
+  `pen` moves; `pencilHover`: the iPad's own switch). `haptic` plays on an Apple Pencil Pro
+  (UICanvasFeedbackGenerator): iPads have no vibration motor, the impact generators play nothing
+  there. Barrel roll is not used yet. `--only penciltools`.
 - The laser tool (the dock's red pointer): a red dot and a trail fading over 300 ms where the pen
   is, nothing saved (CanvasPage `paintLaser`), sent to the cast's viewers (`mirrorLaser`,
   LaserPointer packets in surface px). In the apps the shell's native ink layer draws it (a `d`
@@ -713,11 +772,38 @@ show the iPad's compositing cost).
 - The editor's top bar (`data-editor-bar`: two islands) fits any width: the title gives up its
   room first; under `sm` the pages button, AI and Cast go (the page pill opens the pages, AI and
   Cast are in the "…" menu), under 340 px Redo, under 300 px the title. The tool dock
-  (`data-tool-dock`) is never wider or taller than the screen: its tools are a strip that scrolls
-  (ends fade where tools lie beyond, the chosen tool is scrolled into view, `useScrollStrip`), its
-  popovers anchor to the dock outside the strip's clip, and the colour and width dots show from
-  `sm` (the popovers hold the same). Bars along the bottom (paste, zoom) stand above a
+  (`data-tool-dock`, components/ToolDock.tsx) is never wider or taller than the screen: its tools are
+  a strip that scrolls (ends fade where tools lie beyond, the chosen tool is scrolled into view,
+  `useScrollStrip`), its popovers anchor to the dock outside the strip's clip. It holds six tools, the
+  colour in hand and "…" (laser, hand, finger ink, its place, and which of them, the favourite
+  colours and the widths also stand in the bar); it is dragged by its grabber, or by
+  anything else once held 350 ms (a hand resting on it, or a swipe, moved it), to the bottom, left
+  or right edge and along it, and shrinks to a circle by a tap on the grabber (as
+  PencilKit's palette); kept per device in localStorage `opennote_dock_v1`. A drag is heard on the
+  window (a fast first step already leaves the bar). `--only dock [--shots <dir>]`. Bars along the bottom (paste, zoom) stand above a
   bottom dock (Editor `dockLift`); the selection bar floats by the selection (`--only selbar`).
+  While the pages panel stands beside the note (from `md`), the editor's root carries `--pages-w`: the
+  top bar and the dock keep clear of it (they lay under it), the title shrinking first.
+  Menus, popovers and the pages panel are `.glass-panel` (opaque: handwriting showed through the
+  glass), bars and docks `.glass-pill`. On/off settings are `components/Switch.tsx`; headings are in
+  sentence case, blue is the one accent. The library shows notes as sheets of paper (`.note-sheet`,
+  22:17), their dates by `noteLine` (the creation date when sorted by it).
+  Over the native canvas no `backdrop-filter` sees the ink (it is behind the web view), and the
+  system's glass laid between them (`UIVisualEffectView`, UIGlassEffect) came out solid black on the
+  owner's iPad (3.2.2 build 270: the bar's pixel exactly its CSS tint over 0,0,0). The canvas draws it:
+  with bars, the frame goes into a texture of its own (crates/canvas glass.rs `Glass::frame`,
+  glass.wgsl), what lies under each bar marked `useGlass` + `data-glass` is blurred from it at a
+  quarter of the size and bent at the rim, and one last pass puts the frame and the bars on the
+  screen. Never read the screen's own drawable: on the owner's iPad Pro (M4, 13") a copy from it was
+  solid magenta below device row 2064 (build 271). The page sends the places
+  (services/nativeGlass.ts → `canvasGlass`; bars under `data-bars-hidden` get none); a bar moved by
+  anything but a render or a resize calls `syncGlass` and, once at rest, sends `BARS_MOVED`, so that
+  the shell's camera learns its `data-viewport-hole` too: measured as the dropped dock began its
+  glide, the hole stayed where the finger let go, and dragging the dock again scrolled the page. The
+  page's bar is then a faint tint (`glassTint`, html.canvas-glass); on GLES the canvas draws none and
+  the bars keep a denser fill (`glassDense`). `--native --only glass [--shots <dir>]` (canvas and page laid
+  together: the ink softened under the bars, nothing changed outside them, a dragged bar, which a
+  finger must still take).
   Glass (`.glass-pill`, theme.ts `glass` / `border` / `rim`): a 0.5 px edge, an inset 1 px
   highlight, `rounded-full` bars and dock, `glass-chosen` for the chosen tool, `glass-press`
   for presses; no `color-mix` (the Android 10 WebView is Chrome 74). `--only header` checks 280-1920 px wide screens for
@@ -735,10 +821,17 @@ show the iPad's compositing cost).
   was only peeked, and a socket closed with bytes unread sends a reset ("The connection was
   reset" in Firefox, 3.0.1-3.0.5). The viewer (`viewer.html`) draws what the canvas holds: on
   connect and then every `CAST_SYNC` when it changed, a snapshot of the placements meeting the
-  device's screen and half a screen around it (paper with its pattern, ink capsules, fills;
-  pictures left out; `canvas::cast`, `canvas_service::cast_document`), placed with the canvas's
+  device's screen and half a screen around it (paper with its pattern, ink capsules, fills,
+  pictures by key; `canvas::cast`, `canvas_service::cast_document`), placed with the canvas's
   own surface transform (camera packets, sent when it moves), filling the window's width or the
-  device's whole screen (the HUD's button). Clean presentation (the cast popover) hides the
+  device's whole screen (the HUD's button). Pictures (PDF pages, text, formulas, images) go by key:
+  the viewer fetches `/pic/<key>` with the PIN (`Library::for_viewer`). Until 3.2.2 they were left
+  out, a cast stopped and started again at the same place never sent its camera (a blank PC:
+  LAST_CAMERA kept the old one), the live stroke was near black whatever the pen, and a locked device
+  ended it: now the camera is seeded at `mirror_start`, the live stroke carries its colour and width,
+  the PIN is one per app run, the device stays awake while casting (`keepAwake`), `mirrorWake`
+  listens again when the app returns, and the viewer reconnects. `--native --only nativepdf` and
+  `nativeblocks` compare the cast with the canvas, twice with a stop between (`castMatches`). Clean presentation (the cast popover) hides the
   viewer's HUD only (`CAMERA_FLAG_CLEAN` on camera packets, `mirrorClean`); the device keeps its
   UI (3.0.9 hid the tablet's zoom pill instead). The viewer plays the camera back `PLAYOUT_MS` late,
   interpolated by the device's timestamps (Wi-Fi delivers in bursts), and shows each page from a

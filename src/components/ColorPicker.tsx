@@ -245,7 +245,7 @@ export const ColorPicker: React.FC<{ value: string; onChange: (hex: string) => v
         </div>
       </div>
       <div className="flex items-center justify-between mt-3 mb-1">
-        <span className="text-[11px] font-bold text-gray-400 uppercase tracking-wider flex items-center gap-1"><Star className="w-3 h-3" /> Favourites</span>
+        <span className="text-[13px] font-semibold text-gray-500 dark:text-gray-400 flex items-center gap-1"><Star className="w-3 h-3" /> Favourites</span>
         {favs.length > 0 && (
           <button onClick={() => setEditing((v) => !v)} className="text-[11px] font-semibold text-blue-600">{editing ? 'Done' : 'Edit'}</button>
         )}

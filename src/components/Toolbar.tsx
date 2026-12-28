@@ -1,4 +1,5 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { Switch } from './Switch';
 import {
   Undo2, Redo2, PenLine, Highlighter, Eraser, Lasso, Type, Hand, Share, Settings, ChevronLeft, Plus,
   LayoutTemplate, Sparkles, Image as ImageIcon, Sigma, Shapes, Trash2, Copy, MoreHorizontal,
@@ -14,6 +15,8 @@ import { ColorPicker } from './ColorPicker';
 import { OnScreen } from './onScreen';
 import { useBack } from '../services/backStack';
 import { MirrorPopover } from './MirrorPopover';
+import { DockEdge, DockExtra, DockFrame, DockGrabber, DockPrefs } from './ToolDock';
+import { useGlass } from '../services/nativeGlass';
 
 const PEN_COLORS = ['#111827', '#2563EB', '#DC2626', '#16A34A', '#EA580C', '#9333EA', '#4B5563', '#0D9488', '#FFFFFF'];
 const HIGHLIGHTER_COLORS = ['#FDE047', '#86EFAC', '#93C5FD', '#F9A8D4', '#C4B5FD', '#FDBA74'];
@@ -124,8 +127,8 @@ export interface ToolbarProps {
   onOpenCommandPalette?: () => void;
   zenMode?: boolean;
   onToggleZen?: () => void;
-  dockPosition?: 'bottom' | 'left' | 'right';
-  onSetDockPosition?: (pos: 'bottom' | 'left' | 'right') => void;
+  dock: DockPrefs;
+  onDock: (patch: Partial<DockPrefs>) => void;
   cleanPresentation?: boolean;
   onToggleCleanPresentation?: (clean: boolean) => void;
   adaptDarkPaper?: boolean;
@@ -215,7 +218,7 @@ const ToolDockButton: React.FC<{
 );
 
 const DockPopover: React.FC<{
-  position?: 'bottom' | 'left' | 'right';
+  position?: DockEdge;
   children: React.ReactNode;
 }> = ({ position = 'bottom', children }) => {
   const positionClass =
@@ -230,7 +233,7 @@ const DockPopover: React.FC<{
       data-ui-panel
       data-no-pan
       data-viewport-hole
-      className={`absolute z-50 glass-pill rounded-[20px] p-4 w-80 max-w-[calc(100vw-24px)] max-h-[calc(100dvh-120px)] overscroll-contain overflow-y-auto no-scrollbar pop-enter text-gray-900 dark:text-gray-100 ${positionClass}`}
+      className={`absolute z-50 glass-panel rounded-[20px] p-4 w-80 max-w-[calc(100vw-24px)] max-h-[calc(100dvh-120px)] overscroll-contain overflow-y-auto no-scrollbar pop-enter text-gray-900 dark:text-gray-100 ${positionClass}`}
     >
       {children}
     </OnScreen>
@@ -245,7 +248,7 @@ const HeaderPopover: React.FC<{
     data-ui-panel
     data-no-pan
     data-viewport-hole
-    className={`absolute top-full mt-2 z-50 glass-pill rounded-[20px] p-4 w-80 max-w-[calc(100vw-24px)] max-h-[calc(100dvh-90px)] overscroll-contain overflow-y-auto no-scrollbar pop-enter text-gray-900 dark:text-gray-100 ${
+    className={`absolute top-full mt-2 z-50 glass-panel rounded-[20px] p-4 w-80 max-w-[calc(100vw-24px)] max-h-[calc(100dvh-90px)] overscroll-contain overflow-y-auto no-scrollbar pop-enter text-gray-900 dark:text-gray-100 ${
       align === 'right' ? 'right-0' : 'left-0'
     }`}
   >
@@ -254,7 +257,7 @@ const HeaderPopover: React.FC<{
 );
 
 const Label: React.FC<{ children: React.ReactNode }> = ({ children }) => (
-  <div className="text-[11px] font-bold text-gray-400 uppercase tracking-wider mb-2 mt-1.5">{children}</div>
+  <div className="text-[13px] font-semibold text-gray-500 dark:text-gray-400 mb-2 mt-1.5">{children}</div>
 );
 
 const LevelControl: React.FC<{
@@ -317,7 +320,10 @@ export const Toolbar: React.FC<ToolbarProps> = (p) => {
 
   const [smartPenTab, setSmartPenTab] = useState<'shape' | 'style'>('shape');
   const [colorPickerOpen, setColorPickerOpen] = useState(false);
-  const dockPos = p.dockPosition ?? 'bottom';
+  const dockPos = p.dock.edge;
+  const titleIsland = useRef<HTMLDivElement>(null);
+  useGlass(titleIsland);
+  useGlass(headerPop.ref);
   useEffect(() => {
     if (p.openPaperSignal) headerPop.setOpen('paper');
   }, [p.openPaperSignal]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -367,12 +373,28 @@ export const Toolbar: React.FC<ToolbarProps> = (p) => {
   };
 
   const vertical = dockPos !== 'bottom';
-  const dockOrientationClass =
-    dockPos === 'left'
-      ? 'fixed left-[calc(0.75rem+var(--sa-left))] top-1/2 -translate-y-1/2 z-40 max-h-[calc(100dvh-9rem-var(--sa-top)-var(--sa-bottom))]'
-      : dockPos === 'right'
-      ? 'fixed right-[calc(0.75rem+var(--sa-right))] top-1/2 -translate-y-1/2 z-40 max-h-[calc(100dvh-9rem-var(--sa-top)-var(--sa-bottom))]'
-      : 'fixed bottom-[calc(1rem+var(--sa-bottom))] left-1/2 -translate-x-1/2 z-40 max-w-[calc(100vw-1.5rem-var(--sa-left)-var(--sa-right))]';
+  /** In the bar: chosen under "…", or the tool in hand. */
+  const inBar = (x: DockExtra) => p.dock.extras.includes(x) || (x !== 'finger' && tools.tool === x);
+  const colorMenu = tools.tool === 'highlighter' ? 'hl' : tools.tool === 'shape' ? 'shape' : 'pen';
+  const colored = tools.tool === 'pen' || tools.tool === 'shape' || tools.tool === 'highlighter';
+  const EXTRA_TOOLS: { id: DockExtra; label: string; title: string; icon: React.ReactNode; active: boolean; press: () => void }[] = [
+    { id: 'laser', label: 'Laser', title: 'Laser pointer: a red dot and a fading trail where the pen is, nothing saved (shown on the PC when casting)', icon: <Pointer className="w-5 h-5 text-red-500" strokeWidth={1.75} />, active: tools.tool === 'laser', press: () => selectTool('laser') },
+    { id: 'hand', label: 'Hand', title: 'Hand (Pan / Scroll)', icon: <Hand className="w-5 h-5" strokeWidth={1.75} />, active: tools.tool === 'hand', press: () => selectTool('hand') },
+    {
+      id: 'finger', label: 'Finger ink', active: !tools.stylusOnly, press: () => setTools({ stylusOnly: !tools.stylusOnly }),
+      title: tools.stylusOnly ? 'Stylus only (fingers scroll). Tap to allow finger ink.' : 'Finger ink allowed. Tap for stylus only.',
+      icon: tools.stylusOnly ? <PointerOff className="w-5 h-5" strokeWidth={1.75} /> : <Pointer className="w-5 h-5" strokeWidth={1.75} />,
+    },
+  ];
+  const TOOL_ICON: Partial<Record<ToolType, React.ReactNode>> = {
+    highlighter: <Highlighter className="w-5 h-5" strokeWidth={1.75} />,
+    eraser: <Eraser className="w-5 h-5" strokeWidth={1.75} />,
+    lasso: <Lasso className="w-5 h-5" strokeWidth={1.75} />,
+    text: <Type className="w-5 h-5" strokeWidth={1.75} />,
+    laser: EXTRA_TOOLS[0].icon,
+    hand: EXTRA_TOOLS[1].icon,
+    shape: SHAPE_MODES.find((m) => m.id === tools.shapeMode)?.icon,
+  };
   const strip = useScrollStrip(vertical, tools.tool);
 
   const barBtn = 'min-w-[40px] min-h-[40px] h-10 w-10 flex flex-shrink-0 items-center justify-center rounded-full glass-press';
@@ -382,9 +404,9 @@ export const Toolbar: React.FC<ToolbarProps> = (p) => {
       {/* =========================================================================
           TOP FLOATING GLASS ISLANDS (Zero Full-Width Opaque Header!)
           ========================================================================= */}
-      <div data-editor-bar className="fixed top-[calc(0.75rem+var(--sa-top))] left-[calc(0.75rem+var(--sa-left))] right-[calc(0.75rem+var(--sa-right))] z-30 pointer-events-none flex items-center justify-between gap-2 sm:gap-3 select-none">
+      <div data-editor-bar className="fixed top-[calc(0.75rem+var(--sa-top))] left-[calc(0.75rem+var(--sa-left)+var(--pages-w,0px))] right-[calc(0.75rem+var(--sa-right))] z-30 pointer-events-none flex items-center justify-between gap-2 sm:gap-3 select-none">
         {/* Top-Left Island: shrinks first (the title gives up its room). */}
-        <div data-no-pan data-viewport-hole className="glass-pill rounded-full px-1.5 py-1 flex items-center gap-1 sm:gap-1.5 pointer-events-auto min-w-0 flex-1 sm:flex-initial sm:max-w-md">
+        <div ref={titleIsland} data-glass data-no-pan data-viewport-hole className="glass-pill rounded-full px-1.5 py-1 flex items-center gap-1 sm:gap-1.5 pointer-events-auto min-w-0 flex-1 sm:flex-initial sm:max-w-md">
           <button
             onClick={p.onBack}
             className={`${barBtn} text-blue-600 dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-900/20`}
@@ -409,7 +431,7 @@ export const Toolbar: React.FC<ToolbarProps> = (p) => {
           <input
             value={p.title}
             onChange={(e) => p.setTitle(e.target.value)}
-            className="hidden min-[300px]:block font-semibold text-sm sm:text-base bg-transparent rounded-full px-2 h-10 min-w-0 flex-1 sm:flex-none sm:w-48 text-gray-900 dark:text-gray-100 truncate focus:outline-none focus:ring-1 focus:ring-blue-500 hover:bg-black/5 dark:hover:bg-white/5 transition select-text"
+            className="hidden min-[300px]:block font-semibold text-sm sm:text-base bg-transparent rounded-full px-2 h-10 min-w-0 flex-1 sm:flex-[0_1_12rem] lg:basis-72 text-gray-900 dark:text-gray-100 truncate focus:outline-none focus:ring-1 focus:ring-blue-500 hover:bg-black/5 dark:hover:bg-white/5 transition select-text"
             title="Rename note"
             aria-label="Note title"
           />
@@ -427,7 +449,7 @@ export const Toolbar: React.FC<ToolbarProps> = (p) => {
         </div>
 
         {/* Top-Right Island */}
-        <div ref={headerPop.ref} data-no-pan data-viewport-hole className="glass-pill rounded-full px-1.5 py-1 flex items-center gap-0.5 sm:gap-1 pointer-events-auto relative flex-shrink-0">
+        <div ref={headerPop.ref} data-glass data-no-pan data-viewport-hole className="glass-pill rounded-full px-1.5 py-1 flex items-center gap-0.5 sm:gap-1 pointer-events-auto relative flex-shrink-0">
           <button
             onClick={p.onUndo}
             disabled={!p.canUndo}
@@ -466,7 +488,7 @@ export const Toolbar: React.FC<ToolbarProps> = (p) => {
             title="AI Assist (Qwen4)"
           >
             <Sparkles className="w-4 h-4" strokeWidth={1.75} />
-            <span className="hidden md:inline">AI Assist</span>
+            <span className={`hidden ${p.pagesOpen ? 'lg:inline' : 'md:inline'}`}>AI Assist</span>
           </button>
 
           {/* Cast button with live indicator */}
@@ -481,7 +503,7 @@ export const Toolbar: React.FC<ToolbarProps> = (p) => {
           >
             <Cast className="w-5 h-5" strokeWidth={1.75} />
             {p.isMirrorActive && (
-              <span className="absolute top-1 right-1 w-2 h-2 rounded-full bg-emerald-400 ring-2 ring-white dark:ring-black animate-pulse" />
+              <span className="absolute top-1 right-1 w-2 h-2 rounded-full bg-emerald-400 ring-2 ring-white dark:ring-black" />
             )}
           </button>
 
@@ -503,7 +525,7 @@ export const Toolbar: React.FC<ToolbarProps> = (p) => {
           {headerPop.open === 'ai' && (
             <HeaderPopover align="right">
               <div className="flex flex-col gap-1 text-sm">
-                <div className="px-2 py-1 text-[11px] font-bold text-gray-400 uppercase tracking-wider">
+                <div className="px-2 py-1 text-[13px] font-semibold text-gray-500 dark:text-gray-400">
                   Qwen4 Multimodal Assist
                 </div>
                 <button
@@ -512,7 +534,7 @@ export const Toolbar: React.FC<ToolbarProps> = (p) => {
                 >
                   <Sparkles className="w-5 h-5 text-blue-500" strokeWidth={1.75} />
                   <div>
-                    <div className="text-gray-900 dark:text-gray-100">Transcribe Page → LaTeX</div>
+                    <div className="text-gray-900 dark:text-gray-100">Transcribe page → LaTeX</div>
                     <div className="text-[11px] text-gray-400">Transcribe handwriting and equations</div>
                   </div>
                 </button>
@@ -522,7 +544,7 @@ export const Toolbar: React.FC<ToolbarProps> = (p) => {
                 >
                   <Sigma className="w-5 h-5 text-indigo-500" strokeWidth={1.75} />
                   <div>
-                    <div className="text-gray-900 dark:text-gray-100">Insert LaTeX / TikZ Block</div>
+                    <div className="text-gray-900 dark:text-gray-100">Insert LaTeX / TikZ block</div>
                     <div className="text-[11px] text-gray-400">Manual equation or vector diagram</div>
                   </div>
                 </button>
@@ -558,13 +580,13 @@ export const Toolbar: React.FC<ToolbarProps> = (p) => {
                     onClick={() => { headerPop.setOpen(null); p.onConvertPage(); }}
                     className="flex items-center gap-3 px-3 py-2.5 rounded-xl hover:bg-black/5 dark:hover:bg-white/10 text-left"
                   >
-                    <Sparkles className="w-5 h-5 text-blue-500" strokeWidth={1.75} /> Transcribe Page → LaTeX
+                    <Sparkles className="w-5 h-5 text-blue-500" strokeWidth={1.75} /> Transcribe page → LaTeX
                   </button>
                   <button
                     onClick={() => { headerPop.setOpen(null); p.onInsertLatex(); }}
                     className="flex items-center gap-3 px-3 py-2.5 rounded-xl hover:bg-black/5 dark:hover:bg-white/10 text-left"
                   >
-                    <Sigma className="w-5 h-5 text-indigo-500" strokeWidth={1.75} /> Insert LaTeX / TikZ Block
+                    <Sigma className="w-5 h-5 text-indigo-500" strokeWidth={1.75} /> Insert LaTeX / TikZ block
                   </button>
                   <button
                     onClick={() => headerPop.setOpen('mirror')}
@@ -580,13 +602,13 @@ export const Toolbar: React.FC<ToolbarProps> = (p) => {
                   onClick={() => headerPop.setOpen('paper')}
                   className="flex items-center gap-3 px-3 py-2.5 rounded-xl hover:bg-black/5 dark:hover:bg-white/10 text-left"
                 >
-                  <LayoutTemplate className="w-5 h-5" strokeWidth={1.75} /> Paper Template & Pattern
+                  <LayoutTemplate className="w-5 h-5" strokeWidth={1.75} /> Paper template & pattern
                 </button>
                 <button
                   onClick={() => { headerPop.setOpen(null); p.onExport(); }}
                   className="flex items-center gap-3 px-3 py-2.5 rounded-xl hover:bg-black/5 dark:hover:bg-white/10 text-left"
                 >
-                  <Share className="w-5 h-5" strokeWidth={1.75} /> Export Note (PDF / Note)
+                  <Share className="w-5 h-5" strokeWidth={1.75} /> Export note (PDF / Note)
                 </button>
                 {p.onOpenCommandPalette && (
                   <button
@@ -594,7 +616,7 @@ export const Toolbar: React.FC<ToolbarProps> = (p) => {
                     className="flex items-center justify-between px-3 py-2.5 rounded-xl hover:bg-black/5 dark:hover:bg-white/10 text-left"
                   >
                     <span className="flex items-center gap-3">
-                      <Search className="w-5 h-5" strokeWidth={1.75} /> Command Palette
+                      <Search className="w-5 h-5" strokeWidth={1.75} /> Command palette
                     </span>
                     <kbd className="px-1.5 py-0.5 text-[10px] font-mono rounded bg-black/5 dark:bg-white/10 text-gray-400">⌘K</kbd>
                   </button>
@@ -605,7 +627,7 @@ export const Toolbar: React.FC<ToolbarProps> = (p) => {
                     className="flex items-center justify-between px-3 py-2.5 rounded-xl hover:bg-black/5 dark:hover:bg-white/10 text-left"
                   >
                     <span className="flex items-center gap-3">
-                      <Eye className="w-5 h-5" strokeWidth={1.75} /> {p.zenMode ? 'Exit Zen Mode' : 'Zen Focus Mode'}
+                      <Eye className="w-5 h-5" strokeWidth={1.75} /> {p.zenMode ? 'Exit Zen Mode' : 'Zen focus mode'}
                     </span>
                     <kbd className="px-1.5 py-0.5 text-[10px] font-mono rounded bg-black/5 dark:bg-white/10 text-gray-400">Tab</kbd>
                   </button>
@@ -615,13 +637,13 @@ export const Toolbar: React.FC<ToolbarProps> = (p) => {
                   onClick={() => fileRef.current?.click()}
                   className="flex items-center gap-3 px-3 py-2.5 rounded-xl hover:bg-black/5 dark:hover:bg-white/10 text-left"
                 >
-                  <ImageIcon className="w-5 h-5" strokeWidth={1.75} /> Insert Image
+                  <ImageIcon className="w-5 h-5" strokeWidth={1.75} /> Insert image
                 </button>
                 <button
                   onClick={() => pdfRef.current?.click()}
                   className="flex items-center gap-3 px-3 py-2.5 rounded-xl hover:bg-black/5 dark:hover:bg-white/10 text-left"
                 >
-                  <FileText className="w-5 h-5" strokeWidth={1.75} /> Insert PDF After Current Page
+                  <FileText className="w-5 h-5" strokeWidth={1.75} /> Insert PDF after current page
                 </button>
                 {p.onPaste && (
                   <button
@@ -636,26 +658,26 @@ export const Toolbar: React.FC<ToolbarProps> = (p) => {
                   className="flex items-center gap-3 px-3 py-2.5 rounded-xl hover:bg-black/5 dark:hover:bg-white/10 text-left"
                 >
                   <Bookmark className="w-5 h-5" strokeWidth={1.75} fill={p.pageBookmarked ? 'currentColor' : 'none'} />
-                  {p.pageBookmarked ? 'Remove Bookmark' : 'Bookmark Page'}
+                  {p.pageBookmarked ? 'Remove Bookmark' : 'Bookmark page'}
                 </button>
                 <button
                   onClick={() => { headerPop.setOpen(null); p.onDuplicatePage(); }}
                   className="flex items-center gap-3 px-3 py-2.5 rounded-xl hover:bg-black/5 dark:hover:bg-white/10 text-left"
                 >
-                  <Copy className="w-5 h-5" strokeWidth={1.75} /> Duplicate Page
+                  <Copy className="w-5 h-5" strokeWidth={1.75} /> Duplicate page
                 </button>
                 <button
                   onClick={() => { headerPop.setOpen(null); p.onDeletePage(); }}
                   className="flex items-center gap-3 px-3 py-2.5 rounded-xl hover:bg-red-50 dark:hover:bg-red-900/20 text-red-600 text-left"
                 >
-                  <Trash2 className="w-5 h-5" strokeWidth={1.75} /> Delete Page
+                  <Trash2 className="w-5 h-5" strokeWidth={1.75} /> Delete page
                 </button>
                 <div className="h-px bg-gray-200 dark:bg-white/10 my-1" />
                 <button
                   onClick={() => { headerPop.setOpen(null); p.onSettings(); }}
                   className="flex items-center gap-3 px-3 py-2.5 rounded-xl hover:bg-black/5 dark:hover:bg-white/10 text-left"
                 >
-                  <Settings className="w-5 h-5" strokeWidth={1.75} /> App Settings
+                  <Settings className="w-5 h-5" strokeWidth={1.75} /> App settings
                 </button>
               </div>
             </HeaderPopover>
@@ -676,19 +698,20 @@ export const Toolbar: React.FC<ToolbarProps> = (p) => {
       {/* =========================================================================
           FLOATING GLASS TOOL DOCK (Bottom-Center or Docked Left / Right)
           ========================================================================= */}
-      <div
-        ref={dockPop.ref}
-        data-tool-dock
-        data-cutout-clear
-        data-no-pan
-        data-viewport-hole
-        className={`glass-pill rounded-full p-[5px] flex transition-[transform,opacity] duration-300 pointer-events-auto ${dockOrientationClass}`}
-      >
+      <DockFrame dockRef={dockPop.ref} prefs={p.dock} onPrefs={p.onDock} onDragStart={() => dockPop.setOpen(null)}>
+        {p.dock.min ? (
+          <button onClick={() => p.onDock({ min: false })} title="Show the toolbar" aria-label="Show the toolbar" className="relative w-11 h-11 rounded-full flex items-center justify-center text-gray-800 dark:text-gray-100">
+            {TOOL_ICON[tools.tool] ?? <PenLine className="w-5 h-5" strokeWidth={1.75} />}
+            {colored && <span className="absolute bottom-1.5 right-1.5 w-2.5 h-2.5 rounded-full ring-1 ring-white/90 dark:ring-white/50" style={{ backgroundColor: currentStrokeColor }} />}
+          </button>
+        ) : (
+        <>
+        <DockGrabber vertical={vertical} onMinimise={() => { dockPop.setOpen(null); p.onDock({ min: true }); }} />
         <div
           ref={strip.ref}
           onScroll={strip.onScroll}
           style={strip.style}
-          className={`flex items-center gap-1 no-scrollbar overscroll-contain ${vertical ? 'flex-col overflow-y-auto' : 'flex-row overflow-x-auto'}`}
+          className={`flex items-center gap-1 no-scrollbar overscroll-contain ${vertical ? 'flex-col overflow-y-auto' : 'flex-row overflow-x-auto'} ${strip.style ? (vertical ? '[touch-action:pan-y]' : '[touch-action:pan-x]') : ''}`}
         >
         {/* Pen Button */}
         <div>
@@ -707,7 +730,7 @@ export const Toolbar: React.FC<ToolbarProps> = (p) => {
           {dockPop.open === 'pen' && (
             <DockPopover position={dockPos}>
               <NibPreview color={tools.penColor} width={tools.penWidth} style={tools.penLineStyle} />
-              <Label>Pen Type</Label>
+              <Label>Pen type</Label>
               <div className="flex gap-1.5 mb-2.5">
                 {(['fountain', 'ballpoint'] as PenStyle[]).map((s) => (
                   <button
@@ -723,11 +746,11 @@ export const Toolbar: React.FC<ToolbarProps> = (p) => {
                   </button>
                 ))}
               </div>
-              <Label>Line Pattern</Label>
+              <Label>Line pattern</Label>
               <LineStylePicker value={tools.penLineStyle} onChange={(ls) => setTools({ penLineStyle: ls })} />
               <Label>Thickness</Label>
               <LevelControl label="Pen width" value={tools.penWidth} {...PEN_WIDTH_RANGE} onChange={(v) => setTools({ penWidth: v })} />
-              <Label>Ink Color</Label>
+              <Label>Ink colour</Label>
               <ColorPicker value={tools.penColor} onChange={(c) => setTools({ penColor: c })} presets={PEN_COLORS} />
             </DockPopover>
           )}
@@ -766,7 +789,7 @@ export const Toolbar: React.FC<ToolbarProps> = (p) => {
                     smartPenTab === 'style' ? 'bg-white dark:bg-ui-raised text-blue-600 dark:text-blue-400 shadow-sm' : 'text-gray-500'
                   }`}
                 >
-                  Style & Fill
+                  Style & fill
                 </button>
               </div>
 
@@ -794,36 +817,21 @@ export const Toolbar: React.FC<ToolbarProps> = (p) => {
                   <div className="space-y-2 pt-1 border-t border-gray-200/50 dark:border-white/10 text-xs">
                     <label className="flex items-center justify-between cursor-pointer py-1">
                       <span>Arrowhead on lines</span>
-                      <input
-                        type="checkbox"
-                        checked={tools.shapeArrow}
-                        onChange={(e) => setTools({ shapeArrow: e.target.checked })}
-                        className="w-4 h-4 accent-blue-600 rounded"
-                      />
+                      <Switch checked={tools.shapeArrow} onChange={(v) => setTools({ shapeArrow: v })} />
                     </label>
                     <label className="flex items-center justify-between cursor-pointer py-1">
                       <span>Snap to shapes & intersections</span>
-                      <input
-                        type="checkbox"
-                        checked={tools.shapeSnap}
-                        onChange={(e) => setTools({ shapeSnap: e.target.checked })}
-                        className="w-4 h-4 accent-blue-600 rounded"
-                      />
+                      <Switch checked={tools.shapeSnap} onChange={(v) => setTools({ shapeSnap: v })} />
                     </label>
                     <label className="flex items-center justify-between cursor-pointer py-1">
                       <span>Snap to grid / dots</span>
-                      <input
-                        type="checkbox"
-                        checked={tools.shapeGridSnap}
-                        onChange={(e) => setTools({ shapeGridSnap: e.target.checked })}
-                        className="w-4 h-4 accent-blue-600 rounded"
-                      />
+                      <Switch checked={tools.shapeGridSnap} onChange={(v) => setTools({ shapeGridSnap: v })} />
                     </label>
                   </div>
                 </>
               ) : (
                 <>
-                  <Label>Closed Shape Fill</Label>
+                  <Label>Closed shape fill</Label>
                   <div className="grid grid-cols-6 gap-1 mb-2.5">
                     {FILL_OPTIONS.map((f) => (
                       <button
@@ -838,11 +846,11 @@ export const Toolbar: React.FC<ToolbarProps> = (p) => {
                       </button>
                     ))}
                   </div>
-                  <Label>Line Pattern</Label>
+                  <Label>Line pattern</Label>
                   <LineStylePicker value={tools.shapeLineStyle} onChange={(ls) => setTools({ shapeLineStyle: ls })} />
-                  <Label>Stroke Width</Label>
+                  <Label>Stroke width</Label>
                   <LevelControl label="Draw width" value={tools.shapeWidth} {...PEN_WIDTH_RANGE} onChange={(v) => setTools({ shapeWidth: v })} />
-                  <Label>Color</Label>
+                  <Label>Colour</Label>
                   <ColorPicker value={tools.shapeColor} onChange={(c) => setTools({ shapeColor: c })} presets={PEN_COLORS} size="sm" />
                 </>
               )}
@@ -867,7 +875,7 @@ export const Toolbar: React.FC<ToolbarProps> = (p) => {
           {dockPop.open === 'hl' && (
             <DockPopover position={dockPos}>
               <NibPreview color={tools.highlighterColor} width={tools.highlighterWidth} opacity={tools.highlighterOpacity} />
-              <Label>Color</Label>
+              <Label>Colour</Label>
               <div className="mb-2">
                 <ColorPicker value={tools.highlighterColor} onChange={(c) => setTools({ highlighterColor: c })} presets={HIGHLIGHTER_COLORS} />
               </div>
@@ -925,7 +933,7 @@ export const Toolbar: React.FC<ToolbarProps> = (p) => {
 
           {dockPop.open === 'lasso' && (
             <DockPopover position={dockPos}>
-              <Label>Selection Shape</Label>
+              <Label>Selection shape</Label>
               <div className="flex gap-1.5 mb-1">
                 {(['freeform', 'rect'] as const).map((m) => (
                   <button
@@ -945,15 +953,6 @@ export const Toolbar: React.FC<ToolbarProps> = (p) => {
           )}
         </div>
 
-        {/* Laser Pointer */}
-        <ToolDockButton
-          active={tools.tool === 'laser'}
-          title="Laser pointer: a red dot and a fading trail where the pen is, nothing saved (shown on the PC when casting)"
-          onClick={() => selectTool('laser')}
-        >
-          <Pointer className="w-5 h-5 text-red-500" strokeWidth={1.75} />
-        </ToolDockButton>
-
         {/* Text Button */}
         <ToolDockButton
           active={tools.tool === 'text'}
@@ -963,30 +962,15 @@ export const Toolbar: React.FC<ToolbarProps> = (p) => {
           <Type className="w-5 h-5" strokeWidth={1.75} />
         </ToolDockButton>
 
-        {/* Hand Button */}
-        <ToolDockButton
-          active={tools.tool === 'hand'}
-          title="Hand (Pan / Scroll)"
-          onClick={() => selectTool('hand')}
-        >
-          <Hand className="w-5 h-5" strokeWidth={1.75} />
-        </ToolDockButton>
-
-        {/* Stylus-Only Toggle */}
-        <ToolDockButton
-          active={!tools.stylusOnly}
-          title={tools.stylusOnly ? 'Stylus only (fingers scroll). Tap to allow finger ink.' : 'Finger ink allowed. Tap for stylus only.'}
-          onClick={() => setTools({ stylusOnly: !tools.stylusOnly })}
-        >
-          {tools.stylusOnly ? <PointerOff className="w-5 h-5" strokeWidth={1.75} /> : <Pointer className="w-5 h-5" strokeWidth={1.75} />}
-        </ToolDockButton>
+        {EXTRA_TOOLS.filter((x) => inBar(x.id)).map((x) => (
+          <ToolDockButton key={x.id} active={x.active} title={x.title} onClick={x.press}>{x.icon}</ToolDockButton>
+        ))}
 
         {/* =====================================================================
             1-TAP FAVORITE COLOR DOTS
             ===================================================================== */}
-        <div className={`bg-[rgba(128,128,128,0.22)] hidden sm:block flex-shrink-0 ${vertical ? 'w-5 h-px my-0.5' : 'h-5 w-px mx-0.5'}`} />
-
-        <div className={`hidden sm:flex items-center gap-1 ${vertical ? 'flex-col' : ''}`}>
+        {inBar('colors') && <div className={`bg-[rgba(128,128,128,0.22)] flex-shrink-0 ${vertical ? 'w-5 h-px my-0.5' : 'h-5 w-px mx-0.5'}`} />}
+        {inBar('colors') && <div className={`flex items-center gap-1 ${vertical ? 'flex-col' : ''}`}>
           {quickColors.map((color) => {
             const isSelected = currentStrokeColor.toLowerCase() === color.toLowerCase();
             return (
@@ -1003,23 +987,13 @@ export const Toolbar: React.FC<ToolbarProps> = (p) => {
               </button>
             );
           })}
-
-          {/* Plus dot for custom color */}
-          <button
-            onClick={() => selectTool(tools.tool, tools.tool === 'highlighter' ? 'hl' : tools.tool === 'shape' ? 'shape' : 'pen')}
-            className="min-w-[28px] min-h-[28px] w-7 h-7 rounded-full border border-dashed border-gray-400 dark:border-white/30 flex items-center justify-center text-gray-500 hover:text-gray-900 dark:hover:text-white transition active:scale-90"
-            title="Custom color..."
-          >
-            <Plus className="w-3.5 h-3.5" strokeWidth={2.5} />
-          </button>
-        </div>
+        </div>}
 
         {/* =====================================================================
             1-TAP WIDTH PRESET DOTS
             ===================================================================== */}
-        <div className={`bg-[rgba(128,128,128,0.22)] hidden sm:block flex-shrink-0 ${vertical ? 'w-5 h-px my-0.5' : 'h-5 w-px mx-0.5'}`} />
-
-        <div className={`hidden sm:flex items-center gap-1 px-0.5 ${vertical ? 'flex-col' : ''}`}>
+        {inBar('widths') && <div className={`bg-[rgba(128,128,128,0.22)] flex-shrink-0 ${vertical ? 'w-5 h-px my-0.5' : 'h-5 w-px mx-0.5'}`} />}
+        {inBar('widths') && <div className={`flex items-center gap-1 px-0.5 ${vertical ? 'flex-col' : ''}`}>
           {widthPresets.map((w, idx) => {
             const isSelected = Math.abs(currentStrokeWidth - w) < 0.8;
             const dotSize = idx === 0 ? 'w-2 h-2' : idx === 1 ? 'w-3 h-3' : 'w-4 h-4';
@@ -1036,9 +1010,70 @@ export const Toolbar: React.FC<ToolbarProps> = (p) => {
               </button>
             );
           })}
+        </div>}
+
+        {/* The colour in hand (its picker: the tool's own popover). */}
+        {!inBar('colors') && (
+          <button
+            onClick={() => dockPop.setOpen(dockPop.open === colorMenu ? null : colorMenu)}
+            disabled={!colored}
+            className="hidden min-[430px]:flex flex-shrink-0 w-10 h-10 items-center justify-center rounded-full glass-press disabled:opacity-30"
+            title="Colour and width"
+          >
+            <span className="w-6 h-6 rounded-full ring-2 ring-white/90 dark:ring-white/40 shadow-[0_0_0_2.5px_rgba(0,0,0,0.12)]" style={{ backgroundColor: currentStrokeColor }} />
+          </button>
+        )}
+
+        {/* The rest of the tools, and the bar's own options. */}
+        <div>
+          <ToolDockButton active={dockPop.open === 'dock'} title="More tools and toolbar options" onClick={() => dockPop.setOpen(dockPop.open === 'dock' ? null : 'dock')}>
+            <MoreHorizontal className="w-5 h-5" strokeWidth={1.75} />
+          </ToolDockButton>
+          {dockPop.open === 'dock' && (
+            // Keyed by what moves the bar under it: placed on the screen again each time.
+            <DockPopover key={`${dockPos}${p.dock.extras}`} position={dockPos}>
+              <div className="grid grid-cols-3 gap-2 mb-3">
+                {EXTRA_TOOLS.map((x) => (
+                  <button
+                    key={x.id}
+                    onClick={x.press}
+                    title={x.title}
+                    aria-pressed={x.active}
+                    className={`h-16 rounded-2xl flex flex-col items-center justify-center gap-1 text-xs font-medium ${x.active ? 'glass-chosen' : 'bg-ui-raised text-gray-700 dark:text-gray-200'}`}
+                  >
+                    {x.icon}
+                    {x.label}
+                  </button>
+                ))}
+              </div>
+              <Label>Place</Label>
+              <div className="flex p-0.5 rounded-xl bg-ui-raised mb-1" role="group" aria-label="Where the toolbar stands">
+                {(['left', 'bottom', 'right'] as DockEdge[]).map((e) => (
+                  <button
+                    key={e}
+                    onClick={() => p.onDock({ edge: e, along: 0.5 })}
+                    aria-pressed={dockPos === e}
+                    className={`flex-1 h-9 rounded-[10px] text-[13px] font-medium ${dockPos === e ? 'bg-white dark:bg-ui-high shadow-sm text-gray-900 dark:text-white' : 'text-gray-600 dark:text-gray-300'}`}
+                  >
+                    {e === 'left' ? 'Left' : e === 'right' ? 'Right' : 'Bottom'}
+                  </button>
+                ))}
+              </div>
+              <p className="text-xs leading-snug text-gray-500 dark:text-gray-400 mb-2">Or drag the bar by its handle, or hold it anywhere and move it. Tap the handle to shrink it.</p>
+              <Label>Also in the bar</Label>
+              {([['colors', 'Favourite colours'], ['widths', 'Line widths'], ['laser', 'Laser pointer'], ['hand', 'Hand'], ['finger', 'Finger ink']] as [DockExtra, string][]).map(([id, label]) => (
+                <label key={id} className="flex items-center justify-between min-h-[40px] text-sm cursor-pointer">
+                  {label}
+                  <Switch checked={p.dock.extras.includes(id)} onChange={(on) => p.onDock({ extras: on ? [...p.dock.extras, id] : p.dock.extras.filter((x) => x !== id) })} />
+                </label>
+              ))}
+            </DockPopover>
+          )}
         </div>
         </div>
-      </div>
+        </>
+        )}
+      </DockFrame>
 
       {/* Hidden file inputs */}
       <input

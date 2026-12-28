@@ -19,7 +19,7 @@ use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex, OnceLock};
 
-type Store = Mutex<HashMap<String, Arc<Vec<u8>>>>;
+type Store = Mutex<HashMap<String, (Arc<Vec<u8>>, Arc<Pdf>)>>;
 
 fn store() -> &'static Store {
     static STORE: OnceLock<Store> = OnceLock::new();
@@ -52,18 +52,15 @@ fn parse_paper_bg(paper: Option<&str>) -> AlphaColor<Srgb> {
     WHITE
 }
 
-/// Renders 1-based page `page_num` from `pdf_bytes` into premultiplied RGBA8 of exact `size`.
-/// When `sheet` `[sw, sh]` and `region` `[x0, y0, x1, y1]` (in sheet coords) are supplied, the
-/// page is fitted cleanly into `sheet` (centered, preserving aspect) and only `region` is drawn.
-pub fn render_pdf_page(
-    pdf_bytes: Arc<Vec<u8>>,
+/// Renders 1-based page `page_num` from a parsed `Pdf` into premultiplied RGBA8 of exact `size`.
+fn render_pdf_page_parsed(
+    pdf: &Pdf,
     page_num: usize,
     size: Size,
     paper: Option<&str>,
     sheet: Option<[f64; 2]>,
     region: Option<[f64; 4]>,
 ) -> Result<Level, String> {
-    let pdf = Pdf::new(pdf_bytes).map_err(|e| format!("pdf parse: {e:?}"))?;
     let idx = page_num
         .checked_sub(1)
         .filter(|&i| i < pdf.pages().len())
@@ -127,6 +124,21 @@ pub fn render_pdf_page(
     })
 }
 
+/// Renders 1-based page `page_num` from `pdf_bytes` into premultiplied RGBA8 of exact `size`.
+/// When `sheet` `[sw, sh]` and `region` `[x0, y0, x1, y1]` (in sheet coords) are supplied, the
+/// page is fitted cleanly into `sheet` (centered, preserving aspect) and only `region` is drawn.
+pub fn render_pdf_page(
+    pdf_bytes: Arc<Vec<u8>>,
+    page_num: usize,
+    size: Size,
+    paper: Option<&str>,
+    sheet: Option<[f64; 2]>,
+    region: Option<[f64; 4]>,
+) -> Result<Level, String> {
+    let pdf = Pdf::new(pdf_bytes).map_err(|e| format!("pdf parse: {e:?}"))?;
+    render_pdf_page_parsed(&pdf, page_num, size, paper, sheet, region)
+}
+
 /// `pdfRegister`: validates and stores raw PDF bytes for `pdfId`.
 /// Meta `{ pdfId }`, binary `data`: raw PDF bytes.
 /// Replies `{ ok, numPages }` or `{ ok: false, encrypted, error }`.
@@ -150,7 +162,7 @@ pub fn pdf_register(meta: &str, data: &[u8]) -> Result<(String, Vec<u8>), String
             store()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .insert(r.pdf_id, arc);
+                .insert(r.pdf_id, (arc, Arc::new(pdf)));
             Ok((json!({ "ok": true, "numPages": num_pages }).to_string(), Vec::new()))
         }
         Err(LoadPdfError::Decryption(e)) => Ok((
@@ -186,11 +198,11 @@ pub fn pdf_picture(meta: &str) -> Result<(String, Vec<u8>), String> {
     if !(r.width >= 1 && r.height >= 1) {
         return Err(format!("pdfPicture: invalid size {} x {}", r.width, r.height));
     }
-    let bytes = {
+    let pdf = {
         let g = store().lock().unwrap_or_else(|e| e.into_inner());
-        g.get(&r.pdf_id).cloned()
+        g.get(&r.pdf_id).map(|(_, p)| Arc::clone(p))
     };
-    let Some(bytes) = bytes else {
+    let Some(pdf) = pdf else {
         return Ok((json!({ "ok": false }).to_string(), Vec::new()));
     };
     let (page, paper, sheet, region) = (r.page, r.paper.clone(), r.sheet, r.region);
@@ -210,7 +222,7 @@ pub fn pdf_picture(meta: &str) -> Result<(String, Vec<u8>), String> {
         hs.finish()
     };
     let draw = Drawer(Arc::new(move |size: Size| {
-        render_pdf_page(Arc::clone(&bytes), page, size, paper.as_deref(), sheet, region)
+        render_pdf_page_parsed(&pdf, page, size, paper.as_deref(), sheet, region)
     }));
     canvas_service::library().insert_drawn(r.key, r.width, r.height, hash, draw);
     Ok((json!({ "ok": true }).to_string(), Vec::new()))
@@ -230,19 +242,22 @@ pub fn pdf_image(meta: &str) -> Result<(String, Vec<u8>), String> {
         width: u32,
     }
     let r: Req = serde_json::from_str(meta).map_err(|e| format!("pdfImage request: {e}"))?;
-    let bytes = store().lock().unwrap_or_else(|e| e.into_inner()).get(&r.pdf_id).cloned();
-    let Some(bytes) = bytes else {
+    let pdf = store()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&r.pdf_id)
+        .map(|(_, p)| Arc::clone(p));
+    let Some(pdf) = pdf else {
         return Ok((json!({ "ok": false }).to_string(), Vec::new()));
     };
     let (page, (pw, ph)) = {
-        let pdf = Pdf::new(Arc::clone(&bytes)).map_err(|e| format!("pdf parse: {e:?}"))?;
         let page = r.page.clamp(1, pdf.pages().len().max(1));
         let first = pdf.pages().get(page - 1).ok_or("a PDF without pages")?;
         (page, first.render_dimensions())
     };
     let w = r.width.clamp(1, 4096);
     let h = (f64::from(w) * f64::from(ph) / f64::from(pw.max(1e-3))).round().clamp(1.0, 16384.0) as u32;
-    let mut lv = render_pdf_page(bytes, page, Size { w, h }, Some("none"), None, None)?;
+    let mut lv = render_pdf_page_parsed(&pdf, page, Size { w, h }, Some("none"), None, None)?;
     // PNG keeps the colours without their alpha multiplied in.
     for p in lv.rgba.chunks_exact_mut(4).filter(|p| p[3] != 0 && p[3] != 255) {
         let a = u32::from(p[3]);
@@ -251,9 +266,13 @@ pub fn pdf_image(meta: &str) -> Result<(String, Vec<u8>), String> {
         }
     }
     let mut png = Vec::new();
-    image::codecs::png::PngEncoder::new(&mut png)
-        .write_image(&lv.rgba, lv.w, lv.h, image::ExtendedColorType::Rgba8)
-        .map_err(|e| format!("png: {e}"))?;
+    image::codecs::png::PngEncoder::new_with_quality(
+        &mut png,
+        image::codecs::png::CompressionType::Fast,
+        image::codecs::png::FilterType::Adaptive,
+    )
+    .write_image(&lv.rgba, lv.w, lv.h, image::ExtendedColorType::Rgba8)
+    .map_err(|e| format!("png: {e}"))?;
     Ok((json!({ "ok": true, "width": lv.w, "height": lv.h }).to_string(), png))
 }
 
@@ -268,17 +287,18 @@ pub(crate) fn register_and_insert_picture(
     paper: Option<String>,
     sheet: Option<[f64; 2]>,
 ) -> bool {
-    let arc = {
+    let pdf = {
         let mut g = store().lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(existing) = g.get(pdf_id) {
+        if let Some((_, existing)) = g.get(pdf_id) {
             Arc::clone(existing)
         } else {
             let a = Arc::new(raw_bytes.to_vec());
-            if Pdf::new(Arc::clone(&a)).is_err() {
+            let Ok(parsed) = Pdf::new(Arc::clone(&a)) else {
                 return false;
-            }
-            g.insert(pdf_id.to_string(), Arc::clone(&a));
-            a
+            };
+            let parsed = Arc::new(parsed);
+            g.insert(pdf_id.to_string(), (a, Arc::clone(&parsed)));
+            parsed
         }
     };
     let hash = {
@@ -287,7 +307,7 @@ pub(crate) fn register_and_insert_picture(
         hs.finish()
     };
     let draw = Drawer(Arc::new(move |size: Size| {
-        render_pdf_page(Arc::clone(&arc), page, size, paper.as_deref(), sheet, None)
+        render_pdf_page_parsed(&pdf, page, size, paper.as_deref(), sheet, None)
     }));
     canvas_service::library().insert_drawn(key, width.max(1), height.max(1), hash, draw);
     true

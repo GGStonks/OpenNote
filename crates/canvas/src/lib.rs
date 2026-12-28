@@ -23,6 +23,7 @@
 pub mod cast;
 pub mod cull;
 pub mod frame;
+pub mod glass;
 pub mod gpu;
 pub mod host;
 pub mod ink;

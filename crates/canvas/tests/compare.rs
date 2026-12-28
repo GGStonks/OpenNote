@@ -13,9 +13,12 @@ use serde_json::Value;
 
 /// The reference strokes on an 816 x 1056 page: rows 0-3 fountain pen, 4 ballpoint, 5 highlighter.
 pub fn reference_page() -> Vec<Stroke> {
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../bench/rust-ref/ink.json");
+    // `RUST_REF` names the file where the tests run on a device.
+    let path = std::env::var("RUST_REF").unwrap_or_else(|_| {
+        concat!(env!("CARGO_MANIFEST_DIR"), "/../../bench/rust-ref/ink.json").into()
+    });
     let refs: Value = serde_json::from_str(
-        &std::fs::read_to_string(path)
+        &std::fs::read_to_string(&path)
             .expect("run npm run bench:rustref -- bench/rust-ref/ink.json"),
     )
     .unwrap();
@@ -265,11 +268,7 @@ fn gpu_paper_follows_the_pages_css_paper() {
     let (device, queue, name) = pc_device().expect("a GPU or software Vulkan on the PC");
     println!("Paper GPU: {name}");
     let mut canvas = GpuCanvas::new(device, queue, wgpu::TextureFormat::Rgba8Unorm);
-    let empty_scene = canvas.upload(&Scene {
-        caps: vec![],
-        flat: vec![],
-        ops: vec![],
-    });
+    let empty_scene = canvas.upload(&Scene::default());
     type C = [f64; 4];
     let over = |c: [f64; 3], s: C, on: bool| {
         if on {
@@ -374,6 +373,7 @@ fn gpu_paper_follows_the_pages_css_paper() {
                         scene: &empty_scene,
                         tf: Transform::scale(zoom as f32, ox as f32, oy as f32),
                         paper: Some(paper),
+                        clip: None,
                     }],
                 };
                 let gpu = render_frame_offscreen(&mut canvas, w, h, &frame);
@@ -422,11 +422,7 @@ fn gpu_paper_custom_pattern_color() {
     let (device, queue, name) = pc_device().expect("a GPU or software Vulkan on the PC");
     println!("Paper Pattern Color GPU: {name}");
     let mut canvas = GpuCanvas::new(device, queue, wgpu::TextureFormat::Rgba8Unorm);
-    let empty_scene = canvas.upload(&Scene {
-        caps: vec![],
-        flat: vec![],
-        ops: vec![],
-    });
+    let empty_scene = canvas.upload(&Scene::default());
 
     let (w, h) = (200u32, 200u32);
     let color = PaperColor::Name("white".to_string());
@@ -451,6 +447,7 @@ fn gpu_paper_custom_pattern_color() {
                 scene: &empty_scene,
                 tf: Transform::scale(1.0, 0.0, 0.0),
                 paper: Some(paper),
+                clip: None,
             }],
         };
         let gpu = render_frame_offscreen(&mut canvas, w, h, &frame);

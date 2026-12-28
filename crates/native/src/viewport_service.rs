@@ -73,6 +73,19 @@ fn extrapolation_weight(v_ms: f64) -> f64 {
 const HISTORY: usize = 64;
 const QUEUE: usize = 512;
 const FINGERS: usize = 10;
+// The writing hand on the glass, by the contact's radius (view points). Recorded on an iPad Pro
+// (tests/data/palm.json): fingertips 10-42, a thumb lying flat in a pinch 52-63, the hand 42-115,
+// sliding up to 38 px in the 9-160 ms before iOS takes its touches back (cancelled).
+/// From here on a contact is the hand: it never moves the camera.
+const PALM_RADIUS: f64 = 68.0;
+/// From here on it may be the hand or a flat thumb: the camera waits to take it.
+const BROAD_RADIUS: f64 = 47.0;
+/// A broad contact beside a finger smaller than this is a pinch's thumb.
+const PARTNER_RADIUS: f64 = 36.0;
+/// A broad contact alone is a thumb once down this long (iOS had taken every palm back by then).
+const BROAD_WAIT_MS: f64 = 200.0;
+/// Contacts landing this close before the palm are the same hand.
+const HAND_MS: f64 = 100.0;
 /// Ticks kept for the bench (`viewportTrace`), only while it asks.
 const TRACE: usize = 8192;
 
@@ -84,6 +97,18 @@ struct Sample {
     x: f64,
     y: f64,
     t: f64,
+}
+
+/// A contact on the note, whether or not the camera holds it (`View::held`).
+#[derive(Clone, Copy, Debug)]
+struct Contact {
+    id: i64,
+    /// When it landed (ms).
+    at: f64,
+    /// Its radius (view points; 0 where the shell does not know it: taken as a fingertip).
+    r: f64,
+    /// It came down with the palm: never the camera's, though the palm goes first.
+    refused: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -200,6 +225,8 @@ struct View {
     /// Fingers waiting for their time, and the ids taken (Began accepted, not yet ended).
     queue: VecDeque<Sample>,
     held: Vec<i64>,
+    /// Everything down on the note, the hand included.
+    contacts: Vec<Contact>,
     fingers: Vec<Finger>,
     /// The newest cameras, by tick (a ring).
     hist: [CamRec; HISTORY],
@@ -257,6 +284,7 @@ fn with_view<R>(f: impl FnOnce(&mut View) -> R) -> R {
         pushed_missing: 0,
         queue: VecDeque::with_capacity(QUEUE),
         held: Vec::with_capacity(FINGERS),
+        contacts: Vec::with_capacity(FINGERS),
         fingers: Vec::with_capacity(FINGERS),
         hist: [CamRec::default(); HISTORY],
         hist_n: 0,
@@ -288,51 +316,106 @@ fn owned(v: &View) -> bool {
 /// (x, y) web view points, `t_ms` its own time on the shells' clock (None: now). True when the
 /// camera holds it.
 pub fn touch(id: i64, phase: i32, x: f64, y: f64, t_ms: Option<f64>) -> bool {
-    let Some(phase) = Phase::from_code(phase) else {
+    touch_sized(id, phase, x, y, t_ms, 0.0)
+}
+
+/// The palm landed: what came down with it is the same hand and is let go (a finger down for longer
+/// is the other hand's, and goes on), and a page still gliding stops under it.
+fn palm_landed(v: &mut View, palm: i64, t: f64) {
+    for i in 0..v.contacts.len() {
+        let c = &mut v.contacts[i];
+        if c.id != palm && t - c.at > HAND_MS {
+            continue;
+        }
+        c.refused = true;
+        let id = c.id;
+        if !v.held.contains(&id) {
+            continue;
+        }
+        v.held.retain(|h| *h != id);
+        v.queue.retain(|s| s.id != id);
+        if let Some((x, y, _)) = v.fingers.iter().find(|f| f.id == id).map(|f| f.fed) {
+            v.queue.push_back(Sample { id, phase: Phase::Cancelled, x, y, t });
+        }
+    }
+    if v.held.is_empty() && v.vp.moving() {
+        v.vp.pen(true);
+        v.vp.pen(false);
+    }
+}
+
+/// Whether the camera takes contact `c` now.
+fn admits(v: &View, c: &Contact, t: f64) -> bool {
+    !c.refused
+        && (c.r < BROAD_RADIUS
+            || t - c.at >= BROAD_WAIT_MS
+            || v.contacts
+                .iter()
+                .any(|o| o.id != c.id && !o.refused && o.r < PARTNER_RADIUS))
+}
+
+/// [`touch`] with the contact's radius (view points; 0: not known, taken as a fingertip). The
+/// writing hand never moves the camera ([`PALM_RADIUS`]); a contact that may be a flat thumb is
+/// taken, from where it then is, once it shows it is one ([`admits`]).
+pub fn touch_sized(id: i64, phase: i32, x: f64, y: f64, t_ms: Option<f64>, r: f64) -> bool {
+    let Some(mut phase) = Phase::from_code(phase) else {
         return false;
     };
     if !(x.is_finite() && y.is_finite()) {
         return false;
     }
+    let r = if r.is_finite() { r } else { 0.0 };
     let now = clock_ms();
+    // A time from the future (another clock) or far past is not the event's.
+    let t = t_ms
+        .filter(|t| t.is_finite() && *t <= now + 50.0 && *t > now - 1000.0)
+        .unwrap_or(now);
     with_view(|v| {
         let l = v.vp.layout();
         let (cx, cy) = l.client_of_web(x, y);
-        let held = v.held.contains(&id);
-        match phase {
-            Phase::Began if !held => {
-                if !(owned(v) && l.accepts(cx, cy)) || v.held.len() >= FINGERS || v.vp.pinned() {
-                    return false;
-                }
-                v.held.push(id);
-            }
-            Phase::Began | Phase::Moved => {
-                if !held {
-                    return false;
-                }
-            }
-            Phase::Ended | Phase::Cancelled => {
-                if !held {
-                    return false;
-                }
-                v.held.retain(|h| *h != id);
-            }
-        }
         let [vx, vy, _, _] = l.view;
-        // How late the sample reached Rust (the main thread's delay).
-        if let (Some(r), Some(t)) = (v.rec.as_mut(), t_ms.filter(|t| t.is_finite() && *t <= now + 50.0)) {
-            r.arrived(now - t);
+        let known = v.contacts.iter().position(|c| c.id == id);
+        match (phase, known) {
+            (Phase::Began, None) => {
+                if !(owned(v) && l.accepts(cx, cy)) || v.contacts.len() >= FINGERS || v.vp.pinned() {
+                    return false;
+                }
+                let refused = v.contacts.iter().any(|c| c.r >= PALM_RADIUS);
+                v.contacts.push(Contact { id, at: t, r, refused });
+                if r >= PALM_RADIUS {
+                    palm_landed(v, id, t);
+                }
+            }
+            (_, None) => return false,
+            (Phase::Began | Phase::Moved, Some(i)) => {
+                // A palm often touches with its edge first and spreads.
+                let c = &mut v.contacts[i];
+                if r >= PALM_RADIUS && c.r < PALM_RADIUS && t - c.at <= HAND_MS {
+                    c.r = r;
+                    palm_landed(v, id, t);
+                }
+            }
+            (Phase::Ended | Phase::Cancelled, Some(i)) => {
+                v.contacts.swap_remove(i);
+            }
         }
-        let s = Sample {
-            id,
-            phase,
-            x: cx - vx,
-            y: cy - vy,
-            // A time from the future (another clock) or far past is not the event's.
-            t: t_ms
-                .filter(|t| t.is_finite() && *t <= now + 50.0 && *t > now - 1000.0)
-                .unwrap_or(now),
-        };
+        if matches!(phase, Phase::Ended | Phase::Cancelled) {
+            if !v.held.contains(&id) {
+                return false;
+            }
+            v.held.retain(|h| *h != id);
+        } else if !v.held.contains(&id) {
+            if !v.contacts.iter().any(|c| c.id == id && admits(v, c, t)) {
+                return false;
+            }
+            v.held.push(id);
+            phase = Phase::Began;
+        }
+        // How late the sample reached Rust (the main thread's delay).
+        if let (Some(rec), Some(t)) = (v.rec.as_mut(), t_ms.filter(|t| t.is_finite() && *t <= now + 50.0)) {
+            rec.arrived(now - t);
+        }
+        let s = Sample { id, phase, x: cx - vx, y: cy - vy, t };
         if v.queue.len() >= QUEUE {
             if let Some(old) = v.queue.pop_front() {
                 feed(v, old);
@@ -362,6 +445,7 @@ pub fn pen(down: bool) -> Option<String> {
         }
         v.queue.clear();
         v.held.clear();
+        v.contacts.clear();
         v.fingers.clear();
         let seq = v.vp.camera().seq;
         v.vp.pen(true);
@@ -1054,6 +1138,7 @@ pub fn viewport_layout(meta: &str) -> Result<(String, Vec<u8>), String> {
         v.vp.set_layout(req.layout);
         if !owned(v) {
             v.held.clear();
+            v.contacts.clear();
             v.shown = None;
         }
         if !was {
@@ -1199,8 +1284,8 @@ pub fn viewport_shown(meta: &str) -> Result<(String, Vec<u8>), String> {
 
 #[derive(Deserialize)]
 struct TouchReq {
-    /// [id, phase, x, y] or [id, phase, x, y, t] (web view points; t ms on the shells' clock), as
-    /// a shell sends them.
+    /// [id, phase, x, y], and optionally t and the contact's radius (web view points; t ms on the
+    /// shells' clock), as a shell sends them.
     touches: Vec<Vec<f64>>,
 }
 
@@ -1210,7 +1295,7 @@ pub fn viewport_touch(meta: &str) -> Result<(String, Vec<u8>), String> {
     let taken: Vec<bool> = req
         .touches
         .iter()
-        .map(|t| t.len() >= 4 && touch(t[0] as i64, t[1] as i32, t[2], t[3], t.get(4).copied()))
+        .map(|t| t.len() >= 4 && touch_sized(t[0] as i64, t[1] as i32, t[2], t[3], t.get(4).copied(), t.get(5).copied().unwrap_or(0.0)))
         .collect();
     Ok((json!({ "taken": taken }).to_string(), Vec::new()))
 }
@@ -1291,34 +1376,35 @@ pub extern "C" fn opennote_viewport_touch(id: i64, phase: i32, x: f64, y: f64) -
     std::panic::catch_unwind(|| touch(id, phase, x, y, None)).unwrap_or(false)
 }
 
-/// The fingers of one touch event: `n` samples of five doubles each, [id, phase, x, y, t] (web
-/// view points, `t` seconds on the shells' clock: `UITouch.timestamp`), in time order, coalesced
-/// samples included. Returns how many the camera holds. Main thread; returns at once.
+/// The fingers of one touch event: `n` samples of six doubles each, [id, phase, x, y, t, radius]
+/// (web view points, `t` seconds on the shells' clock: `UITouch.timestamp`; the contact's radius,
+/// `majorRadius`, 0 where it is not known), in time order, coalesced samples included. Returns how many the camera holds. Main thread; returns at once.
 ///
 /// # Safety
-/// `samples` must point to `5 * n` readable doubles (or be null with `n` 0).
+/// `samples` must point to `6 * n` readable doubles (or be null with `n` 0).
 #[no_mangle]
 pub unsafe extern "C" fn opennote_viewport_touches(samples: *const f64, n: i32) -> i32 {
     if samples.is_null() || n <= 0 {
         return 0;
     }
-    // SAFETY: the caller guarantees 5 * n doubles at `samples`.
-    let s = unsafe { std::slice::from_raw_parts(samples, n as usize * 5) };
+    // SAFETY: the caller guarantees 6 * n doubles at `samples`.
+    let s = unsafe { std::slice::from_raw_parts(samples, n as usize * 6) };
     std::panic::catch_unwind(|| touches(s)).unwrap_or(0)
 }
 
-/// [id, phase, x, y, t s] samples (see [`opennote_viewport_touches`]).
+/// [id, phase, x, y, t s, radius] samples (see [`opennote_viewport_touches`]).
 pub fn touches(s: &[f64]) -> i32 {
-    s.as_chunks::<5>()
+    s.as_chunks::<6>()
         .0
         .iter()
         .map(|c| {
-            i32::from(touch(
+            i32::from(touch_sized(
                 c[0] as i64,
                 c[1] as i32,
                 c[2],
                 c[3],
                 Some(c[4] * 1000.0),
+                c[5],
             ))
         })
         .sum()
@@ -1581,6 +1667,108 @@ mod tests {
         let (newest, pushes) = pan_with_page(false);
         assert!(newest.iter().all(|n| *n), "{newest:?}");
         assert!(pushes <= 2, "{pushes} pushes");
+        reset();
+    }
+
+    /// Touches recorded on an iPad Pro (tests/data/palm.json: [ms, finger, phase, x, y, radius]), one
+    /// finger scrolling: how far the camera went (view px at the zoom shown) and the zoom's change.
+    fn replay(landing: &Value) -> (f64, f64) {
+        reset();
+        let mut l: Value = serde_json::from_str(&layout()).unwrap();
+        l["layout"]["view"] = json!([0, 0, 1032, 1376]);
+        l["layout"]["content"] = json!([1032, 6000]);
+        l["layout"]["follow"] = json!(false);
+        l["layout"]["single"] = json!(true);
+        l["adopt"] = json!({ "zoom": 2, "sl": 500, "st": 2000, "sub": [0, 0], "fit": null });
+        viewport_layout(&l.to_string()).unwrap();
+        let cam = || with_view(|v| (v.vp.camera().x, v.vp.camera().y, v.vp.camera().ez));
+        let start = cam();
+        let t0 = clock_ms() - 900.0;
+        let touches: Vec<Vec<f64>> = serde_json::from_value(landing["touches"].clone()).unwrap();
+        let (mut next, mut k, mut far, mut zoom) = (0, 0, 0f64, 0f64);
+        while next < touches.len() || k * 8 < touches.last().unwrap()[0] as usize + 200 {
+            let now = k as f64 * 8.0;
+            while next < touches.len() && touches[next][0] <= now {
+                let s = &touches[next];
+                touch_sized(s[1] as i64, s[2] as i32, s[3], s[4], Some(t0 + s[0]), s[5]);
+                next += 1;
+            }
+            draw_tick(t0 + now + 8.0);
+            let c = cam();
+            far = far.max((c.0 - start.0).hypot(c.1 - start.1));
+            zoom = zoom.max((c.2 / start.2 - 1.0).abs());
+            k += 1;
+        }
+        (far, zoom)
+    }
+
+    #[test]
+    fn a_hand_resting_to_write_leaves_the_page_still_and_fingers_move_it() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        let rec: Value = serde_json::from_str(include_str!("../tests/data/palm.json")).unwrap();
+        let run = |kind: &str| -> Vec<(f64, f64, f64)> {
+            rec[kind].as_array().unwrap().iter().map(|g| {
+                let (far, zoom) = replay(g);
+                (g["at"].as_f64().unwrap(), far, zoom)
+            }).collect()
+        };
+        let palm = run("palm");
+        let fingers = run("finger");
+        reset();
+        assert!(fingers.iter().all(|f| f.1 > 60.0), "fingers that did not move the page: {fingers:?}");
+        let moved: Vec<_> = palm.iter().filter(|p| p.1 > 0.0 || p.2 > 0.0).collect();
+        assert!(moved.is_empty(), "{} of {} landings moved the page: {moved:?}", moved.len(), palm.len());
+    }
+
+    #[test]
+    fn a_palm_stops_a_glide_leaves_the_other_hands_finger_and_a_flat_thumb_scrolls() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        let period = 1000.0 / 120.0;
+        let y = || with_view(|v| v.vp.camera().y);
+        let start = || {
+            reset();
+            let mut l: Value = serde_json::from_str(&layout()).unwrap();
+            l["layout"]["follow"] = json!(false);
+            l["layout"]["single"] = json!(true);
+            viewport_layout(&l.to_string()).unwrap();
+            clock_ms() - 900.0
+        };
+        // One finger of radius `r` going up `n` samples at 8 px each, from sample `from` on.
+        let drag = |t0: f64, r: f64, from: usize, n: usize| {
+            for i in from..from + n {
+                let t = t0 + i as f64 * period;
+                touch_sized(1, i32::from(i > 0), 300.0, 900.0 - 8.0 * i as f64, Some(t), r);
+                draw_tick(t + period);
+            }
+        };
+        // A fling: the hand landing stops it, and moves nothing itself.
+        let t0 = start();
+        drag(t0, 20.0, 0, 20);
+        let mut t = t0 + 20.0 * period;
+        touch_sized(1, 2, 300.0, 748.0, Some(t), 20.0);
+        draw_tick(t + period);
+        assert!(with_view(|v| v.vp.moving()), "no glide to stop");
+        assert!(!touch_sized(2, 0, 700.0, 600.0, Some(t + period), 83.0));
+        let at = y();
+        for i in 2..30 {
+            t += period;
+            touch_sized(2, 1, 700.0 + i as f64, 600.0, Some(t), 83.0);
+            draw_tick(t + period);
+        }
+        assert_eq!(y(), at, "the page went on under the hand");
+        // A finger scrolling when the hand lands beside it goes on.
+        let t0 = start();
+        drag(t0, 20.0, 0, 20);
+        let at = y();
+        assert!(!touch_sized(2, 0, 700.0, 600.0, Some(t0 + 20.0 * period), 94.0));
+        drag(t0, 20.0, 20, 20);
+        assert!(at - y() > 140.0, "the other hand's scroll stopped: {}", at - y());
+        // A flat thumb alone scrolls once down longer than any palm iOS let through, without a jump.
+        let t0 = start();
+        drag(t0, 52.0, 0, 24);
+        assert_eq!(y(), 0.0, "taken before it could be told from a palm");
+        drag(t0, 52.0, 24, 36);
+        assert!((-300.0..-240.0).contains(&y()), "{}", y());
         reset();
     }
 

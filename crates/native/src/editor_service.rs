@@ -738,6 +738,7 @@ fn handle_down(st: &mut EditorState, inp: &TouchInput) -> Value {
                 inp.force as f32,
                 inp.t as f32,
                 st.cfg.width as f32,
+                parse_color_u32(&st.cfg.color),
             );
             let preview = Stroke {
                 id: "live".into(),
@@ -1004,6 +1005,7 @@ fn handle_move_core(st: &mut EditorState, inp: &TouchInput) -> MoveOutcome {
                 inp.force as f32,
                 inp.t as f32,
                 st.cfg.width as f32,
+                parse_color_u32(&st.cfg.color),
             );
             preview.points.clear();
             preview.points.extend_from_slice(live.points());

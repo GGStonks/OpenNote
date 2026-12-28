@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { Switch } from './Switch';
 import { PageOrientation, PageSize, PaperColor, PaperStyle } from '../types';
 import { PAGE_SIZES, PAPER_COLOR_OPTIONS, PAPER_STYLE_OPTIONS, SetupPatch } from '../editor/pageSetup';
 import { PAPER_COLORS, paperBackground, paperHex } from './CanvasPage';
@@ -18,7 +19,7 @@ export interface PaperValues {
 }
 
 const Label: React.FC<{ children: React.ReactNode }> = ({ children }) => (
-  <div className="text-[11px] font-bold text-gray-400 uppercase tracking-wider mb-2 mt-2.5 first:mt-0.5">{children}</div>
+  <div className="text-[13px] font-semibold text-gray-500 dark:text-gray-400 mb-2 mt-2.5 first:mt-0.5">{children}</div>
 );
 
 const chip = (on: boolean) =>
@@ -107,12 +108,7 @@ export const PaperPicker: React.FC<{
       {onToggleAdaptDarkPaper && (
         <div className="pt-2.5 mt-2.5 border-t border-gray-200/60 dark:border-white/10 flex items-center justify-between">
           <span className="text-xs font-medium text-gray-700 dark:text-gray-300">Auto-adapt paper to dark mode</span>
-          <input
-            type="checkbox"
-            checked={adaptDarkPaper ?? true}
-            onChange={(e) => onToggleAdaptDarkPaper(e.target.checked)}
-            className="w-4 h-4 accent-blue-600 rounded cursor-pointer"
-          />
+          <Switch label="Auto-adapt paper to dark mode" checked={adaptDarkPaper ?? true} onChange={onToggleAdaptDarkPaper} />
         </div>
       )}
     </div>

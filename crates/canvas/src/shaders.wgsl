@@ -2,17 +2,20 @@
 //
 // Page px go to device px through `m` and `t` (d = m * p + t); `px` is device px per page px.
 // Capsules are drawn as instanced quads around each capsule, their coverage from the exact signed
-// distance (sdPiece, as the canvas renderer's), either into the coverage texture (cov = 1: the
-// union of a colour run by max blend, composited once) or straight to the target (hatches).
+// distance (the canvas renderer's sdPiece, in the capsule's own axes), either into the coverage
+// texture (`fs_cov`: the union of a colour run by max blend, composited once) or straight to the
+// target (`fs_caps`: hatches).
 
 struct Uniforms {
-  m: mat2x2<f32>,
+  // The matrix's two columns. Not a mat2x2: GLES lays one out in 32 bytes (std140), not these 16,
+  // and every field after it was read from the wrong place (nothing drawn on a Mali-G52).
+  m: vec4<f32>,
   t: vec2<f32>,
   size: vec2<f32>,
   px: f32,
   glow: f32,
   glow_pad: f32,
-  cov: u32,
+  pad: u32,
   col: vec4<f32>,
   // Paper (fs_paper): the app's paperBackground (src/components/CanvasPage.tsx) in page px.
   p_style: u32,
@@ -37,6 +40,8 @@ struct Uniforms {
 @group(0) @binding(0) var<uniform> u: Uniforms;
 @group(1) @binding(0) var cov_tex: texture_2d<f32>;
 
+fn turn(p: vec2<f32>) -> vec2<f32> { return u.m.xy * p.x + u.m.zw * p.y; }
+
 fn clip(d: vec2<f32>) -> vec4<f32> {
   return vec4<f32>(d.x / u.size.x * 2.0 - 1.0, 1.0 - d.y / u.size.y * 2.0, 0.0, 1.0);
 }
@@ -49,67 +54,96 @@ struct CapIn {
   @location(2) col: vec4<f32>,
 };
 
+// A capsule in its own axes: x along it from its first circle, y across. What the corners hand the
+// pixels is kept to 24 bytes: a page of writing is some 80,000 capsules a frame, and a tile-based
+// GPU (Mali) writes every corner to memory and reads it back.
+struct Cap {
+  pos: vec4<f32>,
+  p: vec2<f32>,
+  // (first radius, sine of the sides' slant, its tangent, length); a circle inside the other's: 0s.
+  shape: vec4<f32>,
+};
+
+fn capsule(vi: u32, c: CapIn) -> Cap {
+  let corner = vec2<f32>(f32(vi & 1u), f32(vi >> 1u));
+  // Coverage ends half a device px outside the outline (`coverage`): 0.6 holds every pixel of it
+  // (at 1.5 a page of writing cost a Mali-G52 a sixth more).
+  let R = max(c.a.z, c.b.z) + (0.6 + u.glow_pad) / u.px;
+  let ab = c.b.xy - c.a.xy;
+  let len = length(ab);
+  let dr = c.a.z - c.b.z;
+  var un = vec2<f32>(1.0, 0.0);
+  var at = c.a.xy;
+  var shape = vec4<f32>(c.a.z, 0.0, 0.0, 0.0);
+  if (len * len > dr * dr + 1e-9) {
+    un = ab / len;
+    let sn = dr / len;
+    shape = vec4<f32>(c.a.z, sn, sn / sqrt(1.0 - sn * sn), len);
+  } else if (dr < 0.0) {
+    at = c.b.xy;
+    shape.x = c.b.z;
+  }
+  var o: Cap;
+  o.p = vec2<f32>(mix(-R, shape.w + R, corner.x), mix(-R, R, corner.y));
+  o.shape = shape;
+  o.pos = clip(turn(at + un * o.p.x + vec2<f32>(-un.y, un.x) * o.p.y) + u.t);
+  return o;
+}
+
+/** The distance to the outline of the two circles and the lines tangent to both (negative inside):
+    to the circle, of all those between the two, whose edge is nearest. */
+fn cap_distance(p: vec2<f32>, shape: vec4<f32>) -> f32 {
+  let y = abs(p.y);
+  let x = clamp(p.x - y * shape.z, 0.0, shape.w);
+  return length(vec2<f32>(p.x - x, y)) - shape.x + shape.y * x;
+}
+
+fn coverage(p: vec2<f32>, shape: vec4<f32>) -> f32 {
+  let d = cap_distance(p, shape);
+  if (u.glow > 0.0) {
+    let sg = u.glow * 0.5;
+    let rr = 2.0 * shape.x - shape.y * shape.w;
+    return max(0.0, 1.0 / (1.0 + exp(1.702 * d / sg)) - 1.0 / (1.0 + exp(1.702 * (d + rr) / sg)));
+  }
+  return clamp(0.5 - d * u.px, 0.0, 1.0);
+}
+
+struct CovOut {
+  @builtin(position) pos: vec4<f32>,
+  @location(0) p: vec2<f32>,
+  @location(1) @interpolate(flat) shape: vec4<f32>,
+};
+
+@vertex
+fn vs_cov(@builtin(vertex_index) vi: u32, c: CapIn) -> CovOut {
+  let k = capsule(vi, c);
+  return CovOut(k.pos, k.p, k.shape);
+}
+
+// Under MAX blend in the coverage pass, writing 0.0 is a no-op and avoids TBDR shader-kill cost.
+@fragment
+fn fs_cov(i: CovOut) -> @location(0) vec4<f32> {
+  return vec4<f32>(coverage(i.p, i.shape), 0.0, 0.0, 1.0);
+}
+
+// Capsules in their own colours, straight onto the picture (a hatch).
 struct CapOut {
   @builtin(position) pos: vec4<f32>,
   @location(0) p: vec2<f32>,
-  @location(1) @interpolate(flat) a: vec3<f32>,
-  @location(2) @interpolate(flat) b: vec3<f32>,
-  @location(3) @interpolate(flat) col: vec4<f32>,
+  @location(1) @interpolate(flat) shape: vec4<f32>,
+  @location(2) @interpolate(flat) col: vec4<f32>,
 };
 
 @vertex
 fn vs_caps(@builtin(vertex_index) vi: u32, c: CapIn) -> CapOut {
-  let corner = vec2<f32>(f32(vi & 1u), f32(vi >> 1u));
-  let R = max(c.a.z, c.b.z) + (1.5 + u.glow_pad) / u.px;
-  let ab = c.b.xy - c.a.xy;
-  let L = length(ab);
-  var un = vec2<f32>(1.0, 0.0);
-  if (L > 1e-6) { un = ab / L; }
-  let p = c.a.xy + un * mix(-R, L + R, corner.x) + vec2<f32>(-un.y, un.x) * mix(-R, R, corner.y);
-  var o: CapOut;
-  o.p = p;
-  o.a = c.a;
-  o.b = c.b;
-  o.col = c.col;
-  o.pos = clip(u.m * p + u.t);
-  return o;
-}
-
-fn cro(x: vec2<f32>, y: vec2<f32>) -> f32 { return x.x * y.y - x.y * y.x; }
-
-fn sd_piece(p0: vec2<f32>, pa: vec2<f32>, pb: vec2<f32>, ra: f32, rb: f32) -> f32 {
-  let ba = pb - pa;
-  let h = dot(ba, ba);
-  let dr = ra - rb;
-  if (h <= dr * dr + 1e-9) {
-    if (ra >= rb) { return length(p0 - pa) - ra; }
-    return length(p0 - pb) - rb;
-  }
-  let p = p0 - pa;
-  var q = vec2<f32>(dot(p, vec2<f32>(ba.y, -ba.x)), dot(p, ba)) / h;
-  q.x = abs(q.x);
-  let c = vec2<f32>(sqrt(h - dr * dr), dr);
-  let k = cro(c, q);
-  let mm = dot(c, q);
-  let n = dot(q, q);
-  if (k < 0.0) { return sqrt(h * n) - ra; }
-  if (k > c.x) { return sqrt(h * (n + 1.0 - 2.0 * q.y)) - rb; }
-  return mm - ra;
+  let k = capsule(vi, c);
+  return CapOut(k.pos, k.p, k.shape, c.col);
 }
 
 @fragment
 fn fs_caps(i: CapOut) -> @location(0) vec4<f32> {
-  let d = sd_piece(i.p, i.a.xy, i.b.xy, i.a.z, i.b.z);
-  var cov: f32;
-  if (u.glow > 0.0) {
-    let sg = u.glow * 0.5;
-    let rr = i.a.z + i.b.z;
-    cov = 1.0 / (1.0 + exp(1.702 * d / sg)) - 1.0 / (1.0 + exp(1.702 * (d + rr) / sg));
-  } else {
-    cov = clamp(0.5 - d * u.px, 0.0, 1.0);
-  }
+  let cov = coverage(i.p, i.shape);
   if (cov <= 0.004) { discard; }
-  if (u.cov == 1u) { return vec4<f32>(cov, 0.0, 0.0, cov); }
   return vec4<f32>(i.col.rgb * i.col.a * cov, i.col.a * cov);
 }
 
@@ -117,7 +151,7 @@ fn fs_caps(i: CapOut) -> @location(0) vec4<f32> {
 
 @vertex
 fn vs_flat(@location(0) pos: vec2<f32>) -> @builtin(position) vec4<f32> {
-  return clip(u.m * pos + u.t);
+  return clip(turn(pos) + u.t);
 }
 
 @fragment
@@ -142,6 +176,12 @@ fn fs_compose(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
   return u.col * cov;
 }
 
+/** A group (`Op::Group`), drawn into a texture of its own, over the target. */
+@fragment
+fn fs_group(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+  return textureLoad(cov_tex, vec2<i32>(pos.xy), 0);
+}
+
 /** Clears the coverage texture within the scissor. */
 @fragment
 fn fs_zero() -> @location(0) vec4<f32> {
@@ -159,7 +199,7 @@ struct PageOut {
 fn vs_page(@location(0) pos: vec2<f32>) -> PageOut {
   var o: PageOut;
   o.p = pos;
-  o.pos = clip(u.m * pos + u.t);
+  o.pos = clip(turn(pos) + u.t);
   return o;
 }
 
@@ -258,7 +298,7 @@ fn vs_pic(@builtin(vertex_index) vi: u32) -> PicOut {
   let p = u.i_quad.xy + wh * 0.5 + vec2<f32>(d.x * cs - d.y * sn, d.x * sn + d.y * cs);
   var o: PicOut;
   o.l = l;
-  o.pos = clip(u.m * p + u.t);
+  o.pos = clip(turn(p) + u.t);
   return o;
 }
 

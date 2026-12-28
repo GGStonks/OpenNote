@@ -203,7 +203,7 @@ export const PageThumb: React.FC<{
   );
 });
 
-/** Library card: the note's first page, cut to the card's height. */
+/** Library card: the note's first page, cut at a letter page's height. */
 export const NoteThumb: React.FC<{ note: NoteDocument }> = React.memo(({ note }) => {
   const wrapRef = useRef<HTMLDivElement>(null);
   const setup = useMemo(() => (note.pages[0] && note.sheets?.length ? surfaceLayout(note).sheets[0] : null), [note]);
@@ -218,7 +218,7 @@ export const NoteThumb: React.FC<{ note: NoteDocument }> = React.memo(({ note })
   }, []);
   const scale = setup ? cardWidth / setup.width : 0.2;
   return (
-    <div ref={wrapRef} className="w-full overflow-hidden relative" style={{ height: Math.min(192, (setup?.height ?? 1056) * scale) }}>
+    <div ref={wrapRef} className="w-full overflow-hidden relative" style={{ height: Math.min((cardWidth * 22) / 17, setup ? setup.height * scale : Infinity) }}>
       {page && setup && (
         <PageThumb
           page={page}

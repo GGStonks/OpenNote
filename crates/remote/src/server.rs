@@ -20,8 +20,11 @@ use crate::protocol::{
 pub const DEFAULT_PORT: u16 = 38400;
 pub const BROADCAST_CAPACITY: usize = 1024;
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+const REBIND_EVERY: Duration = Duration::from_millis(500);
 
 type SnapshotProvider = Arc<dyn Fn() -> Option<Vec<u8>> + Send + Sync>;
+/// A picture's file for a viewer: its key and the width wanted (px), its media type and bytes.
+pub type PictureProvider = Arc<dyn Fn(u64, u32) -> Option<(&'static str, Vec<u8>)> + Send + Sync>;
 
 #[derive(Clone)]
 pub struct MirrorBroadcaster {
@@ -31,6 +34,9 @@ pub struct MirrorBroadcaster {
     active_clients: Arc<AtomicUsize>,
     cached_camera: Arc<RwLock<Option<Bytes>>>,
     snapshot_provider: Arc<RwLock<Option<SnapshotProvider>>>,
+    picture_provider: Arc<RwLock<Option<PictureProvider>>>,
+    /// Asks the server to listen anew (`wake`).
+    rebind: Arc<tokio::sync::Notify>,
 }
 
 impl MirrorBroadcaster {
@@ -45,6 +51,8 @@ impl MirrorBroadcaster {
             active_clients: Arc::new(AtomicUsize::new(0)),
             cached_camera: Arc::new(RwLock::new(None)),
             snapshot_provider: Arc::new(RwLock::new(None)),
+            picture_provider: Arc::new(RwLock::new(None)),
+            rebind: Arc::new(tokio::sync::Notify::new()),
         }
     }
 
@@ -67,6 +75,11 @@ impl MirrorBroadcaster {
         *self.expected_hash
     }
 
+    /// Whether a viewer that connects is sent a camera.
+    pub fn has_camera(&self) -> bool {
+        self.cached_camera.read().is_ok_and(|c| c.is_some())
+    }
+
     pub fn client_count(&self) -> usize {
         self.active_clients.load(Ordering::Relaxed)
     }
@@ -79,6 +92,28 @@ impl MirrorBroadcaster {
         if let Ok(mut p) = self.snapshot_provider.write() {
             *p = Some(provider);
         }
+    }
+
+    pub fn set_picture_provider(&self, provider: PictureProvider) {
+        if let Ok(mut p) = self.picture_provider.write() {
+            *p = Some(provider);
+        }
+    }
+
+    /// Listens anew on the same port: iOS takes a suspended app's listening socket away (the
+    /// device locked, another app in front), and nobody could connect after coming back.
+    pub fn wake(&self) {
+        self.rebind.notify_one();
+    }
+
+    /// The whole note near the view and the camera, as packets for one viewer.
+    fn whole(&self) -> Vec<Bytes> {
+        let doc = self.snapshot_provider.read().ok().and_then(|p| p.as_ref().and_then(|f| f()));
+        let cam = self.cached_camera.read().ok().and_then(|c| c.clone());
+        doc.map(|raw_scene| Packet::DocumentSync(DocumentSyncPayload { raw_scene }).encode())
+            .into_iter()
+            .chain(cam)
+            .collect()
     }
 
     /// Broadcasts camera updates to connected viewers.
@@ -174,8 +209,23 @@ impl MirrorBroadcaster {
 
     /// Serves incoming connections on an already bound `TcpListener`.
     pub async fn serve_listener(self, listener: TcpListener) -> io::Result<()> {
+        let addr = listener.local_addr()?;
+        let mut listener = listener;
         loop {
-            let (stream, peer_addr) = listener.accept().await?;
+            let accepted = tokio::select! {
+                a = listener.accept() => a.ok(),
+                _ = self.rebind.notified() => None,
+            };
+            let Some((stream, peer_addr)) = accepted else {
+                drop(listener);
+                listener = loop {
+                    match TcpListener::bind(addr).await {
+                        Ok(l) => break l,
+                        Err(_) => tokio::time::sleep(REBIND_EVERY).await,
+                    }
+                };
+                continue;
+            };
             let _ = stream.set_nodelay(true);
 
             let broadcaster = self.clone();
@@ -184,6 +234,30 @@ impl MirrorBroadcaster {
                     eprintln!("Mirror connection error from {peer_addr}: {e}");
                 }
             });
+        }
+    }
+
+    /// The answer to a GET of `target`: a picture of the note (`/pic/<key in hex>?w=<px>&pin=<pin>`,
+    /// only with the cast's PIN), else the viewer's page.
+    async fn answer(&self, target: &str) -> (&'static str, &'static str, Vec<u8>) {
+        const TEXT: &str = "text/plain; charset=utf-8";
+        let Some(rest) = target.strip_prefix("/pic/") else {
+            return ("200 OK", "text/html; charset=utf-8", include_bytes!("viewer.html").to_vec());
+        };
+        let (key, query) = rest.split_once('?').unwrap_or((rest, ""));
+        let param = |name: &str| query.split('&').find_map(|q| q.strip_prefix(name)?.strip_prefix('='));
+        if param("pin").map(hash_pin) != Some(*self.expected_hash) {
+            return ("403 Forbidden", TEXT, Vec::new());
+        }
+        let width = param("w").and_then(|w| w.parse().ok()).unwrap_or(1024u32).clamp(1, 4096);
+        let provider = self.picture_provider.read().ok().and_then(|p| p.clone());
+        let found = match (provider, u64::from_str_radix(key, 16)) {
+            (Some(f), Ok(key)) => tokio::task::spawn_blocking(move || f(key, width)).await.ok().flatten(),
+            _ => None,
+        };
+        match found {
+            Some((kind, bytes)) => ("200 OK", kind, bytes),
+            None => ("404 Not Found", TEXT, Vec::new()),
         }
     }
 
@@ -206,17 +280,6 @@ impl MirrorBroadcaster {
 
         // If not a WebSocket upgrade, serve embedded HTML5 zero-install viewer
         if !req_header.contains("upgrade: websocket") {
-            let html = include_str!("viewer.html");
-            let response = format!(
-                "HTTP/1.1 200 OK\r\n\
-                 Content-Type: text/html; charset=utf-8\r\n\
-                 Content-Length: {}\r\n\
-                 Cache-Control: no-store\r\n\
-                 Connection: close\r\n\r\n\
-                 {}",
-                html.len(),
-                html
-            );
             use tokio::io::{AsyncReadExt, AsyncWriteExt};
             let mut stream = stream;
             // The request is read before the answer (it was only peeked): a socket closed with
@@ -233,7 +296,20 @@ impl MirrorBroadcaster {
                 }
             })
             .await;
-            let _ = stream.write_all(response.as_bytes()).await;
+            let request = String::from_utf8_lossy(&seen);
+            let target = request.split_whitespace().nth(1).unwrap_or("/").to_string();
+            let (status, kind, body) = self.answer(&target).await;
+            let head = format!(
+                "HTTP/1.1 {status}\r\n\
+                 Content-Type: {kind}\r\n\
+                 Content-Length: {}\r\n\
+                 X-Content-Type-Options: nosniff\r\n\
+                 Cache-Control: no-store\r\n\
+                 Connection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(head.as_bytes()).await;
+            let _ = stream.write_all(&body).await;
             let _ = stream.flush().await;
             // A clean end of the answer (FIN), not a drop.
             let _ = stream.shutdown().await;
@@ -271,23 +347,8 @@ impl MirrorBroadcaster {
         let mut rx = self.tx.subscribe();
         self.active_clients.fetch_add(1, Ordering::SeqCst);
 
-        // Send initial DocumentSync snapshot if provider is set
-        let snapshot_data = self
-            .snapshot_provider
-            .read()
-            .ok()
-            .and_then(|p| p.as_ref().and_then(|f| f()));
-        if let Some(raw_scene) = snapshot_data {
-            let sync_packet = Packet::DocumentSync(DocumentSyncPayload { raw_scene });
-            let _ = ws_sink
-                .send(Message::Binary(sync_packet.encode().to_vec()))
-                .await;
-        }
-
-        // Send latest cached Camera packet
-        let cached_cam = self.cached_camera.read().ok().and_then(|c| c.clone());
-        if let Some(cam_bytes) = cached_cam {
-            let _ = ws_sink.send(Message::Binary(cam_bytes.to_vec())).await;
+        for p in self.whole() {
+            let _ = ws_sink.send(Message::Binary(p.to_vec())).await;
         }
 
         // Broadcast loop
@@ -301,8 +362,16 @@ impl MirrorBroadcaster {
                             }
                         }
                         Err(broadcast::error::RecvError::Lagged(_)) => {
-                            // Client lagged behind: keep going without disconnecting
-                            continue;
+                            // Packets were dropped for this viewer (a slow Wi-Fi moment), perhaps
+                            // the note's newest state: it is sent whole again.
+                            rx = rx.resubscribe();
+                            let mut gone = false;
+                            for p in self.whole() {
+                                gone |= ws_sink.send(Message::Binary(p.to_vec())).await.is_err();
+                            }
+                            if gone {
+                                break;
+                            }
                         }
                         Err(broadcast::error::RecvError::Closed) => {
                             break;
@@ -372,6 +441,31 @@ mod tests {
         assert!(text.starts_with("HTTP/1.1 200 OK"), "{}", &text[..text.len().min(200)]);
         let body = text.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
         assert_eq!(body.len(), include_str!("viewer.html").len(), "the whole viewer page");
+    }
+
+    async fn get(addr: SocketAddr, target: &str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        s.write_all(format!("GET {target} HTTP/1.1\r\nHost: x\r\n\r\n").as_bytes()).await.unwrap();
+        let mut out = Vec::new();
+        s.read_to_end(&mut out).await.unwrap();
+        String::from_utf8_lossy(&out).into_owned()
+    }
+
+    #[tokio::test]
+    async fn pictures_are_served_with_the_pin_only_and_a_woken_server_listens_again() {
+        let b = MirrorBroadcaster::new("4321");
+        b.set_picture_provider(Arc::new(|key, w| (key == 0x1f).then(|| ("image/png", format!("pic {w}").into_bytes()))));
+        let (listener, addr) = MirrorBroadcaster::bind_listener("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        tokio::spawn(b.clone().serve_listener(listener));
+        let ok = get(addr, "/pic/1f?w=512&pin=4321").await;
+        assert!(ok.starts_with("HTTP/1.1 200") && ok.contains("image/png") && ok.ends_with("pic 512"), "{ok}");
+        assert!(get(addr, "/pic/1f?w=512&pin=1111").await.starts_with("HTTP/1.1 403"));
+        assert!(get(addr, "/pic/1f").await.starts_with("HTTP/1.1 403"));
+        assert!(get(addr, "/pic/20?pin=4321").await.starts_with("HTTP/1.1 404"));
+        b.wake();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(get(addr, "/?pin=4321").await.contains("<title>OpenNote"));
     }
 
     #[tokio::test]

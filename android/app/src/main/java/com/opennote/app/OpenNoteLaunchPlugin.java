@@ -26,6 +26,18 @@ public class OpenNoteLaunchPlugin extends Plugin {
     static final String THEME = "theme";
     static final String BACKGROUND = "background";
 
+    /** Keeps the screen on (casting: a locked device stops serving the PC). */
+    @PluginMethod
+    public void keepAwake(PluginCall call) {
+        boolean on = Boolean.TRUE.equals(call.getBoolean("on", false));
+        getActivity().runOnUiThread(() -> {
+            int flag = android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON;
+            if (on) getActivity().getWindow().addFlags(flag);
+            else getActivity().getWindow().clearFlags(flag);
+            call.resolve();
+        });
+    }
+
     @PluginMethod
     public void setTheme(PluginCall call) {
         String id = call.getString("id", "light");

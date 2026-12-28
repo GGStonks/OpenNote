@@ -10,7 +10,7 @@
 
 use crate::gpu::GpuScene;
 use crate::paper::Paper;
-use crate::scene::Transform;
+use crate::scene::{PageBox, Transform};
 use renderer::color::Rgba;
 use serde::Deserialize;
 
@@ -62,6 +62,8 @@ pub struct PageDraw<'a> {
     pub scene: &'a GpuScene,
     pub tf: Transform,
     pub paper: Option<Paper>,
+    /// The scene is drawn in this box alone (its own px).
+    pub clip: Option<PageBox>,
 }
 
 /// What one frame shows: the desk colour (None: see-through) and the pages on it.

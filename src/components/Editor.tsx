@@ -8,12 +8,15 @@ import { setColourPicker } from '../services/eyedropper';
 import { useNoteEditor } from '../state/useNoteEditor';
 import { CanvasPage, ToolSettings, paperHex, paperIsDark } from './CanvasPage';
 import { Toolbar } from './Toolbar';
+import { PencilPalette, PencilTip } from './PencilTools';
 
 const MemoizedToolbar = React.memo(Toolbar);
 import { LatexModal, LatexModalState } from './LatexModal';
 import { ExportModal, SelectionExportModal, baseName } from './ExportModal';
 import { MirrorPopover } from './MirrorPopover';
-import { mirrorClean, mirrorStatus } from '../services/rustCore';
+import { useDockPrefs } from './ToolDock';
+import { setCanvasBehind, useGlass } from '../services/nativeGlass';
+import { mirrorClean, mirrorStatus, mirrorWake } from '../services/rustCore';
 import { selectionSvg } from '../services/svgExport';
 import { TextFormatBar } from './TextFormatBar';
 import { CommandPalette } from './CommandPalette';
@@ -41,7 +44,7 @@ import {
 } from '../editor/sheets';
 import { PageManager } from './PageManager';
 import { nativeCanvasFor, nativeViewportFor, useCanvasFallback } from '../services/rustCore';
-import { ExportMode, canMakePdf, hasNativeCanvas, haptic, pdfOfPrintLayout, pdfPrintingFailed, printDocument, printNeedsCalibration, printPdfDocument, exportFile } from '../platform';
+import { ExportMode, canMakePdf, hasNativeCanvas, haptic, keepAwake, pdfOfPrintLayout, pdfPrintingFailed, printDocument, printNeedsCalibration, printPdfDocument, exportFile } from '../platform';
 import { CALIBRATION_MARK, Calibration, PrintFix, calibrationMarks, measureCalibration } from '../services/printCalibration';
 import { PdfSource, PrintedPage, joinPdfPages, loadUnderlays, pdfPageCount } from '../services/pdfExport';
 import { pdfPrintReady } from './PdfBackground';
@@ -263,6 +266,10 @@ export const Editor: React.FC<EditorProps> = ({ note, settings, setSettings, onS
   const toolsRef = useRef(tools);
   toolsRef.current = tools;
   const lastNonEraser = useRef<ToolSettings['tool']>('pen');
+  const lastTool = useRef<ToolSettings['tool']>('pen');
+  /** The palette open at the Pencil's tip. */
+  const [pencilAt, setPencilAt] = useState<{ x: number; y: number } | null>(null);
+  const closePencil = useCallback(() => setPencilAt(null), []);
 
   // White paper goes dark only when the user wants it and the interface is dark (PaperPicker's switch).
   const adaptDarkPaper = settings.adaptDarkPaper && !!THEMES[settings.theme]?.dark;
@@ -289,12 +296,34 @@ export const Editor: React.FC<EditorProps> = ({ note, settings, setSettings, onS
       clearInterval(interval);
     };
   }, []);
+  // The bars' glass: over the native canvas the canvas's, elsewhere CSS (services/nativeGlass.ts).
+  const zoomPill = useRef<HTMLDivElement>(null);
+  useGlass(zoomPill);
+  const canvasBehind = nativeCanvasFor(note);
+  useEffect(() => {
+    setCanvasBehind(canvasBehind);
+    return () => setCanvasBehind(false);
+  }, [canvasBehind]);
+  // While casting the screen stays on (a locked device stops serving the PC), and coming back to the
+  // app from another one makes the cast reachable again.
+  useEffect(() => {
+    if (!isMirrorActive) return;
+    const awake = (on: boolean) => void keepAwake(on).catch(() => undefined);
+    const back = () => document.visibilityState === 'visible' && mirrorWake();
+    awake(true);
+    document.addEventListener('visibilitychange', back);
+    return () => {
+      awake(false);
+      document.removeEventListener('visibilitychange', back);
+    };
+  }, [isMirrorActive]);
 
   const setTools = useCallback(
     (patch: Partial<ToolSettings>) => {
       setToolsState((prev) => {
         const next = { ...prev, ...patch };
         if (patch.tool && patch.tool !== 'eraser') lastNonEraser.current = patch.tool;
+        if (patch.tool && patch.tool !== prev.tool) lastTool.current = prev.tool;
         try {
           const { tool: _t, ...persist } = next;
           localStorage.setItem(TOOL_KEY, JSON.stringify(persist));
@@ -385,9 +414,9 @@ export const Editor: React.FC<EditorProps> = ({ note, settings, setSettings, onS
   useEffect(() => {
     if (hasNativeCanvas()) mirrorClean(cleanPresentation);
   }, [cleanPresentation]);
-  const [dockPosition, setDockPosition] = useState<'bottom' | 'left' | 'right'>('bottom');
+  const [dock, setDock] = useDockPrefs();
   /** Bars along the bottom edge stand above the tool dock when it is there (dock 52-56 px, 16 px from the edge). */
-  const dockLift = dockPosition === 'bottom' && !zenMode ? 76 : 0;
+  const dockLift = dock.edge === 'bottom' && !zenMode ? 76 : 0;
   const [modal, setModal] = useState<LatexModalState | null>(null);
   const [target, setTarget] = useState<ConvTarget | null>(null);
   const [busy, setBusy] = useState<{ label: string; detail?: string } | null>(null);
@@ -485,14 +514,23 @@ export const Editor: React.FC<EditorProps> = ({ note, settings, setSettings, onS
     setSelectedBlockId(null);
   }, [tools.tool]);
 
-  // Pencil double-tap (sent by the native iOS shell) toggles eraser.
+  // The Pencil's double tap and squeeze (the iOS shell): what the user chose for each in the iPad's
+  // Settings > Apple Pencil (`action`: UIPencilPreferredAction).
   useEffect(() => {
-    const onDoubleTap = () => {
-      if (!settings.pencilDoubleTapEraser) return;
-      setTools({ tool: toolsRef.current.tool === 'eraser' ? lastNonEraser.current : 'eraser' });
+    if (!settings.pencilDoubleTapEraser) return;
+    const eraser = () => setTools({ tool: toolsRef.current.tool === 'eraser' ? lastNonEraser.current : 'eraser' });
+    const onPencil = (e: Event) => {
+      const { action, x, y } = (e as CustomEvent<{ action: number; x: number; y: number }>).detail;
+      if (action === 1) eraser();
+      else if (action === 2) setTools({ tool: lastTool.current });
+      else if (action >= 3 && action <= 5) setPencilAt((open) => (open ? null : { x, y }));
     };
-    window.addEventListener('opennote:pencilDoubleTap', onDoubleTap);
-    return () => window.removeEventListener('opennote:pencilDoubleTap', onDoubleTap);
+    window.addEventListener('opennote:pencil', onPencil);
+    window.addEventListener('opennote:pencilDoubleTap', eraser); // shells until 3.2.2
+    return () => {
+      window.removeEventListener('opennote:pencil', onPencil);
+      window.removeEventListener('opennote:pencilDoubleTap', eraser);
+    };
   }, [settings.pencilDoubleTapEraser, setTools]);
 
   // Keyboard shortcuts.
@@ -984,7 +1022,7 @@ export const Editor: React.FC<EditorProps> = ({ note, settings, setSettings, onS
 
   const deletePagesOf = async (ids: ReadonlySet<string>, confirm = false) => {
     if (!ids.size) return;
-    if (confirm && !(await dialog.confirm(`Delete page ${currentPage + 1} and what is on it? (Undo can bring it back)`, 'Delete Page', { destructive: true, confirmText: 'Delete' }))) return;
+    if (confirm && !(await dialog.confirm(`Delete page ${currentPage + 1} and what is on it? (Undo can bring it back)`, 'Delete page', { destructive: true, confirmText: 'Delete' }))) return;
     editor.commit((d) => deleteSheets(d, ids));
     setSelectedPages(new Set());
     showToast(`Deleted ${ids.size} page${ids.size > 1 ? 's' : ''} — Undo brings ${ids.size > 1 ? 'them' : 'it'} back`);
@@ -1412,7 +1450,8 @@ export const Editor: React.FC<EditorProps> = ({ note, settings, setSettings, onS
   useBack(!!busy, cancelConversion);
 
   return (
-    <div className="h-full flex flex-col overflow-hidden">
+    // --pages-w: the room the pages panel takes beside the note (Toolbar: the bars keep clear of it).
+    <div className={`h-full flex flex-col overflow-hidden ${pagesOpen ? 'md:[--pages-w:16.75rem]' : ''}`}>
       {/* Zen mode hides the bars (shown on hover only, which a tablet has not): its own way out. */}
       {zenMode && (
         <button
@@ -1426,7 +1465,11 @@ export const Editor: React.FC<EditorProps> = ({ note, settings, setSettings, onS
           <EyeOff className="w-4 h-4" strokeWidth={1.75} /> Exit Zen
         </button>
       )}
-      <div className={`transition-opacity duration-300 ${zenMode ? 'opacity-0 pointer-events-none hover:opacity-100 hover:pointer-events-auto' : 'opacity-100'}`}>
+      <PencilTip tools={tools} />
+      {pencilAt && (
+        <PencilPalette at={pencilAt} tools={tools} setTools={setTools} onUndo={editor.undo} onRedo={editor.redo} canUndo={editor.canUndo} canRedo={editor.canRedo} onClose={closePencil} />
+      )}
+      <div data-bars-hidden={zenMode || undefined} className={`transition-opacity duration-300 ${zenMode ? 'opacity-0 pointer-events-none hover:opacity-100 hover:pointer-events-auto' : 'opacity-100'}`}>
         <MemoizedToolbar
           tools={tools}
           setTools={setTools}
@@ -1458,8 +1501,8 @@ export const Editor: React.FC<EditorProps> = ({ note, settings, setSettings, onS
           onOpenCommandPalette={() => setCommandPaletteOpen(true)}
           zenMode={zenMode}
           onToggleZen={() => setZenMode((z) => !z)}
-          dockPosition={dockPosition}
-          onSetDockPosition={setDockPosition}
+          dock={dock}
+          onDock={setDock}
           onOpenMirror={() => setMirrorOpen(true)}
           isMirrorActive={isMirrorActive}
           openPaperSignal={paperSignal}
@@ -1559,19 +1602,19 @@ export const Editor: React.FC<EditorProps> = ({ note, settings, setSettings, onS
             data-no-pan
             data-viewport-hole
           >
-            <div className="flex items-center rounded-full bg-black/55 text-white text-xs font-semibold tabular-nums backdrop-blur overflow-hidden">
-              <button onClick={() => zoomBy(0.8)} className="hidden sm:flex px-2 py-1.5 hover:bg-white/10" title="Zoom out (⌘−)">
+            <div ref={zoomPill} data-glass className="glass-pill flex items-center rounded-full text-gray-700 dark:text-gray-200 text-[13px] font-semibold tabular-nums overflow-hidden">
+              <button onClick={() => zoomBy(0.8)} className="hidden sm:flex px-3 h-9 items-center hover:bg-black/5 dark:hover:bg-white/10" title="Zoom out (⌘−)">
                 <Minus className="w-3.5 h-3.5" />
               </button>
               <button
                 onClick={toggleFit}
-                className="flex items-center gap-1.5 px-2.5 py-1.5 hover:bg-white/10"
+                className="flex items-center gap-1.5 px-2.5 h-9 hover:bg-black/5 dark:hover:bg-white/10"
                 title={fitMode === 'width' ? 'Fit the whole page' : 'Fit the page width (⌘0)'}
               >
                 {fitMode === 'width' ? <Maximize className="w-3.5 h-3.5" /> : <MoveHorizontal className="w-3.5 h-3.5" />}
                 {Math.round(zoom * 100)}%
               </button>
-              <button onClick={() => zoomBy(1.25)} disabled={zoom >= MAX_ZOOM - 1e-3} className="hidden sm:flex px-2 py-1.5 hover:bg-white/10 disabled:opacity-40" title="Zoom in (⌘+)">
+              <button onClick={() => zoomBy(1.25)} disabled={zoom >= MAX_ZOOM - 1e-3} className="hidden sm:flex px-3 h-9 items-center hover:bg-black/5 dark:hover:bg-white/10 disabled:opacity-40" title="Zoom in (⌘+)">
                 <Plus className="w-3.5 h-3.5" />
               </button>
             </div>

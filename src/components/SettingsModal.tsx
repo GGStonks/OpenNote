@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { canUpdate, nativeAppVersion, otaSupported } from '../services/updater';
-import { X, Settings as SettingsIcon, Check, Loader2, Wifi, AlertCircle, Download, Upload, FolderDown, Share2 } from 'lucide-react';
+import { Check, Loader2, Wifi, AlertCircle, Download, Upload, FolderDown, Share2 } from 'lucide-react';
 import { THEMES, THEME_IDS, applyTheme } from '../theme';
 import { penRecorder } from '../ink/penRecorder';
 import { shellErases } from '../ink/nativeInk';
@@ -14,6 +14,7 @@ import { ExportMode, PageRate, exportOffersBoth, hasNativeCanvas, platformKind, 
 import { frameRate } from '../services/frameRate';
 import { useBack } from '../services/backStack';
 import { rustGetCanvasStats } from '../services/rustCore';
+import { Switch } from './Switch';
 
 interface SettingsModalProps {
   isOpen: boolean;
@@ -25,6 +26,33 @@ interface SettingsModalProps {
   /** Imports a .opennote archive or note. */
   onImport: (file: File) => void;
 }
+
+const FIELD = 'w-full h-11 px-3 bg-ui-raised border border-transparent rounded-xl font-mono text-[13px] focus:ring-2 focus:ring-blue-500 focus:outline-none text-gray-800 dark:text-gray-200 select-text';
+const LABEL = 'text-[13px] font-medium text-gray-700 dark:text-gray-300 block mb-1.5';
+const NOTE = 'text-[13px] leading-snug text-gray-500 dark:text-gray-400';
+const TITLE = 'text-[15px] leading-snug text-gray-900 dark:text-gray-100';
+const BUTTON = 'flex items-center gap-2 h-10 px-3.5 rounded-xl bg-ui-raised text-sm font-medium text-gray-800 dark:text-gray-100 active:bg-ui-high disabled:opacity-50';
+
+/** A titled group of settings: rows in one panel, a line between them. */
+const Group: React.FC<{ title: string; note?: React.ReactNode; children: React.ReactNode }> = ({ title, note, children }) => (
+  <section>
+    <h4 className="px-1 mb-2 text-[15px] font-semibold text-gray-900 dark:text-gray-100">{title}</h4>
+    <div className="rounded-2xl bg-ui-panel divide-y divide-gray-200/70 dark:divide-white/10">{children}</div>
+    {note && <p className={`${NOTE} px-1 mt-2`}>{note}</p>}
+  </section>
+);
+
+const Row: React.FC<{ children: React.ReactNode }> = ({ children }) => <div className="px-4 py-3">{children}</div>;
+
+const Toggle: React.FC<{ checked: boolean; onChange: (v: boolean) => void; title: string; sub?: string }> = ({ checked, onChange, title, sub }) => (
+  <label className="flex items-center justify-between gap-4 px-4 py-3 cursor-pointer">
+    <span className="min-w-0">
+      <span className={`${TITLE} block`}>{title}</span>
+      {sub && <span className={`${NOTE} block mt-0.5`}>{sub}</span>}
+    </span>
+    <Switch checked={checked} onChange={onChange} />
+  </label>
+);
 
 export const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose: close, settings, onSave, onBackup, onImport }) => {
   const importRef = useRef<HTMLInputElement>(null);
@@ -96,37 +124,28 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose: c
     }
   };
 
-  const field = 'w-full p-2.5 bg-gray-50 dark:bg-ui-raised border border-gray-200 dark:border-gray-700 rounded-xl font-mono text-xs focus:ring-2 focus:ring-blue-500 focus:outline-none text-gray-800 dark:text-gray-200 select-text';
-  const label = 'text-[11px] font-semibold text-gray-500 uppercase tracking-wider block mb-1.5';
-  const Toggle: React.FC<{ checked: boolean; onChange: (v: boolean) => void; title: string; sub?: string }> = ({ checked, onChange, title, sub }) => (
-    <label className="flex items-start justify-between gap-3 py-1.5 cursor-pointer">
-      <span>
-        <span className="text-sm text-gray-800 dark:text-gray-200">{title}</span>
-        {sub && <span className="block text-[11px] text-gray-400">{sub}</span>}
-      </span>
-      <input type="checkbox" className="mt-1 w-4 h-4" checked={checked} onChange={(e) => onChange(e.target.checked)} />
-    </label>
-  );
-
   return (
     <div className="fixed inset-0 bg-black/50 backdrop-blur-sm z-[60] flex items-end sm:items-center justify-center sm:p-4 overscroll-contain" data-no-pan data-viewport-hole>
-      <div className="bg-white dark:bg-ui-panel rounded-t-3xl sm:rounded-3xl w-full sm:max-w-lg shadow-2xl border border-gray-200 dark:border-gray-800 overflow-hidden max-h-[calc(100dvh-16px)] flex flex-col pb-[var(--sa-bottom)]">
-        <div className="px-5 py-3.5 border-b border-gray-100 dark:border-gray-800 flex items-center justify-between">
-          <div className="flex items-center gap-2">
-            <div className="p-2 bg-blue-50 dark:bg-blue-900/40 text-blue-600 rounded-xl">
-              <SettingsIcon className="w-5 h-5" />
-            </div>
-            <h3 className="font-bold text-base text-gray-900 dark:text-gray-100">Settings</h3>
-          </div>
-          <button onClick={onClose} className="p-1.5 text-gray-400 hover:text-gray-600 rounded-full">
-            <X className="w-5 h-5" />
+      <div role="dialog" aria-modal="true" aria-label="Settings" className="bg-ui-app rounded-t-3xl sm:rounded-3xl w-full sm:max-w-xl shadow-2xl dark:ring-1 dark:ring-white/10 overflow-hidden max-h-[calc(100dvh-16px)] flex flex-col">
+        <div className="flex-shrink-0 px-2 h-14 flex items-center justify-between border-b border-gray-200/80 dark:border-white/10">
+          <button onClick={onClose} className="h-10 px-3 text-[15px] text-gray-600 dark:text-gray-300 rounded-xl">
+            Cancel
+          </button>
+          <h3 className="font-semibold text-[17px] text-gray-900 dark:text-gray-100">Settings</h3>
+          <button
+            onClick={() => {
+              onSave(draft);
+              close();
+            }}
+            className="h-10 px-3 text-[15px] font-semibold text-blue-600 dark:text-blue-400 rounded-xl"
+          >
+            Save
           </button>
         </div>
 
-        <div className="p-5 space-y-4 overflow-y-auto overscroll-contain">
-          <section>
-            <div className={label}>Appearance</div>
-            <div className="grid grid-cols-3 sm:grid-cols-5 gap-2">
+        <div className="px-4 sm:px-5 pt-5 pb-[calc(1.5rem_+_var(--sa-bottom))] space-y-7 overflow-y-auto overscroll-contain">
+          <Group title="Appearance" note="Changes the whole interface. Note pages keep the paper colour chosen for them.">
+            <div className="p-3 grid grid-cols-3 sm:grid-cols-5 gap-2">
               {THEME_IDS.map((id) => {
                 const t = THEMES[id];
                 const on = draft.theme === id;
@@ -147,68 +166,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose: c
                         <div className="h-1.5 rounded-full w-1/2" style={{ backgroundColor: t.preview[2], opacity: 0.35 }} />
                       </div>
                     </div>
-                    <div className={`text-[11px] mt-1 text-center truncate ${on ? 'font-semibold text-blue-600 dark:text-blue-400' : 'text-gray-600 dark:text-gray-300'}`}>{t.label}</div>
+                    <div className={`text-xs mt-1.5 text-center ${on ? 'font-semibold text-blue-600 dark:text-blue-400' : 'text-gray-600 dark:text-gray-300'}`}>{t.label}</div>
                   </button>
                 );
               })}
             </div>
-            <p className="text-[11px] text-gray-400 mt-1.5">Changes the whole interface. Note pages keep the paper colour chosen for them.</p>
-          </section>
+          </Group>
 
-          <section className="space-y-3 border-t border-gray-100 dark:border-gray-800 pt-3">
-            <div>
-              <label className={label}>Qwen4 server</label>
-              <input className={field} value={draft.vlmEndpoint} onChange={(e) => set({ vlmEndpoint: e.target.value })} placeholder={DEFAULT_SERVER} autoCapitalize="off" autoCorrect="off" />
-              <p className="text-[11px] text-gray-400 mt-1">
-                The default, <code className="font-mono break-all">{DEFAULT_SERVER}</code>, works from any device with internet access, no VPN needed. Requests go to <code className="font-mono break-all">{resolveChatUrl(draft.vlmEndpoint)}</code>.
-              </p>
-            </div>
-            <div className="grid grid-cols-2 gap-3">
-              <div>
-                <label className={label}>Model</label>
-                <input className={field} value={draft.modelName} onChange={(e) => set({ modelName: e.target.value })} placeholder="qwen4-35b-a3b" autoCapitalize="off" />
-              </div>
-              <div>
-                <label className={label}>Timeout (s)</label>
-                <input className={field} type="number" min={20} max={900} value={draft.vlmTimeoutSec} onChange={(e) => set({ vlmTimeoutSec: Math.max(20, +e.target.value || 180) })} />
-              </div>
-            </div>
-            <div>
-              <label className={label}>API key</label>
-              <input
-                className={field}
-                value={draft.apiKey}
-                onChange={(e) => set({ apiKey: e.target.value.trim() })}
-                placeholder="Key issued for this device"
-                autoCapitalize="off"
-                autoCorrect="off"
-                autoComplete="off"
-                spellCheck={false}
-              />
-              <p className="text-[11px] text-gray-400 mt-1">Each device needs its own key from the server’s owner. Without one, Test connection asks the owner to approve this device.</p>
-            </div>
-            <div>
-              <label className={label}>Device name</label>
-              <input className={field} value={draft.deviceName} onChange={(e) => set({ deviceName: e.target.value })} placeholder={autoDeviceName()} maxLength={60} />
-              <p className="text-[11px] text-gray-400 mt-1">How the server’s owner sees this device.</p>
-            </div>
-            <button onClick={runTest} disabled={test.state === 'busy'} className="flex items-center gap-2 text-sm font-semibold text-blue-600 dark:text-blue-400">
-              {test.state === 'busy' ? <Loader2 className="w-4 h-4 animate-spin" /> : <Wifi className="w-4 h-4" />}
-              Test connection
-            </button>
-            {test.msg && (
-              <div className={`text-xs rounded-xl px-3 py-2 flex gap-2 ${test.state === 'ok' ? 'bg-green-50 text-green-800 dark:bg-green-900/30 dark:text-green-300' : 'bg-red-50 text-red-700 dark:bg-red-900/30 dark:text-red-300'}`}>
-                {test.state === 'ok' ? <Check className="w-4 h-4 flex-shrink-0" /> : <AlertCircle className="w-4 h-4 flex-shrink-0" />}
-                <span className="break-all">{test.msg}</span>
-              </div>
-            )}
-          </section>
-
-          <section className="border-t border-gray-100 dark:border-gray-800 pt-3">
-            <div className={label}>Pencil & input</div>
+          <Group title="Pencil & input">
             <Toggle checked={draft.stylusOnly} onChange={(v) => set({ stylusOnly: v })} title="Only the pencil draws" sub="Palm rejection: fingers scroll and zoom instead of drawing" />
             <Toggle checked={draft.holdToSnap} onChange={(v) => set({ holdToSnap: v })} title="Draw and hold to snap shapes" sub="With every tool (pen, highlighter, Draw, eraser, lasso): hold still for a moment at the end of a line and it becomes a clean shape: line, arrow, parabola, circle, ellipse, rectangle, triangle, polygon (nearly regular ones made perfect)" />
-            <Toggle checked={draft.pencilDoubleTapEraser} onChange={(v) => set({ pencilDoubleTapEraser: v })} title="Apple Pencil double-tap switches to eraser" />
+            <Toggle checked={draft.pencilDoubleTapEraser} onChange={(v) => set({ pencilDoubleTapEraser: v })} title="Apple Pencil double tap and squeeze" sub="Do what you chose in the iPad's Settings > Apple Pencil: the eraser, the last tool, or a palette at the Pencil's tip" />
             <Toggle checked={draft.fingerTapUndo} onChange={(v) => set({ fingerTapUndo: v })} title="Two-finger tap to undo" sub="Three-finger tap redoes" />
             <Toggle
               checked={vectorInk}
@@ -219,11 +187,34 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose: c
               title="Vector ink"
               sub="Finished ink drawn as vectors, sharp at every zoom (off: bitmaps). Applies when a note is opened."
             />
-          </section>
+          </Group>
+
+          <Group title="Library backup" note={<>A backup is one <code className="font-mono">.opennote</code> archive of every note, folder and tag. Importing adds its notes (notes with the same id are replaced).</>}>
+            <div className="px-4 py-3 flex flex-wrap gap-2">
+              {/* In the apps, saved or shared as each export (exportOffersBoth). */}
+              {exportOffersBoth() ? (
+                <>
+                  <button onClick={() => onBackup('save')} className={BUTTON}>
+                    <FolderDown className="w-4 h-4" /> Save backup to…
+                  </button>
+                  <button onClick={() => onBackup('share')} className={BUTTON}>
+                    <Share2 className="w-4 h-4" /> Share backup
+                  </button>
+                </>
+              ) : (
+                <button onClick={() => onBackup()} className={BUTTON}>
+                  <Download className="w-4 h-4" /> Backup (export .opennote)
+                </button>
+              )}
+              <button onClick={() => importRef.current?.click()} className={BUTTON}>
+                <Upload className="w-4 h-4" /> Import .opennote
+              </button>
+              <input ref={importRef} type="file" className="hidden" onChange={(e) => { const f = e.target.files?.[0]; if (f) onImport(f); e.target.value = ''; }} />
+            </div>
+          </Group>
 
           {canUpdate() && (
-            <section className="border-t border-gray-100 dark:border-gray-800 pt-3">
-              <div className={label}>Updates</div>
+            <Group title="Updates">
               <Toggle
                 checked={draft.checkUpdates}
                 onChange={(v) => set({ checkUpdates: v })}
@@ -242,37 +233,61 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose: c
                   sub="Downloads and SHA-256 verifies UI/editor updates in the background without reinstalling the IPA."
                 />
               )}
-            </section>
+            </Group>
           )}
 
-          <section className="border-t border-gray-100 dark:border-gray-800 pt-3">
-            <div className={label}>Library</div>
-            <p className="text-[11px] text-gray-400 mb-2">A backup is one <code className="font-mono">.opennote</code> archive of every note, folder and tag. Importing adds its notes (notes with the same id are replaced).</p>
-            <div className="flex flex-wrap gap-2">
-              {/* In the apps, saved or shared as each export (exportOffersBoth). */}
-              {exportOffersBoth() ? (
-                <>
-                  <button onClick={() => onBackup('save')} className="flex items-center gap-2 px-3 py-2 rounded-xl bg-gray-100 dark:bg-ui-raised text-sm font-semibold text-gray-800 dark:text-gray-100">
-                    <FolderDown className="w-4 h-4" /> Save backup to…
-                  </button>
-                  <button onClick={() => onBackup('share')} className="flex items-center gap-2 px-3 py-2 rounded-xl bg-gray-100 dark:bg-ui-raised text-sm font-semibold text-gray-800 dark:text-gray-100">
-                    <Share2 className="w-4 h-4" /> Share backup
-                  </button>
-                </>
-              ) : (
-                <button onClick={() => onBackup()} className="flex items-center gap-2 px-3 py-2 rounded-xl bg-gray-100 dark:bg-ui-raised text-sm font-semibold text-gray-800 dark:text-gray-100">
-                  <Download className="w-4 h-4" /> Backup (export .opennote)
-                </button>
-              )}
-              <button onClick={() => importRef.current?.click()} className="flex items-center gap-2 px-3 py-2 rounded-xl bg-gray-100 dark:bg-ui-raised text-sm font-semibold text-gray-800 dark:text-gray-100">
-                <Upload className="w-4 h-4" /> Import .opennote
-              </button>
-              <input ref={importRef} type="file" className="hidden" onChange={(e) => { const f = e.target.files?.[0]; if (f) onImport(f); e.target.value = ''; }} />
+          <Group title="Conversion server">
+            <Row>
+              <label className={LABEL}>Address</label>
+              <input className={FIELD} value={draft.vlmEndpoint} onChange={(e) => set({ vlmEndpoint: e.target.value })} placeholder={DEFAULT_SERVER} autoCapitalize="off" autoCorrect="off" />
+              <p className={`${NOTE} mt-1.5`}>
+                The default, <code className="font-mono break-all">{DEFAULT_SERVER}</code>, works from any device with internet access, no VPN needed. Requests go to <code className="font-mono break-all">{resolveChatUrl(draft.vlmEndpoint)}</code>.
+              </p>
+            </Row>
+            <div className="px-4 py-3 grid grid-cols-2 gap-3">
+              <div>
+                <label className={LABEL}>Model</label>
+                <input className={FIELD} value={draft.modelName} onChange={(e) => set({ modelName: e.target.value })} placeholder="qwen4-35b-a3b" autoCapitalize="off" />
+              </div>
+              <div>
+                <label className={LABEL}>Timeout (s)</label>
+                <input className={FIELD} type="number" min={20} max={900} value={draft.vlmTimeoutSec} onChange={(e) => set({ vlmTimeoutSec: Math.max(20, +e.target.value || 180) })} />
+              </div>
             </div>
-          </section>
+            <Row>
+              <label className={LABEL}>API key</label>
+              <input
+                className={FIELD}
+                value={draft.apiKey}
+                onChange={(e) => set({ apiKey: e.target.value.trim() })}
+                placeholder="Key issued for this device"
+                autoCapitalize="off"
+                autoCorrect="off"
+                autoComplete="off"
+                spellCheck={false}
+              />
+              <p className={`${NOTE} mt-1.5`}>Each device needs its own key from the server’s owner. Without one, Test connection asks the owner to approve this device.</p>
+            </Row>
+            <Row>
+              <label className={LABEL}>Device name</label>
+              <input className={FIELD} value={draft.deviceName} onChange={(e) => set({ deviceName: e.target.value })} placeholder={autoDeviceName()} maxLength={60} />
+              <p className={`${NOTE} mt-1.5`}>How the server’s owner sees this device.</p>
+            </Row>
+            <Row>
+              <button onClick={runTest} disabled={test.state === 'busy'} className={BUTTON}>
+                {test.state === 'busy' ? <Loader2 className="w-4 h-4 animate-spin" /> : <Wifi className="w-4 h-4" />}
+                Test connection
+              </button>
+              {test.msg && (
+                <div className={`text-[13px] mt-3 rounded-xl px-3 py-2 flex gap-2 ${test.state === 'ok' ? 'bg-green-50 text-green-800 dark:bg-green-900/30 dark:text-green-300' : 'bg-red-50 text-red-700 dark:bg-red-900/30 dark:text-red-300'}`}>
+                  {test.state === 'ok' ? <Check className="w-4 h-4 flex-shrink-0" /> : <AlertCircle className="w-4 h-4 flex-shrink-0" />}
+                  <span className="break-all">{test.msg}</span>
+                </div>
+              )}
+            </Row>
+          </Group>
 
-          <section className="border-t border-gray-100 dark:border-gray-800 pt-3">
-            <div className={label}>Diagnostics & Developer</div>
+          <Group title="Diagnostics">
             <Toggle
               checked={Boolean(draft.showFps)}
               onChange={(v) => set({ showFps: v })}
@@ -294,57 +309,61 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose: c
               sub={`Raw Pencil samples of pen strokes, to tune the ink engine. ${rec.count} stroke${rec.count === 1 ? '' : 's'} recorded (kept until the app closes).`}
             />
             {rec.count > 0 && (
-              <div className="flex flex-wrap gap-3 text-sm font-semibold text-blue-600 dark:text-blue-400 pt-1">
-                <button onClick={sendRecording}>Send to PC</button>
-                <button onClick={shareRecording}>Share file</button>
-                <button onClick={() => penRecorder.clear()} className="text-red-500">Clear</button>
+              <div className="px-4 py-3 flex flex-wrap gap-2">
+                <button onClick={sendRecording} className={BUTTON}>Send to PC</button>
+                <button onClick={shareRecording} className={BUTTON}>Share file</button>
+                <button onClick={() => penRecorder.clear()} className={`${BUTTON} text-red-600 dark:text-red-400`}>Clear</button>
               </div>
             )}
-            {recMsg && <p className={`text-xs mt-2 break-all ${recMsg.ok ? 'text-gray-500' : 'text-red-600'}`}>{recMsg.msg}</p>}
-            <div className="mt-3 text-sm text-gray-800 dark:text-gray-200">Crash report</div>
-            <p className="text-[11px] text-gray-400">
-              {crash
-                ? `The app ended unexpectedly on ${new Date(crash.lastAt).toLocaleString()} (${crash.reason}). The report holds what it was doing just before, to find the cause.`
-                : 'No unexpected end recorded. The report still holds what the app did recently.'}
-            </p>
-            <div className="flex flex-wrap gap-3 text-sm font-semibold text-blue-600 dark:text-blue-400 pt-1">
-              <button
-                onClick={async () => {
-                  setCrashMsg({ ok: true, msg: 'Sending…' });
-                  try {
-                    setCrashMsg({ ok: true, msg: `Saved on the PC: ${await crashLog.sendToPc(draft)}` });
-                  } catch (err) {
-                    setCrashMsg({ ok: false, msg: err instanceof Error ? err.message : String(err) });
-                  }
-                }}
-              >
-                Send to PC
-              </button>
-              <button
-                onClick={async () => {
-                  try {
-                    await shareFile(`opennote-crash-report-${new Date().toISOString().replace(/[:.]/g, '-')}.json`, new Blob([JSON.stringify(crashLog.report())], { type: 'application/json' }));
-                  } catch (err) {
-                    const msg = err instanceof Error ? err.message : String(err);
-                    if (!/cancel/i.test(msg)) setCrashMsg({ ok: false, msg });
-                  }
-                }}
-              >
-                Share file
-              </button>
-              {crash && <button onClick={() => crashLog.clear()} className="text-red-500">Clear</button>}
-            </div>
-            {crashMsg && <p className={`text-xs mt-2 break-all ${crashMsg.ok ? 'text-gray-500' : 'text-red-600'}`}>{crashMsg.msg}</p>}
+            {recMsg && <p className={`text-[13px] px-4 py-3 break-all ${recMsg.ok ? 'text-gray-500' : 'text-red-600'}`}>{recMsg.msg}</p>}
+            <Row>
+              <div className={TITLE}>Crash report</div>
+              <p className={`${NOTE} mt-0.5`}>
+                {crash
+                  ? `The app ended unexpectedly on ${new Date(crash.lastAt).toLocaleString()} (${crash.reason}). The report holds what it was doing just before, to find the cause.`
+                  : 'No unexpected end recorded. The report still holds what the app did recently.'}
+              </p>
+              <div className="flex flex-wrap gap-2 mt-2.5">
+                <button
+                  className={BUTTON}
+                  onClick={async () => {
+                    setCrashMsg({ ok: true, msg: 'Sending…' });
+                    try {
+                      setCrashMsg({ ok: true, msg: `Saved on the PC: ${await crashLog.sendToPc(draft)}` });
+                    } catch (err) {
+                      setCrashMsg({ ok: false, msg: err instanceof Error ? err.message : String(err) });
+                    }
+                  }}
+                >
+                  Send to PC
+                </button>
+                <button
+                  className={BUTTON}
+                  onClick={async () => {
+                    try {
+                      await shareFile(`opennote-crash-report-${new Date().toISOString().replace(/[:.]/g, '-')}.json`, new Blob([JSON.stringify(crashLog.report())], { type: 'application/json' }));
+                    } catch (err) {
+                      const msg = err instanceof Error ? err.message : String(err);
+                      if (!/cancel/i.test(msg)) setCrashMsg({ ok: false, msg });
+                    }
+                  }}
+                >
+                  Share file
+                </button>
+                {crash && <button onClick={() => crashLog.clear()} className={`${BUTTON} text-red-600 dark:text-red-400`}>Clear</button>}
+              </div>
+              {crashMsg && <p className={`text-[13px] mt-2 break-all ${crashMsg.ok ? 'text-gray-500' : 'text-red-600'}`}>{crashMsg.msg}</p>}
+            </Row>
             {canvasState && (
-              <>
-                <div className="mt-3 text-sm text-gray-800 dark:text-gray-200">Native canvas</div>
-                <p className="text-[11px] text-gray-400 break-all">{canvasState}</p>
-              </>
+              <Row>
+                <div className={TITLE}>Native canvas</div>
+                <p className={`${NOTE} mt-0.5 break-all`}>{canvasState}</p>
+              </Row>
             )}
-            <div className="mt-3 flex items-center justify-between gap-3">
+            <div className="px-4 py-3 flex items-center justify-between gap-4">
               <div>
-                <div className="text-sm text-gray-800 dark:text-gray-200">Page frame rate</div>
-                <p className="text-[11px] text-gray-400">
+                <div className={TITLE}>Page frame rate</div>
+                <p className={`${NOTE} mt-0.5`}>
                   {`Now ${frameRate.measured ? Math.round(frameRate.hz) + ' fps' : 'not measured yet'}${window.OpenNoteNative?.maxFps ? `, display ${window.OpenNoteNative.maxFps} Hz` : ''}.`}
                   {platformKind() === 'ios' &&
                     ` Automatic uses the display's rate where it is faster than 60 Hz and the page keeps up${window.OpenNoteNative?.unlockFailed ? ' (it did not here: 60 Hz)' : ''}. Applies after restarting the app.`}
@@ -358,7 +377,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose: c
                     setPageRateState(v);
                     void setPageRate(v).catch(() => undefined);
                   }}
-                  className="text-sm rounded-lg border border-gray-200 dark:border-gray-700 bg-white dark:bg-ui-raised px-2 py-1"
+                  className="h-10 text-sm rounded-xl bg-ui-raised text-gray-800 dark:text-gray-100 px-3"
                 >
                   <option value="auto">Automatic</option>
                   <option value="60">60 Hz</option>
@@ -366,37 +385,25 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose: c
                 </select>
               )}
             </div>
-            <div className="mt-3 text-sm text-gray-800 dark:text-gray-200">Frame-rate test</div>
-            <p className="text-[11px] text-gray-400">
-              Measures how fast this device draws the open note, WebGL and canvas drawing (7 s; open a note first). The result goes into the crash report.
-              {probe && ` Last: ${Object.entries(probe.phases).map(([k, v]) => `${k} ${v ? v.fps + ' fps' : '–'}`).join(', ')}.`}
-            </p>
-            <div className="flex flex-wrap gap-3 text-sm font-semibold text-blue-600 dark:text-blue-400 pt-1">
-              <button
-                onClick={() => {
-                  onClose();
-                  setTimeout(() => void frameProbe.run(), 500);
-                }}
-              >
-                Run test
-              </button>
-            </div>
-          </section>
-        </div>
-
-        <div className="px-5 py-3.5 bg-gray-50 dark:bg-ui-raised/50 border-t border-gray-100 dark:border-gray-800 flex justify-end gap-2">
-          <button onClick={onClose} className="px-4 py-2 text-sm font-medium text-gray-600 dark:text-gray-300 rounded-xl">
-            Cancel
-          </button>
-          <button
-            onClick={() => {
-              onSave(draft);
-              close();
-            }}
-            className="px-5 py-2 bg-blue-600 text-white text-sm font-semibold rounded-xl shadow"
-          >
-            Save
-          </button>
+            <Row>
+              <div className={TITLE}>Frame-rate test</div>
+              <p className={`${NOTE} mt-0.5`}>
+                Measures how fast this device draws the open note, WebGL and canvas drawing (7 s; open a note first). The result goes into the crash report.
+                {probe && ` Last: ${Object.entries(probe.phases).map(([k, v]) => `${k} ${v ? v.fps + ' fps' : '–'}`).join(', ')}.`}
+              </p>
+              <div className="flex flex-wrap gap-2 mt-2.5">
+                <button
+                  className={BUTTON}
+                  onClick={() => {
+                    onClose();
+                    setTimeout(() => void frameProbe.run(), 500);
+                  }}
+                >
+                  Run test
+                </button>
+              </div>
+            </Row>
+          </Group>
         </div>
       </div>
     </div>

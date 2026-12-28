@@ -223,15 +223,19 @@ public class OpenNoteRustPlugin extends Plugin {
     }
 
     /** Up to 64 samples of one event (UI thread only). */
-    private static final double[] touchBuf = new double[5 * 64];
+    private static final double[] touchBuf = new double[6 * 64];
 
     private static int put(double[] buf, int n, int id, int phase, double x, double y, long timeMs) {
         if (n >= 64) return n;
-        buf[5 * n] = id;
-        buf[5 * n + 1] = phase;
-        buf[5 * n + 2] = x;
-        buf[5 * n + 3] = y;
-        buf[5 * n + 4] = timeMs / 1000.0;
+        buf[6 * n] = id;
+        buf[6 * n + 1] = phase;
+        buf[6 * n + 2] = x;
+        buf[6 * n + 3] = y;
+        buf[6 * n + 4] = timeMs / 1000.0;
+        // The contact's size: not known. Android's getTouchMajor means different things on
+        // different digitizers; until it is measured on the devices the camera takes every contact
+        // as a fingertip here (Android cancels a palm it recognizes by itself).
+        buf[6 * n + 5] = 0;
         return n + 1;
     }
 

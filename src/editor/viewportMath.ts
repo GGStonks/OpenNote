@@ -25,6 +25,10 @@ export const REBASE_RATIO = 1.5;
 export const REBASE_MIN_MS = 250;
 export const TAP_MAX_MS = 320;
 export const TAP_SLOP = 14;
+/** A touch this wide (radius, px) is the writing hand (crates/native viewport_service.rs `PALM_RADIUS`). */
+export const PALM_RADIUS = 68;
+/** This wide it may be the hand: no finger tap (undo / redo) with it (`BROAD_RADIUS` there). */
+export const BROAD_RADIUS = 47;
 /** Pull distance (after PULL_RESISTANCE) that adds a page. */
 export const PULL_THRESHOLD = 110;
 /** Pull distance per px of finger travel past the end (rubber band). */

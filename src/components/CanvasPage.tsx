@@ -1627,6 +1627,8 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
   const [nativeHidden, setNativeHidden] = useState<ReadonlySet<string>>(NO_IDS);
   /** Pictures the canvas draws (its scene has them and their files are decoded): the page hides its own. */
   const [nativeImages, setNativeImages] = useState<ReadonlySet<ImageBlock>>(NO_BLOCKS);
+  /** Pictures in its scene whose files it cannot read: the page's. */
+  const [failedImages, setFailedImages] = useState<ReadonlySet<ImageBlock>>(NO_BLOCKS);
 
   useEffect(() => {
     if (!hasImages || !nativeLayers) return;
@@ -1634,24 +1636,42 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
     const sent = rustSetCanvasScene(page.id, nativeLayers, nativeHidden);
     imgSceneIn.current = sent;
     const blocks = nativeLayers.flatMap((l) => (l.kind === 'image' && !nativeHidden.has(l.block.id) ? [l.block] : []));
-    let live = true;
     // Until a picture's file is decoded by the canvas the page keeps drawing it (no blank picture
-    // while it decodes; a file the canvas cannot read stays the page's).
-    void sent.then(async (ok) => {
-      const keys = [...new Set(blocks.map((b) => imageKey(b.dataUrl)))];
-      const ready = new Set<number>();
-      for (let round = 0; live && ok && keys.length && round < 200; round++) {
-        const st = await rustCanvasImageStatus(keys.filter((k) => !ready.has(k)));
+    // while it decodes; a file the canvas cannot read stays the page's). The canvas decodes what
+    // comes near the view, so one further off is asked for again as the view moves: asked only for
+    // a while after the scene, a formula scrolled to later was drawn by both.
+    let live = true, asking = false, round = 0;
+    const waiting = new Set(blocks.map((b) => imageKey(b.dataUrl)));
+    const ready = new Set<number>();
+    const failed = new Set<number>();
+    const ask = async () => {
+      if (asking) round = Math.min(round, 20); // The view moves: asked on, four times a second.
+      if (asking || !waiting.size) return;
+      round = 0;
+      asking = true;
+      const ok = await sent;
+      if (!ok) waiting.clear();
+      if (live && !ok) setNativeImages(NO_BLOCKS);
+      for (; live && waiting.size && round < 100; round++) {
+        const st = await rustCanvasImageStatus([...waiting]);
         if (!st || !live) break;
-        st.ready.forEach((k) => ready.add(k));
-        const left = keys.filter((k) => !ready.has(k) && !st.failed.includes(k));
-        if (!left.length) break;
-        await new Promise((r) => setTimeout(r, round < 20 ? 50 : 250));
+        for (const k of st.ready) ready.add(k);
+        for (const k of st.failed) failed.add(k);
+        for (const k of [...st.ready, ...st.failed]) waiting.delete(k);
+        if (st.ready.length) setNativeImages(new Set(blocks.filter((b) => ready.has(imageKey(b.dataUrl)))));
+        if (st.failed.length) setFailedImages(new Set(blocks.filter((b) => failed.has(imageKey(b.dataUrl)))));
+        if (waiting.size) await new Promise((r) => setTimeout(r, round < 20 ? 50 : 250));
       }
-      if (live) setNativeImages(ok ? new Set(blocks.filter((b) => ready.has(imageKey(b.dataUrl)))) : NO_BLOCKS);
-    });
+      asking = false;
+    };
+    void ask();
+    const again = () => void ask();
+    tileWork.moved.add(again);
+    window.addEventListener('scroll', again, { capture: true, passive: true });
     return () => {
       live = false;
+      tileWork.moved.delete(again);
+      window.removeEventListener('scroll', again, { capture: true });
     };
   }, [hasImages, page.id, nativeLayers, nativeHidden]);
 
@@ -1661,6 +1681,12 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
     for (const l of nativeLayers ?? []) if (l.kind === 'image' && l.block.id.startsWith('blk:') && nativeImages.has(l.block)) ids.add(l.block.id.slice(4));
     return ids;
   }, [nativeLayers, nativeImages]);
+  /** Blocks whose picture the canvas has, decoded or once it comes near the view. */
+  const givenBlocks = useMemo(() => {
+    const ids = new Set<string>();
+    for (const l of nativeLayers ?? []) if (l.kind === 'image' && l.block.id.startsWith('blk:') && !failedImages.has(l.block)) ids.add(l.block.id.slice(4));
+    return ids;
+  }, [nativeLayers, failedImages]);
 
   // The blocks near the view drawn for the canvas, again when one changes or the view rests at
   // another zoom (a tenth off); those far from it let go. A slice at a time, after the view rests.
@@ -1744,8 +1770,8 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
   useEffect(() => {
     if (!onBlocksNative || !isNative || printMode) return;
     const near = zLayers(page).filter((l): l is BlockLayer => (l.kind === 'text' || l.kind === 'latex') && blockNear(l));
-    onBlocksNative(near.every((l) => nativeBlocks.has(l.block.id)));
-  }, [onBlocksNative, isNative, printMode, page, nativeBlocks, winTop, winBottom]); // eslint-disable-line react-hooks/exhaustive-deps
+    onBlocksNative(near.every((l) => givenBlocks.has(l.block.id)));
+  }, [onBlocksNative, isNative, printMode, page, givenBlocks, winTop, winBottom]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Rust's copy of the open note (services/rustCore.ts documentStart): the page as it is when the
   // note opens in the native canvas, then every change the editor makes (useNoteEditor).
@@ -4067,7 +4093,7 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
       {visible && !printMode && (
         <div
           ref={inputRef}
-          data-ink-input
+          data-ink-input={PAGE_W}
           className="absolute inset-0 z-10"
           style={{
             // Fingers that do not draw scroll the note natively (useViewport.ts); the Pencil's touches

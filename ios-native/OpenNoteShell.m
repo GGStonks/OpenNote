@@ -366,7 +366,7 @@ static void ONAppendTouch(NSMutableString *js, UITouch *t, UIView *view) {
     // Every finger of the event at once, each sample with its own time (UITouch.timestamp, the
     // clock Rust and the display link share) and the coalesced ones between events: the camera is
     // resampled at each display frame's time, so the main thread's delivery jitter never shows.
-    double buf[5 * 64];
+    double buf[6 * 64];
     int n = 0;
     for (UITouch *touch in event.allTouches) {
         if (touch.type != UITouchTypeDirect) continue;
@@ -394,16 +394,21 @@ static void ONAppendTouch(NSMutableString *js, UITouch *t, UIView *view) {
         for (UITouch *c in samples) {
             if (n >= 64) break;
             CGPoint p = [c preciseLocationInView:coordView];
-            buf[5 * n] = ident;
-            buf[5 * n + 1] = phase;
-            buf[5 * n + 2] = p.x;
-            buf[5 * n + 3] = p.y;
-            buf[5 * n + 4] = c.timestamp;
+            buf[6 * n] = ident;
+            buf[6 * n + 1] = phase;
+            buf[6 * n + 2] = p.x;
+            buf[6 * n + 3] = p.y;
+            buf[6 * n + 4] = c.timestamp;
+            // The hand resting to write is told from a finger by its size (viewport_service.rs).
+            buf[6 * n + 5] = c.majorRadius;
             n++;
         }
     }
     if (n > 0) opennote_viewport_touches(buf, n);
 }
+
+/// Where the Pencil last was (the view's points): its palette's place without a hover pose, its ticks'.
+static CGPoint gPencilAt;
 
 // phase: 0 began, 1 moved, 2 ended, 3 cancelled. Samples: x, y, force 0..1, time (s), altitude, azimuth.
 - (void)forwardPencil:(UIEvent *)event {
@@ -435,6 +440,7 @@ static void ONAppendTouch(NSMutableString *js, UITouch *t, UIView *view) {
         } else if (touch != _pencil) {
             continue;
         }
+        gPencilAt = [touch locationInView:view];
         NSMutableString *js = [NSMutableString stringWithFormat:@"window.__opennotePencil&&window.__opennotePencil(%d,%.5f,[",
                                                                 phase, [NSProcessInfo processInfo].systemUptime];
         NSArray<UITouch *> *samples = [event coalescedTouchesForTouch:touch];
@@ -1476,9 +1482,10 @@ static const double kInkHoldSeconds = 0.06;
             // "r": the line is computed here, in Rust, from this touch's samples (live.rs), with the
             // page's numbers (exact: strtod of the page's shortest round-trip form): left, top, w,
             // rw, h, rh, offset, start, ox, oy, k, width, variable.
-            double params[13];
+            double params[17];
             for (int i = 0; i < 13; i++) params[i] = strtod(f[11 + i].UTF8String, NULL);
-            _live = opennote_live_new(params, 13);
+            for (int i = 0; i < 4; i++) params[13 + i] = f[1 + i].doubleValue; // the colour, for the cast
+            _live = opennote_live_new(params, 17);
             // Then the pen's style and stored width (pages since 3.0.14): the finished line at the lift.
             _finishStyle = f.count >= 26 ? f[24] : nil;
             _finishWidth = f.count >= 26 ? strtod(f[25].UTF8String, NULL) : 0;
@@ -2126,6 +2133,7 @@ static UIColor *ONColorFromHex(NSString *hex) {
 @interface ONViewController : UIViewController <WKScriptMessageHandlerWithReply, WKScriptMessageHandler, WKUIDelegate, WKNavigationDelegate, UIPencilInteractionDelegate, UIDocumentPickerDelegate>
 @property (nonatomic, strong) WKWebView *webView;
 @property (nonatomic, strong) ONRustCanvasView *rustCanvasView;
+@property (nonatomic, strong) id canvasFeedback; // UICanvasFeedbackGenerator (hapticTick:)
 @property (nonatomic, strong) ONNativeChromeView *nativeChromeView;
 @property (nonatomic, strong) ONSchemeHandler *schemeHandler;
 @property (nonatomic, strong) NSURLSession *session;
@@ -2183,9 +2191,13 @@ static UIColor *ONColorFromHex(NSString *hex) {
         NSString *oa = oj ? [[NSString alloc] initWithData:oj encoding:NSUTF8StringEncoding] : nil;
         if (oa.length > 2) otaVerJs = [oa substringWithRange:NSMakeRange(1, oa.length - 2)];
     }
-    NSString *bootstrap = [NSString stringWithFormat:@"window.OpenNoteNative = { platform: 'ios', version: '%@', fullFrameRate: %@, pageRate: '%@', unlockFailed: %@, maxFps: %ld, nativePinch: true, rustInk: true, shellLaser: true, shellEraser: true, nativeCanvas: %@, nativeViewport: %@, lowPower: %@, thermal: %ld, nativeCrash: %@, otaSupported: true, otaVersion: %@, otaRolledBack: %@ };",
+    // Settings > Apple Pencil: whether a hovering Pencil shows what it will draw (iPadOS 17.5).
+    SEL hoverPref = NSSelectorFromString(@"prefersHoverToolPreview");
+    BOOL pencilHover = ![UIPencilInteraction respondsToSelector:hoverPref]
+        || ((BOOL (*)(id, SEL))objc_msgSend)([UIPencilInteraction class], hoverPref);
+    NSString *bootstrap = [NSString stringWithFormat:@"window.OpenNoteNative = { platform: 'ios', version: '%@', fullFrameRate: %@, pageRate: '%@', unlockFailed: %@, maxFps: %ld, nativePinch: true, rustInk: true, shellLaser: true, shellEraser: true, pencilHover: %@, nativeCanvas: %@, nativeViewport: %@, lowPower: %@, thermal: %ld, nativeCrash: %@, otaSupported: true, otaVersion: %@, otaRolledBack: %@ };",
                                                      kVersion, fullFrameRate ? @"true" : @"false", pageRate, unlockFailed ? @"true" : @"false", (long)ONMaxFramesPerSecond(),
-                                                     nativeCanvas ? @"true" : @"false", nativeCanvas ? @"true" : @"false", info.lowPowerModeEnabled ? @"true" : @"false", (long)info.thermalState, nativeCrashJs,
+                                                     pencilHover ? @"true" : @"false", nativeCanvas ? @"true" : @"false", nativeCanvas ? @"true" : @"false", info.lowPowerModeEnabled ? @"true" : @"false", (long)info.thermalState, nativeCrashJs,
                                                      otaVerJs, otaRolledBack ? @"true" : @"false"];
     [ucc addUserScript:[[WKUserScript alloc] initWithSource:bootstrap injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:YES]];
     [ucc addScriptMessageHandlerWithReply:self contentWorld:[WKContentWorld pageWorld] name:@"opennote"];
@@ -2457,17 +2469,15 @@ static UIColor *ONColorFromHex(NSString *hex) {
             [self applyLaunchColor];
         }
         replyHandler(@{}, nil);
+    } else if ([cmd isEqualToString:@"keepAwake"]) {
+        // Casting: a locked iPad stops serving the PC.
+        [UIApplication sharedApplication].idleTimerDisabled = [msg[@"on"] boolValue];
+        replyHandler(@{}, nil);
     } else if ([cmd isEqualToString:@"pageUnlockFailed"]) {
         [[NSUserDefaults standardUserDefaults] setBool:YES forKey:kPageUnlockFailedKey];
         replyHandler(@{}, nil);
     } else if ([cmd isEqualToString:@"haptic"]) {
-        NSString *style = msg[@"style"];
-        if ([style isEqualToString:@"success"]) {
-            [[[UINotificationFeedbackGenerator alloc] init] notificationOccurred:UINotificationFeedbackTypeSuccess];
-        } else {
-            UIImpactFeedbackGenerator *g = [[UIImpactFeedbackGenerator alloc] initWithStyle:[style isEqualToString:@"light"] ? UIImpactFeedbackStyleLight : UIImpactFeedbackStyleMedium];
-            [g impactOccurred];
-        }
+        [self hapticTick:[msg[@"style"] isKindOfClass:[NSString class]] ? msg[@"style"] : @"snap"];
         replyHandler(@{}, nil);
     } else if ([cmd isEqualToString:@"nativeEditor"]) {
         BOOL open = [msg[@"open"] boolValue];
@@ -2855,13 +2865,59 @@ static void ONRemoveScribble(UIView *view) {
     }
 }
 
-- (void)pencilInteractionDidTap:(UIPencilInteraction *)interaction {
+/// A double tap or a squeeze: the page is told what the user chose for it in the iPad's Settings >
+/// Apple Pencil (`action`: UIPencilPreferredAction: 0 nothing, 1 eraser, 2 last tool, 3 colours,
+/// 4 ink attributes, 5 the palette, 6 a shortcut, which the system runs) and where the tip is: its
+/// hover pose, else where it last touched.
+- (void)pencilGesture:(NSString *)kind action:(NSInteger)action pose:(id)pose {
     ONWindow *win = (ONWindow *)self.view.window;
     if (win.nativeEditorActive) {
-        [self.nativeChromeView togglePenEraser];
+        if (action == 1 || action == 2) [self.nativeChromeView togglePenEraser];
         return;
     }
-    [self.webView evaluateJavaScript:@"window.dispatchEvent(new CustomEvent('opennote:pencilDoubleTap'))" completionHandler:nil];
+    CGPoint p = pose ? [[pose valueForKey:@"location"] CGPointValue] : gPencilAt;
+    [self.webView evaluateJavaScript:[NSString stringWithFormat:@"window.dispatchEvent(new CustomEvent('opennote:pencil',{detail:{gesture:'%@',action:%ld,x:%.1f,y:%.1f}}))",
+                                                                kind, (long)action, p.x, p.y]
+                   completionHandler:nil];
+}
+
+/// Before iPadOS 17.5 (the two methods below replace it there).
+- (void)pencilInteractionDidTap:(UIPencilInteraction *)interaction {
+    [self pencilGesture:@"tap" action:UIPencilInteraction.preferredTapAction pose:nil];
+}
+
+// iPadOS 17.5's, by name: the SDK this is built with has no UIPencilInteractionTap / Squeeze.
+- (void)pencilInteraction:(UIPencilInteraction *)interaction didReceiveTap:(id)tap {
+    [self pencilGesture:@"tap" action:UIPencilInteraction.preferredTapAction pose:[tap valueForKey:@"hoverPose"]];
+}
+
+- (void)pencilInteraction:(UIPencilInteraction *)interaction didReceiveSqueeze:(id)squeeze {
+    if ([[squeeze valueForKey:@"phase"] integerValue] != 2) return; // ended: one squeeze, one action
+    SEL preferred = NSSelectorFromString(@"preferredSqueezeAction");
+    NSInteger action = [UIPencilInteraction respondsToSelector:preferred]
+        ? ((NSInteger (*)(id, SEL))objc_msgSend)([UIPencilInteraction class], preferred) : 5;
+    [self pencilGesture:@"squeeze" action:action pose:[squeeze valueForKey:@"hoverPose"]];
+}
+
+/// A tick felt in the hand: an Apple Pencil Pro's own (iPadOS 17.5: a snap, a finished shape), at
+/// the tip. An iPad has no vibration motor: the impact generators below play nothing on one.
+- (void)hapticTick:(NSString *)style {
+    Class canvas = NSClassFromString(@"UICanvasFeedbackGenerator");
+    SEL make = NSSelectorFromString(@"feedbackGeneratorForView:");
+    BOOL success = [style isEqualToString:@"success"];
+    if (canvas && [canvas respondsToSelector:make]) {
+        if (!self.canvasFeedback) self.canvasFeedback = ((id (*)(id, SEL, id))objc_msgSend)(canvas, make, self.view);
+        SEL play = NSSelectorFromString(success ? @"pathCompletedAtLocation:" : @"alignmentOccurredAtLocation:");
+        if ([self.canvasFeedback respondsToSelector:play]) {
+            ((void (*)(id, SEL, CGPoint))objc_msgSend)(self.canvasFeedback, play, gPencilAt);
+            return;
+        }
+    }
+    if (success) {
+        [[[UINotificationFeedbackGenerator alloc] init] notificationOccurred:UINotificationFeedbackTypeSuccess];
+    } else {
+        [[[UIImpactFeedbackGenerator alloc] initWithStyle:[style isEqualToString:@"light"] ? UIImpactFeedbackStyleLight : UIImpactFeedbackStyleMedium] impactOccurred];
+    }
 }
 
 #pragma mark WKUIDelegate (JS dialogs, microphone)

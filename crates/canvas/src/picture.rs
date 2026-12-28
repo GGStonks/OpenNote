@@ -21,6 +21,7 @@ use base64::Engine;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::io::Cursor;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -105,6 +106,7 @@ struct State {
     /// What is queued or being decoded, by id.
     pending: HashMap<u64, Size>,
     running: bool,
+    worker_alive: bool,
     done: Vec<Decoded>,
     /// A key was given its picture since the last draw: a scene may already show it.
     fresh: bool,
@@ -118,8 +120,12 @@ struct State {
 
 struct Inner {
     state: Mutex<State>,
-    /// Signalled when a decode finishes (and when the queue empties).
+    /// Maximum single-decode allocation (bytes), tunable for low-RAM devices.
+    max_decode_bytes: AtomicU64,
+    /// Signalled when a decode finishes, when new work arrives, or when the queue empties.
     changed: Condvar,
+    /// Signalled to wake a warm idle decode worker thread.
+    work_ready: Condvar,
 }
 
 /// The pictures the page sent, shared by the page's bridge (`insert`), the render thread
@@ -164,9 +170,22 @@ impl Library {
         Library {
             inner: Arc::new(Inner {
                 state: Mutex::new(State::default()),
+                max_decode_bytes: AtomicU64::new(MAX_DECODE_BYTES),
                 changed: Condvar::new(),
+                work_ready: Condvar::new(),
             }),
         }
+    }
+
+    /// Sets the maximum transient allocation (bytes) allowed for decoding a single image,
+    /// clamped to `[32 MiB, MAX_DECODE_BYTES]` so low-RAM mobile devices stay safe from OOM kills.
+    pub fn set_max_decode_bytes(&self, bytes: u64) {
+        let clamped = bytes.clamp(32 << 20, MAX_DECODE_BYTES);
+        self.inner.max_decode_bytes.store(clamped, Ordering::Relaxed);
+    }
+
+    fn max_decode_bytes(&self) -> u64 {
+        self.inner.max_decode_bytes.load(Ordering::Relaxed)
     }
 
     /// The page's file for `key`: a data URL (`data:image/png;base64,…`, `data:image/svg+xml;
@@ -185,7 +204,7 @@ impl Library {
         if let Some(src) = self.linked(key, hash) {
             return Ok(src);
         }
-        let (kind, width, height) = probe(&bytes)?;
+        let (kind, width, height) = probe(&bytes, self.max_decode_bytes())?;
         let mut st = lock(&self.inner.state);
         st.next_id += 1;
         let src = Arc::new(Source {
@@ -240,6 +259,40 @@ impl Library {
         lock(&self.inner.state).sources.get(&key).cloned()
     }
 
+    /// The picture of `key` as a file a browser shows (the cast's viewer), with its media type: the
+    /// page's own file where it is one, else (raw pixels, a picture Rust draws) a PNG, a drawn one
+    /// at least `width` px wide. Decodes on the caller's thread: never the render thread's.
+    pub fn for_viewer(&self, key: u64, width: u32) -> Option<(&'static str, Vec<u8>)> {
+        let src = self.source(key)?;
+        if src.kind == Kind::Svg {
+            return Some(("image/svg+xml", src.bytes.to_vec()));
+        }
+        if src.kind == Kind::Raster {
+            if let Ok(f) = image::guess_format(&src.bytes) {
+                return Some((f.to_mime_type(), src.bytes.to_vec()));
+            }
+        }
+        let height = width as f32 * src.height as f32 / src.width.max(1) as f32;
+        let l = decode(&src, band(&src, width as f32, height, 4096, 12_000_000)).ok()?.into_iter().next()?;
+        let mut px = l.rgba;
+        for p in px.chunks_exact_mut(4) {
+            let a = p[3] as u32;
+            if a > 0 && a < 255 {
+                for c in &mut p[..3] {
+                    *c = ((*c as u32 * 255 + a / 2) / a).min(255) as u8;
+                }
+            }
+        }
+        let mut out = Vec::new();
+        let enc = image::codecs::png::PngEncoder::new_with_quality(
+            &mut out,
+            image::codecs::png::CompressionType::Fast,
+            image::codecs::png::FilterType::Adaptive,
+        );
+        image::ImageEncoder::write_image(enc, &px, l.w, l.h, image::ExtendedColorType::Rgba8).ok()?;
+        Some(("image/png", out))
+    }
+
     pub fn contains(&self, key: u64) -> bool {
         lock(&self.inner.state).sources.contains_key(&key)
     }
@@ -279,18 +332,26 @@ impl Library {
         }
         if let Some(q) = st.queue.iter_mut().find(|(id, _)| *id == src.id) {
             q.1 = size;
+        } else if src.kind == Kind::Drawn {
+            // Prioritize fast drawn overlays (text boxes / formulas / PDF bands) ahead of large rasters.
+            st.queue.push_front((src.id, size));
         } else {
             st.queue.push_back((src.id, size));
         }
         st.pending.insert(src.id, size);
-        if !st.running {
+        if st.worker_alive {
             st.running = true;
+            self.inner.work_ready.notify_one();
+        } else {
+            st.running = true;
+            st.worker_alive = true;
             let lib = self.clone();
             let spawned = std::thread::Builder::new()
                 .name("opennote-pictures".into())
                 .spawn(move || lib.work());
             if let Err(e) = spawned {
                 st.running = false;
+                st.worker_alive = false;
                 st.queue.clear();
                 st.pending.clear();
                 st.failed.insert(src.id, format!("no decode thread: {e}"));
@@ -299,29 +360,48 @@ impl Library {
     }
 
     fn work(&self) {
+        const IDLE_KEEPALIVE: Duration = Duration::from_secs(2);
         loop {
             let job = {
                 let mut st = lock(&self.inner.state);
-                match st.queue.pop_front() {
+                let (st, popped) = match st.queue.pop_front() {
+                    Some(item) => (st, Some(item)),
+                    None => {
+                        st.running = false;
+                        self.inner.changed.notify_all();
+                        let (mut st, res) = self
+                            .inner
+                            .work_ready
+                            .wait_timeout_while(st, IDLE_KEEPALIVE, |s| s.queue.is_empty())
+                            .unwrap_or_else(|e| e.into_inner());
+                        if res.timed_out() && st.queue.is_empty() {
+                            st.worker_alive = false;
+                            return;
+                        }
+                        st.running = true;
+                        let item = st.queue.pop_front();
+                        (st, item)
+                    }
+                };
+                match popped {
                     Some((id, size)) => st
                         .sources
                         .values()
                         .find(|s| s.id == id)
                         .cloned()
                         .map(|s| (s, size)),
-                    None => {
-                        st.running = false;
-                        self.inner.changed.notify_all();
-                        return;
-                    }
+                    None => continue,
                 }
             };
             let Some((src, size)) = job else {
                 continue;
             };
             let t0 = Instant::now();
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| decode(&src, size)))
-                .unwrap_or_else(|_| Err("the decoder panicked".into()));
+            let max_bytes = self.max_decode_bytes();
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                decode_with_limit(&src, size, max_bytes)
+            }))
+            .unwrap_or_else(|_| Err("the decoder panicked".into()));
             let mut st = lock(&self.inner.state);
             st.decodes += 1;
             st.decode_ms += t0.elapsed().as_secs_f64() * 1000.0;
@@ -471,7 +551,7 @@ const RAW_RGBA_HEADER: usize = 17;
 const RAW_FLAG_PREMUL: u8 = 1;
 const RAW_FLAG_OPAQUE: u8 = 2;
 
-fn parse_raw_rgba(bytes: &[u8]) -> Option<Result<(u32, u32, u8, &[u8]), String>> {
+fn parse_raw_rgba(bytes: &[u8], max_decode_bytes: u64) -> Option<Result<(u32, u32, u8, &[u8]), String>> {
     if !bytes.starts_with(RAW_RGBA_MAGIC) {
         return None;
     }
@@ -485,7 +565,7 @@ fn parse_raw_rgba(bytes: &[u8]) -> Option<Result<(u32, u32, u8, &[u8]), String>>
         return Some(Err("a picture of no pixels".into()));
     }
     let pixel_bytes = (w as u64).saturating_mul(h as u64).saturating_mul(4);
-    if pixel_bytes > MAX_DECODE_BYTES {
+    if pixel_bytes > max_decode_bytes {
         return Some(Err(format!("raw rgba {w}x{h} exceeds decode limit")));
     }
     let payload = &bytes[RAW_RGBA_HEADER..];
@@ -504,8 +584,8 @@ fn svg_tree(bytes: &[u8]) -> Result<resvg::usvg::Tree, String> {
 }
 
 /// The file's kind and size, from its header (an SVG is parsed: they are small).
-fn probe(bytes: &[u8]) -> Result<(Kind, u32, u32), String> {
-    if let Some(raw) = parse_raw_rgba(bytes) {
+fn probe(bytes: &[u8], max_decode_bytes: u64) -> Result<(Kind, u32, u32), String> {
+    if let Some(raw) = parse_raw_rgba(bytes, max_decode_bytes) {
         let (w, h, _, _) = raw?;
         return Ok((Kind::Raster, w, h));
     }
@@ -518,7 +598,7 @@ fn probe(bytes: &[u8]) -> Result<(Kind, u32, u32), String> {
             s.height().ceil().max(1.0) as u32,
         ));
     }
-    let mut dec = raster_decoder(bytes)?;
+    let mut dec = raster_decoder(bytes, max_decode_bytes)?;
     let (w, h) = image::ImageDecoder::dimensions(&dec);
     let o = image::ImageDecoder::orientation(&mut dec)
         .unwrap_or(image::metadata::Orientation::NoTransforms);
@@ -534,12 +614,12 @@ fn probe(bytes: &[u8]) -> Result<(Kind, u32, u32), String> {
     })
 }
 
-fn raster_decoder(bytes: &[u8]) -> Result<Box<dyn image::ImageDecoder + '_>, String> {
+fn raster_decoder(bytes: &[u8], max_decode_bytes: u64) -> Result<Box<dyn image::ImageDecoder + '_>, String> {
     let mut r = image::ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .map_err(|e| format!("picture: {e}"))?;
     let mut limits = image::Limits::default();
-    limits.max_alloc = Some(MAX_DECODE_BYTES);
+    limits.max_alloc = Some(max_decode_bytes);
     r.limits(limits);
     let d = r.into_decoder().map_err(|e| format!("picture: {e}"))?;
     Ok(Box::new(d))
@@ -597,9 +677,17 @@ pub fn band(src: &Source, need_w: f32, need_h: f32, max_side: u32, max_px: u64) 
 
 /// `src` at `size` with its mip levels (premultiplied RGBA8).
 pub fn decode(src: &Source, size: Size) -> Result<Vec<Level>, String> {
+    decode_with_limit(src, size, MAX_DECODE_BYTES)
+}
+
+pub(crate) fn decode_with_limit(
+    src: &Source,
+    size: Size,
+    max_decode_bytes: u64,
+) -> Result<Vec<Level>, String> {
     let base = match src.kind {
         Kind::Svg => render_svg(&src.bytes, size)?,
-        Kind::Raster => decode_raster(&src.bytes, size)?,
+        Kind::Raster => decode_raster(&src.bytes, size, max_decode_bytes)?,
         Kind::Drawn => {
             let d = src.draw.as_ref().ok_or("a drawn picture without its drawer")?;
             let l = (d.0)(size)?;
@@ -631,8 +719,8 @@ fn render_svg(bytes: &[u8], size: Size) -> Result<Level, String> {
     })
 }
 
-fn decode_raster(bytes: &[u8], size: Size) -> Result<Level, String> {
-    if let Some(raw) = parse_raw_rgba(bytes) {
+fn decode_raster(bytes: &[u8], size: Size, max_decode_bytes: u64) -> Result<Level, String> {
+    if let Some(raw) = parse_raw_rgba(bytes, max_decode_bytes) {
         let (w, h, flags, pixels) = raw?;
         let (dw, dh) = (size.w.clamp(1, w), size.h.clamp(1, h));
         let needs_premul = (flags & (RAW_FLAG_PREMUL | RAW_FLAG_OPAQUE)) == 0;
@@ -646,7 +734,7 @@ fn decode_raster(bytes: &[u8], size: Size) -> Result<Level, String> {
         });
         return Ok(Level { w: dw, h: dh, rgba });
     }
-    let mut dec = raster_decoder(bytes)?;
+    let mut dec = raster_decoder(bytes, max_decode_bytes)?;
     let o = image::ImageDecoder::orientation(&mut dec)
         .unwrap_or(image::metadata::Orientation::NoTransforms);
     let mut img = image::DynamicImage::from_decoder(dec).map_err(|e| format!("picture: {e}"))?;
@@ -839,6 +927,22 @@ fn mips(base: Level) -> Vec<Level> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_viewer_gets_a_file_a_browser_shows() {
+        let lib = Library::new();
+        lib.insert(1, br#"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4"></svg>"#).unwrap();
+        assert_eq!(lib.for_viewer(1, 100).unwrap().0, "image/svg+xml");
+        let draw: Arc<DrawFn> = Arc::new(|s: Size| Ok(Level { w: s.w, h: s.h, rgba: [64, 0, 0, 128].repeat((s.w * s.h) as usize) }));
+        lib.insert_drawn(2, 30, 10, 7, Drawer(draw));
+        let (kind, png) = lib.for_viewer(2, 100).unwrap();
+        assert_eq!(kind, "image/png");
+        let im = image::load_from_memory(&png).unwrap().to_rgba8();
+        assert!(im.width() >= 100, "{}", im.width());
+        // Straight alpha in a file, as browsers read it.
+        assert_eq!(im.get_pixel(0, 0).0, [128, 0, 0, 128]);
+        assert!(lib.for_viewer(3, 100).is_none());
+    }
 
     #[test]
     fn data_urls_of_both_kinds() {

@@ -277,6 +277,7 @@ pub fn push_polyline(
         scene.ops.push(Op::See {
             first,
             count,
+            far: (0, 0),
             col: c_arr,
             bx,
             glow: glow.max(0.0),
@@ -301,6 +302,7 @@ pub fn push_disc(scene: &mut Scene, cx: f32, cy: f32, radius: f32, col: Rgba, gl
     scene.ops.push(Op::See {
         first,
         count: 1,
+        far: (0, 0),
         col: c_arr,
         bx,
         glow: glow.max(0.0),

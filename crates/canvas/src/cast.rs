@@ -15,9 +15,12 @@
 //!   u32 flat vertices, each f32 x, y
 //!   u32 ops, each: u8 kind (0 ink run, 1 fill, 2 triangles); f32 x4 colour; u32 first, count;
 //!      a fill also u8 mode (0 solid, 1 hole, 2 hatch), u32 box first, hatch first, hatch count
+//!      a picture (kind 3) instead: u8 3, u32 x2 its key (low, high), f32 x4 box (x, y, w, h page
+//!      px), f32 x4 the file's part in it (u0, v0, u1, v1), f32 degrees clockwise, f32 opacity
 //! ```
 //!
-//! Pictures are left out (the viewer draws their place as nothing).
+//! Pictures (PDF pages, text boxes, formulas, images) go by key: the viewer asks the cast's server
+//! for each file once (`/pic/<key>`, picture.rs `Library::for_viewer`).
 
 use crate::paper::Paper;
 use crate::scene::{Op, Scene};
@@ -25,7 +28,7 @@ use renderer::builder::FillMode;
 use renderer::color::Rgba;
 
 pub const MAGIC: u32 = 0x4443_4E4F; // "ONCD"
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
 /// One placement: where it sits on the surface, its paper, its scene (when the canvas has it).
 pub struct CastPage<'a> {
@@ -102,7 +105,12 @@ pub fn encode(device: [f32; 2], view_px: f32, clear: Option<Rgba>, pages: &[Cast
         let ops: Vec<&Op> = s
             .ops
             .iter()
-            .filter(|o| !matches!(o, Op::Image { .. }) && !matches!(o, Op::See { glow, .. } if *glow > 0.0))
+            .filter(|o| match o {
+                Op::See { glow, .. } => *glow <= 0.0,
+                // The viewer paints a hole in the paper's colour.
+                Op::Group { .. } | Op::GroupEnd { .. } => false,
+                _ => true,
+            })
             .collect();
         w.u32(ops.len() as u32);
         for op in ops {
@@ -146,7 +154,23 @@ pub fn encode(device: [f32; 2], view_px: f32, clear: Option<Rgba>, pages: &[Cast
                     w.u32(*first);
                     w.u32(*count);
                 }
-                Op::Image { .. } => unreachable!("left out above"),
+                Op::Image {
+                    key,
+                    quad,
+                    uv,
+                    rot,
+                    opacity,
+                    ..
+                } => {
+                    w.u8(3);
+                    w.u32(*key as u32);
+                    w.u32((*key >> 32) as u32);
+                    w.rgba(*quad);
+                    w.rgba(*uv);
+                    w.f32(*rot);
+                    w.f32(*opacity);
+                }
+                Op::Group { .. } | Op::GroupEnd { .. } => {}
             }
         }
     }
@@ -156,6 +180,19 @@ pub fn encode(device: [f32; 2], view_px: f32, clear: Option<Rgba>, pages: &[Cast
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_picture_goes_by_its_key() {
+        let mut scene = Scene::default();
+        scene.ops.push(crate::scene::ImageItem::new(0x1_0000_0002, 10.0, 20.0, 300.0, 400.0).op().unwrap());
+        let bytes = encode([100.0, 100.0], 2.0, None, &[CastPage { at: [0.0, 0.0], paper: None, scene: Some(&scene) }]);
+        // Its record closes the snapshot: kind, key, box, part, turn, opacity.
+        let r = &bytes[bytes.len() - (1 + 8 + 16 + 16 + 8)..];
+        assert_eq!(r[0], 3);
+        assert_eq!(u64::from_le_bytes(r[1..9].try_into().unwrap()), 0x1_0000_0002);
+        let f = |i: usize| f32::from_le_bytes(r[9 + i * 4..13 + i * 4].try_into().unwrap());
+        assert_eq!([f(0), f(1), f(2), f(3), f(6), f(7), f(9)], [10.0, 20.0, 300.0, 400.0, 1.0, 1.0, 1.0]);
+    }
     use model::{Point, Stroke};
 
     #[test]

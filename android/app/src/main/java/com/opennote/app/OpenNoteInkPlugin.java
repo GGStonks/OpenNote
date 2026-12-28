@@ -6,10 +6,18 @@ import android.graphics.Color;
 import android.graphics.DashPathEffect;
 import android.graphics.Paint;
 import android.graphics.Path;
+import android.graphics.PixelFormat;
+import android.graphics.PorterDuff;
 import android.graphics.RectF;
+import android.os.Build;
 import android.os.SystemClock;
+import android.util.Log;
+import android.view.Choreographer;
 import android.view.MotionEvent;
-import android.view.View;
+import android.view.Surface;
+import android.view.SurfaceControl;
+import android.view.SurfaceHolder;
+import android.view.SurfaceView;
 import android.view.ViewGroup;
 import android.webkit.JavascriptInterface;
 import android.webkit.WebView;
@@ -53,6 +61,9 @@ public class OpenNoteInkPlugin extends Plugin {
         // Content just off screen is kept rendered: scrolling and zooming the note no longer wait
         // for it to be drawn as it comes into view (Android's own advice for smooth scrolling).
         webView.getSettings().setOffscreenPreRaster(true);
+        // Android's font size setting stretched the text in the notes too (boxes and formulas 1.1x at
+        // its second step): a note's sizes are its own, the same on every device.
+        webView.getSettings().setTextZoom(100);
         InkOverlay view = new InkOverlay(getContext(), webView);
         overlay = view;
         webView.addJavascriptInterface(new Object() {
@@ -92,8 +103,12 @@ public class OpenNoteInkPlugin extends Plugin {
      * Geometry as the ink engine's (src/ink/engine/geometry.ts, addCapsule): fountain pen = union of
      * capsules between consecutive points, all wound the same way (nonzero fill); ballpoint = a
      * round-capped line.
+     *
+     * It has a surface of its own, above the window: drawn as a view in the web view's window, each
+     * frame of ink made Android draw the whole page again too (a Galaxy Tab A8 while writing: 44
+     * page redraws a second, 23 ms a frame).
      */
-    static class InkOverlay extends View {
+    static class InkOverlay extends SurfaceView implements SurfaceHolder.Callback {
         /** Settled ink is split into paths of this many points: a full one is never rebuilt. */
         private static final int CHUNK = 64;
         /**
@@ -159,7 +174,68 @@ public class OpenNoteInkPlugin extends Plugin {
             this.webView = webView;
             setClickable(false);
             setFocusable(false);
-            setWillNotDraw(false);
+            setZOrderOnTop(true);
+            getHolder().setFormat(PixelFormat.TRANSPARENT);
+            getHolder().addCallback(this);
+        }
+
+        /** The surface can be drawn to. */
+        private boolean ready;
+        /** A frame is asked for: however many samples come, the ink is drawn once a display frame. */
+        private boolean asked;
+        private final Choreographer.FrameCallback frame = (nanos) -> {
+            asked = false;
+            drawSurface();
+        };
+
+        /** Draws the ink as it is now on the display's next frame. */
+        private void show() {
+            if (asked) return;
+            asked = true;
+            Choreographer.getInstance().postFrameCallback(frame);
+        }
+
+        /** The surface's layer is on the screen: with no ink it is left out of the display's work. */
+        private boolean layerShown;
+
+        private void showLayer(boolean on) {
+            if (on == layerShown || Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return;
+            layerShown = on;
+            new SurfaceControl.Transaction().setVisibility(getSurfaceControl(), on).apply();
+        }
+
+        private void drawSurface() {
+            if (!ready) return;
+            Canvas canvas = null;
+            boolean shows = false;
+            try {
+                canvas = getHolder().getSurface().lockHardwareCanvas();
+                canvas.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR);
+                shows = drawAll(canvas);
+            } catch (IllegalStateException | IllegalArgumentException | Surface.OutOfResourcesException e) {
+                // The surface went between two frames: the next one is drawn when it is back.
+                Log.w("OpenNoteInk", "ink surface", e);
+            } finally {
+                if (canvas != null) getHolder().getSurface().unlockCanvasAndPost(canvas);
+            }
+            showLayer(shows);
+        }
+
+        @Override
+        public void surfaceCreated(SurfaceHolder holder) {
+            ready = true;
+            layerShown = true;
+            show();
+        }
+
+        @Override
+        public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {
+            show();
+        }
+
+        @Override
+        public void surfaceDestroyed(SurfaceHolder holder) {
+            ready = false;
         }
 
         @Override
@@ -465,14 +541,14 @@ public class OpenNoteInkPlugin extends Plugin {
             clear();
             active = true;
             applyFresh(total, pts, total);
-            invalidate();
+            show();
         }
         void pencilBatchDone() {
             if (live != 0 && active) {
                 liveApply();
-                invalidate();
+                show();
             }
-            if (laserOn) invalidate();
+            if (laserOn) show();
         }
 
         /**
@@ -482,8 +558,9 @@ public class OpenNoteInkPlugin extends Plugin {
          */
         private void beginLive(String[] f) {
             if (!OpenNoteRustPlugin.LOADED) return;
-            double[] p = new double[13];
+            double[] p = new double[17];
             for (int i = 0; i < 13; i++) p[i] = Double.parseDouble(f[11 + i]);
+            for (int i = 0; i < 4; i++) p[13 + i] = Double.parseDouble(f[1 + i]); // the colour, for the cast
             int from = -1;
             double bestDiff = 2.0; // 2 ms tolerance
             for (int i = 0; i < touchCount; i++) {
@@ -607,7 +684,7 @@ public class OpenNoteInkPlugin extends Plugin {
                 default:
                     return;
             }
-            invalidate();
+            show();
         }
 
         /** The line's end: the tail's last point, else the last settled point (null: none). */
@@ -646,7 +723,7 @@ public class OpenNoteInkPlugin extends Plugin {
             retired.add(r);
             // Safety net, as touchEnded's.
             postDelayed(() -> {
-                if (retired.remove(r)) invalidate();
+                if (retired.remove(r)) show();
             }, 2000);
         }
 
@@ -655,7 +732,7 @@ public class OpenNoteInkPlugin extends Plugin {
             for (int i = 0; i < retired.size(); i++) {
                 if (retired.get(i).id == id) {
                     retired.remove(i);
-                    invalidate();
+                    show();
                     return;
                 }
             }
@@ -663,7 +740,7 @@ public class OpenNoteInkPlugin extends Plugin {
                 generation++;
                 clear();
                 currentId = 0;
-                invalidate();
+                show();
             }
         }
 
@@ -674,14 +751,14 @@ public class OpenNoteInkPlugin extends Plugin {
             rawX = windowX - wvLoc[0];
             rawY = windowY - wvLoc[1];
             hasRaw = true;
-            invalidate();
+            show();
         }
 
         /** A move without pressure: the line runs on past the lead's sample, a lead back to it showed as a chord. */
         void dropLead() {
             if (!hasRaw) return;
             hasRaw = false;
-            invalidate();
+            show();
         }
 
         /** Safety net: the page normally clears the ink ("e"); if it never does, do not leave it. */
@@ -692,7 +769,7 @@ public class OpenNoteInkPlugin extends Plugin {
             postDelayed(() -> {
                 if (generation == gen && active) {
                     clear();
-                    invalidate();
+                    show();
                 }
             }, 2000);
         }
@@ -840,8 +917,8 @@ public class OpenNoteInkPlugin extends Plugin {
             canvas.restoreToCount(saved);
         }
 
-        @Override
-        protected void onDraw(Canvas canvas) {
+        /** Draws what there is; false: nothing. */
+        private boolean drawAll(Canvas canvas) {
             drawInk(canvas);
             // The laser above the ink, in the WebView's px; drawn again each frame while it shows.
             webView.getLocationInWindow(wvLoc);
@@ -850,7 +927,8 @@ public class OpenNoteInkPlugin extends Plugin {
             canvas.translate(wvLoc[0] - myLoc[0], wvLoc[1] - myLoc[1]);
             boolean laserShows = drawLaser(canvas);
             canvas.restore();
-            if (laserShows) postInvalidateOnAnimation();
+            if (laserShows) show();
+            return laserShows || active || !retired.isEmpty();
         }
 
         private void drawInk(Canvas canvas) {

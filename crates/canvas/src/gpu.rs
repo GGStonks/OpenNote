@@ -11,7 +11,7 @@
 
 use crate::frame::{Frame, PageDraw};
 use crate::picture::Library;
-use crate::scene::{CapInst, Op, Scene, Transform};
+use crate::scene::{CapInst, Op, Scene, Transform, FAR_PX};
 use crate::textures::Pictures;
 use bytemuck::{Pod, Zeroable};
 use renderer::color::Rgba;
@@ -27,7 +27,7 @@ pub(crate) struct Uniforms {
     pub(crate) px: f32,
     pub(crate) glow: f32,
     pub(crate) glow_pad: f32,
-    pub(crate) cov: u32,
+    pub(crate) pad: u32,
     pub(crate) col: [f32; 4],
     pub(crate) p_style: u32,
     pub(crate) p_lw: f32,
@@ -65,39 +65,41 @@ pub(crate) struct CapChunk {
     pub(crate) bx: crate::scene::PageBox,
 }
 
-fn build_see_chunks(caps: &[CapInst], ops: &[Op]) -> (Vec<CapChunk>, Vec<(u32, u32)>) {
-    let mut chunks = Vec::new();
-    let mut op_chunks = Vec::with_capacity(ops.len());
-    for op in ops {
-        match op {
-            Op::See { first, count, .. } if *count as usize > SEE_CHUNK_CAPS => {
-                let cf = chunks.len() as u32;
-                let s0 = *first as usize;
-                let end = (s0 + *count as usize).min(caps.len());
-                let mut at = s0;
-                while at < end {
-                    let next = (at + SEE_CHUNK_CAPS).min(end);
-                    let mut b = caps[at].bounds();
-                    for c in &caps[at + 1..next] {
-                        let cb = c.bounds();
-                        b.x0 = b.x0.min(cb.x0);
-                        b.y0 = b.y0.min(cb.y0);
-                        b.x1 = b.x1.max(cb.x1);
-                        b.y1 = b.y1.max(cb.y1);
-                    }
-                    chunks.push(CapChunk {
-                        first: at as u32,
-                        count: (next - at) as u32,
-                        bx: b,
-                    });
-                    at = next;
+fn build_see_chunks_into(
+    caps: &[CapInst],
+    // The coverage run of each op (first and count in `caps`; count 0: none).
+    runs: impl Iterator<Item = (u32, u32)>,
+    // Where `caps` lies in its buffer.
+    base: u32,
+    chunks: &mut Vec<CapChunk>,
+    op_chunks: &mut Vec<(u32, u32)>,
+) {
+    op_chunks.clear();
+    for (first, count) in runs {
+        let cf = chunks.len() as u32;
+        if count as usize > SEE_CHUNK_CAPS {
+            let end = ((first + count) as usize).min(caps.len());
+            let mut at = first as usize;
+            while at < end {
+                let next = (at + SEE_CHUNK_CAPS).min(end);
+                let mut b = caps[at].bounds();
+                for c in &caps[at + 1..next] {
+                    let cb = c.bounds();
+                    b.x0 = b.x0.min(cb.x0);
+                    b.y0 = b.y0.min(cb.y0);
+                    b.x1 = b.x1.max(cb.x1);
+                    b.y1 = b.y1.max(cb.y1);
                 }
-                op_chunks.push((cf, chunks.len() as u32 - cf));
+                chunks.push(CapChunk {
+                    first: base + at as u32,
+                    count: (next - at) as u32,
+                    bx: b,
+                });
+                at = next;
             }
-            _ => op_chunks.push((0, 0)),
         }
+        op_chunks.push((cf, chunks.len() as u32 - cf));
     }
-    (chunks, op_chunks)
 }
 
 /// A scene's buffers on the device.
@@ -109,6 +111,9 @@ pub struct GpuScene {
     pub(crate) ops: Vec<Op>,
     pub(crate) chunks: Vec<CapChunk>,
     pub(crate) op_chunks: Vec<(u32, u32)>,
+    /// `Scene::far` lies in `caps` from here, its runs' chunks beside the others.
+    far_at: u32,
+    far_chunks: Vec<(u32, u32)>,
 }
 
 impl GpuScene {
@@ -117,15 +122,37 @@ impl GpuScene {
             + self.flat_capacity * std::mem::size_of::<[f32; 2]>()) as u64
     }
 
-    pub(crate) fn chunks_of(&self, op_idx: usize) -> &[CapChunk] {
-        let Some(&(cf, cc)) = self.op_chunks.get(op_idx) else {
-            return &[];
+    /// The capsules in `caps` that draw coverage run `op_idx` at `px` device px a page px, and
+    /// their chunks (none for a short run).
+    pub(crate) fn run_at(&self, op_idx: usize, px: f32) -> (u32, u32, &[CapChunk]) {
+        let Some(Op::See {
+            first, count, far, ..
+        }) = self.ops.get(op_idx)
+        else {
+            return (0, 0, &[]);
         };
-        if cc == 0 {
-            &[]
+        let (first, count, table) = if px <= FAR_PX && far.1 > 0 {
+            (self.far_at + far.0, far.1, &self.far_chunks)
         } else {
-            &self.chunks[cf as usize..(cf + cc) as usize]
-        }
+            (*first, *count, &self.op_chunks)
+        };
+        let (cf, cc) = table.get(op_idx).copied().unwrap_or((0, 0));
+        (first, count, &self.chunks[cf as usize..(cf + cc) as usize])
+    }
+
+    fn build_chunks(&mut self, scene: &Scene) {
+        self.far_at = scene.caps.len() as u32;
+        self.chunks.clear();
+        let runs = |far_run: bool| {
+            scene.ops.iter().map(move |op| match op {
+                Op::See { far, .. } if far_run => *far,
+                Op::See { first, count, .. } => (*first, *count),
+                _ => (0, 0),
+            })
+        };
+        let (chunks, near, far) = (&mut self.chunks, &mut self.op_chunks, &mut self.far_chunks);
+        build_see_chunks_into(&scene.caps, runs(false), 0, chunks, near);
+        build_see_chunks_into(&scene.far, runs(true), self.far_at, chunks, far);
     }
 }
 
@@ -142,6 +169,7 @@ pub struct GpuCanvas {
     pub(crate) fill_stencil: wgpu::RenderPipeline,
     pub(crate) flat_box: wgpu::RenderPipeline,
     pub(crate) flat_hole: wgpu::RenderPipeline,
+    pub(crate) group: wgpu::RenderPipeline,
     pub(crate) caps_hatch: wgpu::RenderPipeline,
     pub(crate) flat_plain: wgpu::RenderPipeline,
     pub(crate) paper: wgpu::RenderPipeline,
@@ -155,6 +183,7 @@ pub struct GpuCanvas {
     pub(crate) uniform_bg: wgpu::BindGroup,
     pub(crate) uniform_capacity: u64,
     pub(crate) size: (u32, u32),
+    pub(crate) group_tex: Option<(wgpu::TextureView, wgpu::BindGroup)>,
     pub(crate) cov_tex: Option<(wgpu::Texture, wgpu::TextureView, wgpu::BindGroup)>,
     pub(crate) stencil: Option<wgpu::TextureView>,
     pub(crate) slots_scratch: Vec<Uniforms>,
@@ -396,8 +425,8 @@ impl GpuCanvas {
         let caps_cov = make(
             &layout_cov,
             "caps-cov",
-            "vs_caps",
-            "fs_caps",
+            "vs_cov",
+            "fs_cov",
             std::slice::from_ref(&cap_layout),
             T::TriangleStrip,
             COV_FORMAT,
@@ -422,6 +451,18 @@ impl GpuCanvas {
             "compose",
             "vs_full",
             "fs_compose",
+            &[],
+            T::TriangleList,
+            format,
+            Some(OVER),
+            W::ALL,
+            None,
+        );
+        let group = make(
+            &layout,
+            "group",
+            "vs_full",
+            "fs_group",
             &[],
             T::TriangleList,
             format,
@@ -564,6 +605,7 @@ impl GpuCanvas {
             fill_stencil,
             flat_box,
             flat_hole,
+            group,
             caps_hatch,
             flat_plain,
             paper,
@@ -576,6 +618,7 @@ impl GpuCanvas {
             uniform_capacity,
             size: (0, 0),
             cov_tex: None,
+            group_tex: None,
             stencil: None,
             slots_scratch: Vec::new(),
             rects_scratch: Vec::new(),
@@ -619,7 +662,8 @@ impl GpuCanvas {
     /// is recorded as an error and uploaded empty; an empty one gets a single zero element (wgpu
     /// refuses zero-size vertex buffers on some backends).
     pub fn upload(&self, scene: &Scene) -> GpuScene {
-        let cap_bytes = (scene.caps.len() * std::mem::size_of::<CapInst>()) as u64;
+        let cap_count = scene.caps.len() + scene.far.len();
+        let cap_bytes = (cap_count * std::mem::size_of::<CapInst>()) as u64;
         let flat_bytes = (scene.flat.len() * std::mem::size_of::<[f32; 2]>()) as u64;
         let fits = cap_bytes <= self.max_buffer && flat_bytes <= self.max_buffer;
         if !fits {
@@ -629,7 +673,7 @@ impl GpuCanvas {
                 self.max_buffer
             ));
         }
-        let cap_capacity = scene.caps.len().max(1).next_power_of_two();
+        let cap_capacity = cap_count.max(1).next_power_of_two();
         let flat_capacity = scene.flat.len().max(1).next_power_of_two();
         let caps = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("caps"),
@@ -637,9 +681,8 @@ impl GpuCanvas {
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        if !scene.caps.is_empty() && fits {
-            self.queue
-                .write_buffer(&caps, 0, bytemuck::cast_slice(&scene.caps));
+        if fits {
+            self.write_caps(&caps, scene);
         }
         let flat = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("flat"),
@@ -651,43 +694,52 @@ impl GpuCanvas {
             self.queue
                 .write_buffer(&flat, 0, bytemuck::cast_slice(&scene.flat));
         }
-        let (chunks, op_chunks) = if fits {
-            build_see_chunks(&scene.caps, &scene.ops)
-        } else {
-            (Vec::new(), Vec::new())
-        };
-        GpuScene {
+        let mut gpu = GpuScene {
             caps,
             caps_capacity: cap_capacity,
             flat,
             flat_capacity,
             ops: if fits { scene.ops.clone() } else { Vec::new() },
-            chunks,
-            op_chunks,
+            chunks: Vec::new(),
+            op_chunks: Vec::new(),
+            far_at: 0,
+            far_chunks: Vec::new(),
+        };
+        if fits {
+            gpu.build_chunks(scene);
+        }
+        gpu
+    }
+
+    /// The scene's capsules: `caps`, then `far`.
+    fn write_caps(&self, buffer: &wgpu::Buffer, scene: &Scene) {
+        let mut at = 0;
+        for part in [&scene.caps, &scene.far] {
+            let bytes: &[u8] = bytemuck::cast_slice(part);
+            if !bytes.is_empty() {
+                self.queue.write_buffer(buffer, at, bytes);
+            }
+            at += bytes.len() as u64;
         }
     }
 
-    /// Incremental GPU update without buffer deallocation if capacity allows.
+    /// Incremental GPU update without buffer or chunk-table deallocation if capacity allows.
     pub fn update(&self, gpu: &mut GpuScene, scene: &Scene) -> bool {
-        let cap_bytes = (scene.caps.len() * std::mem::size_of::<CapInst>()) as u64;
+        let cap_count = scene.caps.len() + scene.far.len();
+        let cap_bytes = (cap_count * std::mem::size_of::<CapInst>()) as u64;
         let flat_bytes = (scene.flat.len() * std::mem::size_of::<[f32; 2]>()) as u64;
         let fits = cap_bytes <= self.max_buffer && flat_bytes <= self.max_buffer;
         if !fits {
             return false;
         }
-        if scene.caps.len() <= gpu.caps_capacity && scene.flat.len() <= gpu.flat_capacity {
-            if !scene.caps.is_empty() {
-                self.queue
-                    .write_buffer(&gpu.caps, 0, bytemuck::cast_slice(&scene.caps));
-            }
+        if cap_count <= gpu.caps_capacity && scene.flat.len() <= gpu.flat_capacity {
+            self.write_caps(&gpu.caps, scene);
             if !scene.flat.is_empty() {
                 self.queue
                     .write_buffer(&gpu.flat, 0, bytemuck::cast_slice(&scene.flat));
             }
-            let (chunks, op_chunks) = build_see_chunks(&scene.caps, &scene.ops);
-            gpu.ops = scene.ops.clone();
-            gpu.chunks = chunks;
-            gpu.op_chunks = op_chunks;
+            gpu.build_chunks(scene);
+            gpu.ops.clone_from(&scene.ops);
             true
         } else {
             false
@@ -714,6 +766,11 @@ impl GpuCanvas {
         self.pictures.memory()
     }
 
+    /// Caps picture texture GPU memory (bytes), clamped to the device's texture limits.
+    pub fn set_picture_budget(&mut self, bytes: u64) {
+        self.pictures.set_budget(bytes);
+    }
+
     /// The largest texture side this device makes (`max_texture_dimension_2d`).
     pub fn max_texture_side(&self) -> u32 {
         self.max_dim
@@ -724,6 +781,7 @@ impl GpuCanvas {
             return;
         }
         self.size = (w, h);
+        self.group_tex = None;
         let ext = wgpu::Extent3d {
             width: w.max(1),
             height: h.max(1),
@@ -762,6 +820,42 @@ impl GpuCanvas {
         self.stencil = Some(st.create_view(&Default::default()));
     }
 
+    /// The texture groups are drawn in, of the target's size and format: made for the first frame
+    /// with one, let go at the first without (only notes with holes over fills have any).
+    pub(crate) fn ensure_group(&mut self, wanted: bool) {
+        if !wanted {
+            self.group_tex = None;
+            return;
+        }
+        if self.group_tex.is_some() {
+            return;
+        }
+        let tex = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("group"),
+            size: wgpu::Extent3d {
+                width: self.size.0.max(1),
+                height: self.size.1.max(1),
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: self.format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let view = tex.create_view(&Default::default());
+        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("group"),
+            layout: &self.tex_bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&view),
+            }],
+        });
+        self.group_tex = Some((view, bg));
+    }
+
     pub fn format(&self) -> wgpu::TextureFormat {
         self.format
     }
@@ -773,8 +867,10 @@ pub fn pc_device() -> Result<(wgpu::Device, wgpu::Queue, String), String> {
 }
 
 /// `pc_device` with the adapter's backend.
+/// `WGPU_BACKEND=gl` runs the tests on GLES (on a tablet: `cargo ndk -t arm64-v8a test --no-run
+/// -p canvas`, the test binary from /data/local/tmp).
 pub fn pc_device_backend() -> Result<(wgpu::Device, wgpu::Queue, String, wgpu::Backend), String> {
-    let inst = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
+    let inst = wgpu::Instance::new(&wgpu::InstanceDescriptor::from_env_or_default());
     let adapter = pollster::block_on(inst.request_adapter(&wgpu::RequestAdapterOptions::default()))
         .map_err(|e| format!("no GPU adapter: {e}"))?;
     let info = adapter.get_info();
@@ -816,6 +912,7 @@ pub fn render_offscreen(
                 scene: &gs,
                 tf: *tf,
                 paper: None,
+                clip: None,
             }],
         },
     )

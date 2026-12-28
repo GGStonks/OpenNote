@@ -46,6 +46,9 @@ struct Views<'a> {
     cov_bg: &'a wgpu::BindGroup,
 }
 
+/// x, y, width, height (device px).
+type Scissor = (u32, u32, u32, u32);
+
 impl GpuCanvas {
     /// The device rect (x, y, w, h) of a page box padded by `pad` device px, clipped to the target; None when empty.
     fn scissor(&self, b: &PageBox, tf: &Transform, pad: f32) -> Option<(u32, u32, u32, u32)> {
@@ -114,6 +117,7 @@ impl GpuCanvas {
                     scene,
                     tf: *tf,
                     paper: None,
+                    clip: None,
                 }],
             },
         )
@@ -157,6 +161,7 @@ impl GpuCanvas {
         self.plan_scratch.clear();
         self.slot_of_scratch.clear();
 
+        let mut grouped = false;
         // Slots the uniform buffer can hold on this device.
         let room =
             (self.max_buffer / UNIFORM_STRIDE).min(u32::MAX as u64 / UNIFORM_STRIDE) as usize;
@@ -205,7 +210,6 @@ impl GpuCanvas {
                             0.0
                         };
                         self.slots_scratch.push(Uniforms {
-                            cov: 1,
                             glow: *glow,
                             glow_pad,
                             ..base
@@ -255,12 +259,25 @@ impl GpuCanvas {
                         self.slot_of_scratch
                             .push((self.slots_scratch.len() - 1, self.slots_scratch.len() - 1));
                     }
+                    Op::Group { bx } => {
+                        grouped |= self.scissor(bx, tf, 1.5).is_some();
+                        self.slots_scratch.push(base);
+                        self.slot_of_scratch
+                            .push((self.slots_scratch.len() - 1, self.slots_scratch.len() - 1));
+                    }
+                    Op::GroupEnd { .. } => {
+                        // Its group's slot (the compositing pass reads none of it).
+                        self.slots_scratch.push(base);
+                        self.slot_of_scratch
+                            .push((self.slots_scratch.len() - 1, self.slots_scratch.len() - 1));
+                    }
                 }
             }
             let slot_count = self.slot_of_scratch.len() - slot_offset;
             self.plan_scratch
                 .push((pi, paper_slot, slot_offset, slot_count));
         }
+        self.ensure_group(grouped);
         if self.slots_scratch.is_empty() {
             self.slots_scratch.push(Uniforms::zeroed());
         }
@@ -284,7 +301,7 @@ impl GpuCanvas {
         else {
             return false;
         };
-        let views = Views {
+        let mut views = Views {
             target,
             stencil,
             cov_view,
@@ -297,6 +314,7 @@ impl GpuCanvas {
             });
 
         // 1. Initial "desk" pass (clears target + stencil), drawing paper directly inside it!
+        let mut paper_bound;
         {
             let clear = frame
                 .clear
@@ -322,7 +340,7 @@ impl GpuCanvas {
                 depth_stencil_attachment: None,
                 ..Default::default()
             });
-            let mut paper_bound = false;
+            paper_bound = false;
             for (pi, paper_slot, _, _) in &self.plan_scratch {
                 let page = &frame.pages[*pi];
                 if let (Some(ps), Some(paper)) = (paper_slot, page.paper) {
@@ -348,6 +366,14 @@ impl GpuCanvas {
             }
         }
 
+        // A clear with nothing drawn on it goes to the GPU by itself: a Mali-G52's GLES now and then
+        // did it after the picture drawn next, which was lost.
+        if !paper_bound {
+            let next = self.device.create_command_encoder(&Default::default());
+            self.queue
+                .submit([std::mem::replace(&mut enc, next).finish()]);
+        }
+
         let scissor_overlaps = |a: (u32, u32, u32, u32), b: (u32, u32, u32, u32)| -> bool {
             !(a.0 + a.2 <= b.0 || b.0 + b.2 <= a.0 || a.1 + a.3 <= b.1 || b.1 + b.3 <= a.1)
         };
@@ -362,16 +388,22 @@ impl GpuCanvas {
             let (tf, scene) = (&page.tf, page.scene);
             let slot_of = &self.slot_of_scratch[*slot_offset..*slot_offset + *slot_count];
 
+            // What a scissor leaves within the page's clip.
+            let clip = page.clip.map(|c| self.scissor(&c, tf, 0.0));
+            let cut = |sc: Option<Scissor>| match (sc, clip) {
+                (sc, None) => sc,
+                (Some(a), Some(Some(c))) => {
+                    let (x0, y0) = (a.0.max(c.0), a.1.max(c.1));
+                    let (x1, y1) = ((a.0 + a.2).min(c.0 + c.2), (a.1 + a.3).min(c.1 + c.3));
+                    (x1 > x0 && y1 > y0).then(|| (x0, y0, x1 - x0, y1 - y0))
+                }
+                _ => None,
+            };
+
             for (i, op) in scene.ops.iter().enumerate() {
                 let (s0, s1) = slot_of[i];
                 match op {
-                    Op::See {
-                        first,
-                        count,
-                        bx,
-                        glow,
-                        ..
-                    } => {
+                    Op::See { bx, glow, .. } => {
                         if !flat_batch.is_empty() {
                             self.flush_flat(
                                 &mut enc,
@@ -380,7 +412,8 @@ impl GpuCanvas {
                                 &mut flat_batch,
                             );
                         }
-                        if *count == 0 {
+                        let (first, count, chunks) = scene.run_at(i, tf.px());
+                        if count == 0 {
                             continue;
                         }
                         let pad = if *glow > 0.0 {
@@ -388,9 +421,8 @@ impl GpuCanvas {
                         } else {
                             1.5
                         };
-                        let chunks = scene.chunks_of(i);
                         let sc = if chunks.is_empty() {
-                            let Some(sc) = self.scissor(bx, tf, pad) else {
+                            let Some(sc) = cut(self.scissor(bx, tf, pad)) else {
                                 continue;
                             };
                             sc
@@ -410,7 +442,7 @@ impl GpuCanvas {
                                     });
                                 }
                             }
-                            let Some(sc) = vis_sc else {
+                            let Some(sc) = cut(vis_sc) else {
                                 continue;
                             };
                             sc
@@ -423,8 +455,8 @@ impl GpuCanvas {
                             oi: i,
                             s0,
                             s1,
-                            first: *first,
-                            count: *count,
+                            first,
+                            count,
                             sc,
                             pad,
                         });
@@ -450,13 +482,13 @@ impl GpuCanvas {
                                 &mut flat_batch,
                             );
                         }
-                        let Some(sc) = self.scissor(bx, tf, 1.5) else {
+                        let Some(sc) = cut(self.scissor(bx, tf, 1.5)) else {
                             continue;
                         };
                         let mut p = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                             label: Some("fill"),
                             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                                view: target,
+                                view: views.target,
                                 resolve_target: None,
                                 depth_slice: None,
                                 ops: wgpu::Operations {
@@ -510,7 +542,7 @@ impl GpuCanvas {
                         if *count == 0 {
                             continue;
                         }
-                        let Some(sc) = self.scissor(bx, tf, 1.5) else {
+                        let Some(sc) = cut(self.scissor(bx, tf, 1.5)) else {
                             continue;
                         };
                         flat_batch.push(FlatItem {
@@ -534,7 +566,7 @@ impl GpuCanvas {
                             );
                         }
                         let (Some(bg), Some(sc)) =
-                            (self.pictures.bind_group(*key), self.scissor(bx, tf, 1.5))
+                            (self.pictures.bind_group(*key), cut(self.scissor(bx, tf, 1.5)))
                         else {
                             continue;
                         };
@@ -558,6 +590,60 @@ impl GpuCanvas {
                         p.set_bind_group(1, cov_bg, &[]);
                         p.set_bind_group(2, bg, &[]);
                         p.draw(0..4, 0..1);
+                    }
+                    Op::Group { bx } | Op::GroupEnd { bx } => {
+                        if !see_batch.is_empty() {
+                            self.flush_see(&mut enc, &views, &frame.pages, &mut see_batch);
+                        }
+                        if !flat_batch.is_empty() {
+                            self.flush_flat(
+                                &mut enc,
+                                &views,
+                                scene.flat.slice(..),
+                                &mut flat_batch,
+                            );
+                        }
+                        let begins = matches!(op, Op::Group { .. });
+                        views.target = target;
+                        let (Some((group_view, group_bg)), Some(sc)) =
+                            (self.group_tex.as_ref(), cut(self.scissor(bx, tf, 1.5)))
+                        else {
+                            continue;
+                        };
+                        if begins {
+                            views.target = group_view;
+                        }
+                        let mut p = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                            label: Some("group"),
+                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                view: views.target,
+                                resolve_target: None,
+                                depth_slice: None,
+                                ops: wgpu::Operations {
+                                    load: if begins {
+                                        wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
+                                    } else {
+                                        wgpu::LoadOp::Load
+                                    },
+                                    store: wgpu::StoreOp::Store,
+                                },
+                            })],
+                            depth_stencil_attachment: None,
+                            ..Default::default()
+                        });
+                        if begins {
+                            // By itself, as the desk's clear above (a Mali-G52's GLES).
+                            drop(p);
+                            let next = self.device.create_command_encoder(&Default::default());
+                            self.queue
+                                .submit([std::mem::replace(&mut enc, next).finish()]);
+                            continue;
+                        }
+                        p.set_scissor_rect(sc.0, sc.1, sc.2, sc.3);
+                        p.set_pipeline(&self.group);
+                        p.set_bind_group(0, &self.uniform_bg, &[offset(s0)]);
+                        p.set_bind_group(1, group_bg, &[]);
+                        p.draw(0..3, 0..1);
                     }
                 }
             }
@@ -619,7 +705,7 @@ impl GpuCanvas {
                 }
                 p.set_scissor_rect(item.sc.0, item.sc.1, item.sc.2, item.sc.3);
                 p.set_bind_group(0, uniform_bg, &[offset(item.s0)]);
-                let chunks = page.scene.chunks_of(item.oi);
+                let (_, _, chunks) = page.scene.run_at(item.oi, page.tf.px());
                 if chunks.is_empty() {
                     p.draw(0..4, item.first..item.first + item.count);
                 } else {

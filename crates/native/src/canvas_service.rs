@@ -103,6 +103,12 @@ static PAGE: Mutex<Option<Page>> = Mutex::new(None);
 /// the surface's transform there (scale, left, top).
 static CAST_SCREEN: Mutex<([f32; 2], f32, [f64; 3])> = Mutex::new(([0.0, 0.0], 0.0, [0.0; 3]));
 
+/// Where the canvas last put the note (scale, left, top; device px), None before it drew any.
+pub fn cast_camera() -> Option<[f64; 3]> {
+    let (_, _, cam) = *lock(&CAST_SCREEN);
+    (cam[0] > 0.0).then_some(cam)
+}
+
 /// Placements a cast snapshot carries at most (those meeting the device's screen and half a
 /// screen around it): bounded by the screen, never by the note's length.
 const CAST_PAGES: usize = 24;
@@ -197,7 +203,11 @@ pub fn cast_document(last: Option<&mut u64>) -> Option<Vec<u8>> {
 static LIBRARY: OnceLock<Library> = OnceLock::new();
 
 pub fn library() -> &'static Library {
-    LIBRARY.get_or_init(Library::new)
+    LIBRARY.get_or_init(|| {
+        let lib = Library::new();
+        lib.set_max_decode_bytes(decode_budget());
+        lib
+    })
 }
 
 /// Drops the files no page's scene shows any more (a note closed).
@@ -245,7 +255,90 @@ pub(crate) fn kept_scene_images(page_id: &str) -> Vec<ImageItem> {
     })
 }
 
-static STROKE_OP_CACHE: OnceLock<Mutex<HashMap<u64, Arc<Vec<renderer::builder::RenderOp>>>>> = OnceLock::new();
+struct StrokeOpEntry {
+    ops: Arc<Vec<renderer::builder::RenderOp>>,
+    bytes: u64,
+    stamp: u64,
+}
+
+#[derive(Default)]
+struct StrokeOpCache {
+    map: HashMap<u64, StrokeOpEntry>,
+    bytes: u64,
+    clock: u64,
+}
+
+impl StrokeOpCache {
+    fn estimate_bytes(ops: &[renderer::builder::RenderOp]) -> u64 {
+        use renderer::builder::RenderOpKind as K;
+        let mut b = (ops.len() * std::mem::size_of::<renderer::builder::RenderOp>()) as u64;
+        for op in ops {
+            match &op.kind {
+                K::Highlighter { caps } | K::Ink { caps } | K::Glow { caps, .. } => {
+                    b += (caps.len() * std::mem::size_of::<renderer::capsule::Capsule>()) as u64;
+                }
+                K::Fill {
+                    area, hatch_caps, ..
+                } => {
+                    b += (area.len() * std::mem::size_of::<nib::geometry::XY>()) as u64;
+                    b += (hatch_caps.len() * std::mem::size_of::<renderer::capsule::Capsule>())
+                        as u64;
+                }
+                K::Arrow { .. } => {}
+            }
+        }
+        b.max(64)
+    }
+
+    fn get(&mut self, key: u64) -> Option<Arc<Vec<renderer::builder::RenderOp>>> {
+        self.clock += 1;
+        let clock = self.clock;
+        self.map.get_mut(&key).map(|e| {
+            e.stamp = clock;
+            Arc::clone(&e.ops)
+        })
+    }
+
+    fn insert(&mut self, key: u64, ops: Arc<Vec<renderer::builder::RenderOp>>, max_bytes: u64) {
+        const MAX_ENTRIES: usize = 8192;
+        let bytes = Self::estimate_bytes(&ops);
+        self.clock += 1;
+        if let Some(old) = self.map.insert(
+            key,
+            StrokeOpEntry {
+                ops,
+                bytes,
+                stamp: self.clock,
+            },
+        ) {
+            self.bytes = self.bytes.saturating_sub(old.bytes);
+        }
+        self.bytes += bytes;
+        if self.map.len() > MAX_ENTRIES || self.bytes > max_bytes {
+            // Smoothly evict the oldest half instead of wiping the whole cache at once.
+            let mut order: Vec<(u64, u64)> =
+                self.map.iter().map(|(&k, e)| (e.stamp, k)).collect();
+            order.sort_unstable();
+            let target_len = self.map.len() / 2;
+            let target_bytes = max_bytes * 3 / 4;
+            for (_, k) in order {
+                if self.map.len() <= target_len && self.bytes <= target_bytes {
+                    break;
+                }
+                if let Some(removed) = self.map.remove(&k) {
+                    self.bytes = self.bytes.saturating_sub(removed.bytes);
+                }
+            }
+        }
+    }
+}
+
+static STROKE_OP_CACHE: OnceLock<Mutex<StrokeOpCache>> = OnceLock::new();
+
+fn stroke_op_cache_budget() -> u64 {
+    let (_, cpu) = budgets();
+    (cpu / 4).clamp(16 << 20, 64 << 20)
+}
 
 fn stroke_fingerprint(s: &Stroke) -> u64 {
     use std::hash::{Hash, Hasher};
@@ -283,16 +376,48 @@ fn stroke_fingerprint(s: &Stroke) -> u64 {
 pub(crate) fn stroke_ops_cached(s: &Stroke) -> Arc<Vec<renderer::builder::RenderOp>> {
     let key = stroke_fingerprint(s);
     let cache = STROKE_OP_CACHE.get_or_init(Default::default);
-    if let Some(hit) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key).cloned() {
+    if let Some(hit) = lock(cache).get(key) {
         return hit;
     }
     let built = Arc::new(renderer::builder::build_stroke_ops(s));
-    let mut g = cache.lock().unwrap_or_else(|e| e.into_inner());
-    if g.len() >= 8192 {
-        g.clear();
-    }
-    g.insert(key, Arc::clone(&built));
+    lock(cache).insert(key, Arc::clone(&built), stroke_op_cache_budget());
     built
+}
+
+/// Batch lookup/insert against `STROKE_OP_CACHE` (2 mutex locks total per page instead of 1-2 per stroke).
+pub(crate) fn stroke_ops_cached_batch(
+    strokes: &[Stroke],
+) -> Vec<Arc<Vec<renderer::builder::RenderOp>>> {
+    if strokes.is_empty() {
+        return Vec::new();
+    }
+    let cache = STROKE_OP_CACHE.get_or_init(Default::default);
+    let keys: Vec<u64> = strokes.iter().map(stroke_fingerprint).collect();
+    let mut out: Vec<Option<Arc<Vec<renderer::builder::RenderOp>>>> = vec![None; strokes.len()];
+    let mut misses: Vec<(usize, u64)> = Vec::new();
+    {
+        let mut g = lock(cache);
+        for (i, &key) in keys.iter().enumerate() {
+            if let Some(hit) = g.get(key) {
+                out[i] = Some(hit);
+            } else {
+                misses.push((i, key));
+            }
+        }
+    }
+    if !misses.is_empty() {
+        let built: Vec<(usize, u64, Arc<Vec<renderer::builder::RenderOp>>)> = misses
+            .into_iter()
+            .map(|(i, key)| (i, key, Arc::new(renderer::builder::build_stroke_ops(&strokes[i]))))
+            .collect();
+        let max_bytes = stroke_op_cache_budget();
+        let mut g = lock(cache);
+        for (i, key, ops) in built {
+            g.insert(key, Arc::clone(&ops), max_bytes);
+            out[i] = Some(ops);
+        }
+    }
+    out.into_iter().map(|o| o.expect("filled")).collect()
 }
 
 /// Updates `page_id`'s scene strokes on the GPU while keeping existing image layers (PDF backgrounds,
@@ -302,8 +427,7 @@ pub(crate) fn put_page_strokes(page_id: &str, strokes: &[Stroke]) {
     for it in kept_scene_images(page_id) {
         layers.push(OpsLayer::Image(it));
     }
-    let cached: Vec<Arc<Vec<renderer::builder::RenderOp>>> =
-        strokes.iter().map(stroke_ops_cached).collect();
+    let cached = stroke_ops_cached_batch(strokes);
     if !cached.is_empty() {
         let refs: Vec<&[renderer::builder::RenderOp]> =
             cached.iter().map(|c| c.as_slice()).collect();
@@ -450,22 +574,41 @@ pub fn put_scene(id: &str, scene: Option<Scene>) {
 static GPU_BUDGET: AtomicU64 = AtomicU64::new(0);
 static CPU_BUDGET: AtomicU64 = AtomicU64::new(0);
 
-/// The device's memory (bytes), when the system says.
+/// The device's memory (bytes), queried once and cached (zero per-frame syscalls).
 fn device_memory() -> Option<u64> {
-    #[cfg(unix)]
-    {
-        // SAFETY: sysconf only reads system values.
-        let (pages, size) = unsafe {
-            (
-                libc::sysconf(libc::_SC_PHYS_PAGES),
-                libc::sysconf(libc::_SC_PAGESIZE),
-            )
-        };
-        if pages > 0 && size > 0 {
-            return Some(pages as u64 * size as u64);
+    static MEM: OnceLock<Option<u64>> = OnceLock::new();
+    *MEM.get_or_init(|| {
+        #[cfg(unix)]
+        {
+            // SAFETY: sysconf only reads system values.
+            let (pages, size) = unsafe {
+                (
+                    libc::sysconf(libc::_SC_PHYS_PAGES),
+                    libc::sysconf(libc::_SC_PAGESIZE),
+                )
+            };
+            if pages > 0 && size > 0 {
+                return Some(pages as u64 * size as u64);
+            }
         }
-    }
-    None
+        None
+    })
+}
+
+/// Decoded picture texture GPU budget (bytes), scaled to system RAM to prevent mobile OOM kills.
+pub fn picture_budget() -> u64 {
+    const MB: u64 = 1 << 20;
+    device_memory()
+        .map(|m| (m / 32).clamp(48 * MB, 256 * MB))
+        .unwrap_or(128 * MB)
+}
+
+/// Maximum transient allocation (bytes) allowed for decoding a single image.
+pub fn decode_budget() -> u64 {
+    const MB: u64 = 1 << 20;
+    device_memory()
+        .map(|m| (m / 12).clamp(128 * MB, 640 * MB))
+        .unwrap_or(256 * MB)
 }
 
 /// The pages' scenes on the GPU: a 48th of the device's memory (iPad and Android GPUs share it
@@ -1049,6 +1192,7 @@ fn install(slot: &mut Slot, w: u32, h: u32) -> bool {
     match make_host(surface, w, h) {
         Ok((mut host, name)) => {
             host.set_gpu_budget(budgets().0);
+            host.set_picture_budget(picture_budget());
             host.set_library(library().clone());
             let backend = format!("{:?}", host.backend());
             let diag = host.diag().to_string();
@@ -1146,6 +1290,33 @@ pub fn offscreen_pixels() -> Vec<u8> {
         .as_mut()
         .map(|h| h.pixels())
         .unwrap_or_default()
+}
+
+/// The page's bars drawn as glass (canvas glass.rs), and whether the canvas can.
+static GLASS: Mutex<canvas::glass::GlassSpec> = Mutex::new(canvas::glass::GlassSpec {
+    bars: Vec::new(),
+    scale: 1.0,
+    dark: false,
+});
+static CAN_GLASS: AtomicBool = AtomicBool::new(false);
+
+/// `{ rects: [[x, y, w, h]] (CSS px), dpr, dark }`: the bars' places now. Answers whether they are
+/// drawn (`ok`): the page's bars are then a faint tint, else a denser fill.
+pub fn canvas_glass(meta: &str) -> Result<(String, Vec<u8>), String> {
+    #[derive(Deserialize)]
+    struct Req {
+        rects: Vec<[f32; 4]>,
+        dpr: f32,
+        #[serde(default)]
+        dark: bool,
+    }
+    let req: Req = serde_json::from_str(meta).map_err(|e| format!("canvasGlass: {e}"))?;
+    *lock(&GLASS) = canvas::glass::GlassSpec {
+        bars: req.rects.iter().map(|r| r.map(|v| v * req.dpr)).collect(),
+        scale: req.dpr,
+        dark: req.dark,
+    };
+    Ok((json!({ "ok": CAN_GLASS.load(Ordering::Relaxed) }).to_string(), Vec::new()))
 }
 
 /// The render thread's draw: what the page changed, then the frame when anything changed.
@@ -1288,18 +1459,22 @@ fn draw_locked(present_ms: f64) -> bool {
         host.reset_ink_waits();
     }
     host.set_gpu_budget(budgets().0);
+    host.set_picture_budget(picture_budget());
     // One transform for everything drawn (ADR-008): the camera's surface while Rust owns the
     // camera, else where the page drew its surface (its own numbers).
     let surface = placed.or(host.frame().surface.map(|[k, x, y]| (k, x, y)));
     if let Some((k, x, y)) = surface {
         host.place(k, x, y);
-        // Casting: the viewers place the note as this frame does, on a screen of this size.
+        // Casting: the viewers place the note as this frame does, on a screen of this size (kept
+        // always: a cast that starts while the note is still begins from it).
+        let view_px = crate::viewport_service::drawn_zoom().map_or(0.0, |ez| k / ez);
+        *lock(&CAST_SCREEN) = ([slot.size.0 as f32, slot.size.1 as f32], view_px as f32, [k, x, y]);
         if crate::remote_service::active() {
             crate::remote_service::broadcast_camera(k, x, y);
-            let view_px = crate::viewport_service::drawn_zoom().map_or(0.0, |ez| k / ez);
-            *lock(&CAST_SCREEN) = ([slot.size.0 as f32, slot.size.1 as f32], view_px as f32, [k, x, y]);
         }
     }
+    CAN_GLASS.store(host.draws_glass(), Ordering::Relaxed);
+    host.set_glass(&lock(&GLASS));
     host.frame_ms = crate::viewport_service::frame_ms();
     let result = host.draw();
     let pace = host.pace;

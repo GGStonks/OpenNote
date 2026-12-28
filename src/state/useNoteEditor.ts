@@ -118,6 +118,8 @@ export function useNoteEditor(initial: NoteDocument, onSaved: (d: NoteDocument) 
   /** Saves run one after another, so an older version can never be written after a newer one. */
   const saving = useRef<Promise<void>>(Promise.resolve());
   const dirtySince = useRef(0);
+  /** Something the user did is unsaved: silent sizes alone (a formula measured as the note opens) do not make the note newer. */
+  const touched = useRef(false);
   const isBusyRef = useRef(isBusy);
   isBusyRef.current = isBusy;
   const changeKind = useRef<ChangeKind>('silent');
@@ -141,12 +143,15 @@ export function useNoteEditor(initial: NoteDocument, onSaved: (d: NoteDocument) 
     const run = saving.current.then(async () => {
       if (!dirty.current) return;
       dirty.current = false;
+      const touch = touched.current;
+      touched.current = false;
       const snapshot = docRef.current;
       try {
-        const saved = await saveNote(snapshot);
+        const saved = await saveNote(snapshot, touch);
         onSavedRef.current(saved);
       } catch (err) {
         dirty.current = true;
+        touched.current ||= touch;
         console.error('OpenNote: saving failed', err);
       }
     });
@@ -154,7 +159,8 @@ export function useNoteEditor(initial: NoteDocument, onSaved: (d: NoteDocument) 
     await run;
   }, []);
 
-  const scheduleSave = useCallback(() => {
+  const scheduleSave = useCallback((touch = true) => {
+    touched.current ||= touch;
     if (!dirty.current) dirtySince.current = performance.now();
     dirty.current = true;
     if (saveTimer.current) clearTimeout(saveTimer.current);
@@ -291,7 +297,7 @@ export function useNoteEditor(initial: NoteDocument, onSaved: (d: NoteDocument) 
       changeKind.current = 'silent';
       setDoc(next);
       documentMirror('silent', next);
-      scheduleSave();
+      scheduleSave(false);
     }),
     [scheduleSave, setDoc, whenFree]
   );

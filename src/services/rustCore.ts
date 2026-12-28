@@ -2275,6 +2275,17 @@ export async function mirrorStatus(): Promise<MirrorStatus> {
   return reply.meta as unknown as MirrorStatus;
 }
 
+/** The app is in front again: the cast listens anew (iOS takes a suspended app's socket away). */
+/** The bars the canvas draws as glass (services/nativeGlass.ts); whether it can. */
+export async function canvasGlass(rects: number[][], dark: boolean): Promise<boolean> {
+  const r = await rustCall('canvasGlass', { rects, dark, dpr: window.devicePixelRatio || 1 });
+  return !!r.meta.ok;
+}
+
+export function mirrorWake(): void {
+  rustCall('mirrorWake', {}).catch(() => undefined);
+}
+
 export interface RustEditorConfig {
   tool: 'pen' | 'highlighter' | 'eraser' | 'lasso' | 'shape' | 'laser' | 'text' | 'hand';
   color?: string;

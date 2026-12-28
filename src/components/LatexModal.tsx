@@ -142,7 +142,7 @@ export const LatexModal: React.FC<LatexModalProps> = ({ state, onClose, onInsert
 
           <div>
             <div className="flex items-center justify-between mb-1.5">
-              <label className="text-[11px] font-semibold text-gray-500 uppercase tracking-wider">{isTikz ? 'TikZ source' : 'LaTeX source'}</label>
+              <label className="text-[13px] font-semibold text-gray-500 dark:text-gray-400">{isTikz ? 'TikZ source' : 'LaTeX source'}</label>
               <button onClick={copy} className="text-xs text-blue-600 dark:text-blue-400 flex items-center gap-1">
                 {copied ? <Check className="w-3.5 h-3.5 text-green-500" /> : <Copy className="w-3.5 h-3.5" />}
                 {copied ? 'Copied' : 'Copy'}

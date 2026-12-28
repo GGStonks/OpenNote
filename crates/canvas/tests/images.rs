@@ -498,3 +498,101 @@ fn a_picture_sent_after_its_scene_shows_at_rest() {
     ticks(&mut h);
     assert_eq!(at(&h.pixels(), 45.0, 45.0), [200, 10, 10]);
 }
+
+/// Drawn again at another size as the zoom changes, a picture shows at rest every time (on a
+/// Mali-G52's GLES the frame of the upload drew it blank, and nothing redrew the page).
+#[test]
+fn a_picture_drawn_again_for_a_zoom_is_never_blank() {
+    for (w, h) in [(1200, 900), (3000, 2250)] {
+        let mut host = host();
+        host.library().insert(8, &quad_png(w, h)).expect("png");
+        let it = ImageItem::new(8, 0.0, 0.0, 600.0, 450.0);
+        for scale in [0.5, 1.0, 0.5, 1.0, 2.0, 0.5, 2.0, 1.0] {
+            let px = draw(&mut host, &[Layer::Image(it)], scale);
+            let (x, y) = screen(&it, 0.1, 0.1, scale);
+            assert_eq!(at(&px, x, y), QUAD[0], "{w} x {h} at {scale}x");
+        }
+    }
+}
+
+/// A closed rectangle filled as `fill` (its outline too thin and light to matter inside).
+fn filled(x: f64, y: f64, w: f64, h: f64, color: &str, fill: model::FillType) -> Stroke {
+    let p = |x: f64, y: f64| Point {
+        x,
+        y,
+        pressure: 0.5,
+        ..Default::default()
+    };
+    Stroke {
+        id: format!("{x},{y}"),
+        tool: "shape".into(),
+        color: color.into(),
+        width: 2.0,
+        opacity: 1.0,
+        is_shape: Some(true),
+        closed: Some(true),
+        fill: Some(fill),
+        fill_color: Some(color.into()),
+        fill_opacity: Some(1.0),
+        points: vec![p(x, y), p(x + w, y), p(x + w, y + h), p(x, y + h)],
+        ..Default::default()
+    }
+}
+
+#[test]
+fn a_hole_cuts_its_layers_fills_and_leaves_the_paper_and_pictures() {
+    use model::FillType::{Hole, Solid};
+    let mut h = host();
+    h.library().insert(1, &quad_png(64, 48)).expect("png");
+    let picture = item(1); // 60..220 x 50..170
+    let over = [
+        filled(40.0, 30.0, 200.0, 200.0, "#101010", Solid),
+        filled(80.0, 70.0, 40.0, 30.0, "#00aa00", Hole),
+        filled(80.0, 180.0, 40.0, 30.0, "#00aa00", Hole),
+    ];
+    // Holes with nothing of their layer under them: they cut nothing, the picture included.
+    let alone = [
+        filled(300.0, 30.0, 40.0, 40.0, "#00aa00", Hole),
+        filled(170.0, 60.0, 30.0, 30.0, "#00aa00", Hole),
+    ];
+    let px = draw(&mut h, &[Layer::Image(picture), Layer::Ink(&over)], 1.0);
+    assert_eq!(at(&px, 50.0, 40.0), [16, 16, 16], "the fill");
+    assert_eq!(at(&px, 100.0, 85.0), at(&px, 90.0, 80.0), "inside the hole");
+    let red = at(&px, 100.0, 85.0);
+    assert!(red[0] > 200 && red[1] < 60, "the picture shows through the hole: {red:?}");
+    assert_eq!(at(&px, 100.0, 195.0), [255, 255, 255], "the paper shows through the hole");
+    let px = draw(&mut h, &[Layer::Image(picture), Layer::Ink(&alone)], 1.0);
+    assert_eq!(at(&px, 320.0, 50.0), [255, 255, 255], "the paper under a hole alone");
+    let green = at(&px, 185.0, 75.0);
+    assert!(green[1] > 150 && green[0] < 60, "the picture under a hole alone: {green:?}");
+}
+
+#[test]
+fn what_sticks_out_of_the_note_is_cut_at_its_edge() {
+    let mut h = host();
+    let scene = Scene::build_layers(&[Layer::Ink(&[filled(
+        20.0,
+        20.0,
+        300.0,
+        100.0,
+        "#101010",
+        model::FillType::Solid,
+    )])]);
+    h.put_scene("p", &scene);
+    h.set_frame(FrameSpec {
+        clear: Some(Rgba::WHITE),
+        pages: vec![PagePlacement {
+            page: "p".into(),
+            tf: Transform::scale(1.0, 0.0, 0.0),
+            paper: None,
+            at: None,
+            bx: Some([0.0, 0.0, 200.0, 250.0]),
+        }],
+        surface: None,
+        placed: None,
+    });
+    h.draw_settled(8).expect("draw");
+    let px = h.pixels();
+    assert_eq!(at(&px, 198.0, 60.0), [16, 16, 16]);
+    assert_eq!(at(&px, 201.0, 60.0), [255, 255, 255]);
+}

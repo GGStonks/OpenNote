@@ -14,7 +14,7 @@
 use crate::frame::{drawable_tf, Frame};
 use crate::picture::{band, Decoded, Library, Size};
 use crate::scene::{Op, Transform};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 struct Tex {
     _tex: wgpu::Texture,
@@ -35,10 +35,13 @@ pub struct Pictures {
     pending: Vec<crate::picture::Decoded>,
     bytes: u64,
     budget: u64,
+    max_dim_bytes: u64,
     max_side: u32,
     max_px: u64,
     frame: u64,
     uploads: u64,
+    wants_scratch: HashMap<u64, (std::sync::Arc<crate::picture::Source>, f32, f32)>,
+    pending_ids_scratch: HashSet<u64>,
 }
 
 const MIB: u64 = 1 << 20;
@@ -51,7 +54,8 @@ impl Pictures {
         lib: Library,
     ) -> Self {
         let max_dim = limits.max_texture_dimension_2d.max(1);
-        let budget = (max_dim as u64 * max_dim as u64).clamp(64 * MIB, 256 * MIB);
+        let max_dim_bytes = (max_dim as u64 * max_dim as u64).clamp(64 * MIB, 256 * MIB);
+        let budget = max_dim_bytes;
         // As the browser samples an <img> scaled on the page: bilinear within a level, linear
         // between the levels when it is shown smaller than its texture.
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -73,11 +77,23 @@ impl Pictures {
             pending: Vec::new(),
             bytes: 0,
             budget,
+            max_dim_bytes,
             max_side: max_dim.min(16384),
             // Mip levels add a third: one picture never takes more than half the budget.
             max_px: budget / 2 / 4 * 3 / 4,
             frame: 0,
             uploads: 0,
+            wants_scratch: HashMap::new(),
+            pending_ids_scratch: HashSet::new(),
+        }
+    }
+
+    /// Sets the texture memory budget (bytes), clamped to `[32 MiB, max_dim^2]` (never over 256 MiB).
+    pub(crate) fn set_budget(&mut self, bytes: u64) {
+        let clamped = bytes.clamp(32 * MIB, self.max_dim_bytes);
+        if clamped != self.budget {
+            self.budget = clamped;
+            self.max_px = clamped / 2 / 4 * 3 / 4;
         }
     }
 
@@ -196,8 +212,8 @@ impl Pictures {
             }
         }
         self.ids.clear();
-        let mut wants: HashMap<u64, (std::sync::Arc<crate::picture::Source>, f32, f32)> =
-            HashMap::new();
+        let mut wants = std::mem::take(&mut self.wants_scratch);
+        wants.clear();
         for page in &frame.pages {
             if !drawable_tf(&page.tf) {
                 continue;
@@ -220,12 +236,17 @@ impl Pictures {
                 // Device px the whole file would take at this box's scale.
                 let nw = quad[2] * px / (uv[2] - uv[0]).abs().max(1e-3);
                 let nh = quad[3] * px / (uv[3] - uv[1]).abs().max(1e-3);
-                let e = wants.entry(src.id).or_insert((src.clone(), 0.0, 0.0));
+                let e = wants.entry(src.id).or_insert((src, 0.0, 0.0));
                 e.1 = e.1.max(nw);
                 e.2 = e.2.max(nh);
             }
         }
-        for (id, (src, nw, nh)) in wants {
+        let mut pending_ids = std::mem::take(&mut self.pending_ids_scratch);
+        pending_ids.clear();
+        for d in &self.pending {
+            pending_ids.insert(d.id);
+        }
+        for (id, (src, nw, nh)) in wants.drain() {
             let want = band(&src, nw, nh, self.max_side, self.max_px);
             match self.map.get_mut(&id) {
                 Some(t) => {
@@ -237,10 +258,12 @@ impl Pictures {
                     }
                 }
                 // Decoded, its upload left for the next frame: not decoded again meanwhile.
-                None if self.pending.iter().any(|d| d.id == id) => {}
+                None if pending_ids.contains(&id) => {}
                 None => self.lib.request(&src, want),
             }
         }
+        self.pending_ids_scratch = pending_ids;
+        self.wants_scratch = wants;
         // Least recently drawn first, never one drawn in this frame.
         while self.bytes > self.budget {
             let Some((&id, _)) = self

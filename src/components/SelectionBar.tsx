@@ -227,7 +227,7 @@ export const SelectionBar: React.FC<{
         </button>
 
         {menu === 'convert' && (
-          <OnScreen data-ui-panel data-no-pan data-viewport-hole className={`absolute ${menuSide} left-1/2 -translate-x-1/2 z-50 glass-pill rounded-[20px] p-1.5 w-56 pop-enter text-gray-900 dark:text-gray-100`}>
+          <OnScreen data-ui-panel data-no-pan data-viewport-hole className={`absolute ${menuSide} left-1/2 -translate-x-1/2 z-50 glass-panel rounded-[20px] p-1.5 w-56 pop-enter text-gray-900 dark:text-gray-100`}>
             <button onClick={run(() => actions.convert('math'))} className={ROW} title="Transcribe handwriting to LaTeX math (Qwen4)">
               <Sparkles className="w-4 h-4 text-blue-600 dark:text-blue-400" strokeWidth={1.75} /> LaTeX
             </button>
@@ -247,7 +247,7 @@ export const SelectionBar: React.FC<{
         )}
 
         {menu === 'style' && (
-          <OnScreen data-ui-panel data-no-pan data-viewport-hole className={`absolute ${menuSide} left-1/2 -translate-x-1/2 z-50 glass-pill rounded-[20px] p-3 w-64 pop-enter text-gray-900 dark:text-gray-100`}>
+          <OnScreen data-ui-panel data-no-pan data-viewport-hole className={`absolute ${menuSide} left-1/2 -translate-x-1/2 z-50 glass-panel rounded-[20px] p-3 w-64 pop-enter text-gray-900 dark:text-gray-100`}>
             <div className="flex items-center justify-between gap-1 mb-2">
               {COLOURS.map((c) => (
                 <button key={c} onClick={() => actions.recolor(c)} className="w-9 h-9 rounded-full flex items-center justify-center glass-press" title="Recolour" aria-label={`Recolour ${c}`}>
@@ -262,7 +262,7 @@ export const SelectionBar: React.FC<{
                 </button>
               ))}
             </div>
-            <div className="text-[11px] font-bold text-gray-400 uppercase tracking-wider mb-1 px-1">Fill closed shapes</div>
+            <div className="text-[13px] font-semibold text-gray-500 dark:text-gray-400 mb-1 px-1">Fill closed shapes</div>
             <div className="flex items-center justify-between gap-1 mb-1">
               {FILL_OPTIONS.map((f) => (
                 <button key={f.id} onClick={() => actions.fill(f.id)} className={`${BTN} ${IDLE}`} title={f.label} aria-label={f.label}>
@@ -277,7 +277,7 @@ export const SelectionBar: React.FC<{
         )}
 
         {menu === 'more' && (
-          <OnScreen data-ui-panel data-no-pan data-viewport-hole className={`absolute ${menuSide} right-0 z-50 glass-pill rounded-[20px] p-1.5 w-52 pop-enter text-gray-900 dark:text-gray-100`}>
+          <OnScreen data-ui-panel data-no-pan data-viewport-hole className={`absolute ${menuSide} right-0 z-50 glass-panel rounded-[20px] p-1.5 w-52 pop-enter text-gray-900 dark:text-gray-100`}>
             <button onClick={run(actions.cut)} className={ROW} title="Cut">
               <Scissors className="w-4 h-4" strokeWidth={1.75} /> Cut
             </button>

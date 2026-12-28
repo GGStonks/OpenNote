@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import { Switch } from './Switch';
 import { Check, ChevronDown, ChevronRight, Copy, Power, RefreshCw, Terminal } from 'lucide-react';
 import { mirrorStart, mirrorStatus, mirrorStop, MirrorStatus } from '../services/rustCore';
 import { toast } from './Toast';
@@ -88,7 +89,7 @@ export const MirrorPopover: React.FC<{
           </div>
           <div>
             <h4 className="font-semibold text-sm leading-tight flex items-center gap-1.5">
-              Cast Note to PC
+              Cast note to PC
             </h4>
             <span className="text-[11px] text-gray-500 dark:text-gray-400">
               {isLive
@@ -128,7 +129,7 @@ export const MirrorPopover: React.FC<{
               </div>
             )}
             <div className="flex-1 min-w-0 flex flex-col justify-center">
-              <span className="text-[11px] font-bold text-gray-400 uppercase tracking-wider">Access PIN</span>
+              <span className="text-[13px] font-semibold text-gray-500 dark:text-gray-400">Access PIN</span>
               <span className="text-2xl font-mono font-bold tracking-widest text-blue-600 dark:text-blue-400 tabular-nums">
                 {status.pin ?? '----'}
               </span>
@@ -162,13 +163,8 @@ export const MirrorPopover: React.FC<{
       {/* Options */}
       <div className="flex flex-col gap-2 pt-1 border-t border-gray-200/60 dark:border-white/10 text-xs">
         <label className="flex items-center justify-between cursor-pointer py-1 text-gray-700 dark:text-gray-300">
-          <span>Clean Presentation (Hide UI chrome on PC)</span>
-          <input
-            type="checkbox"
-            checked={cleanPresentation}
-            onChange={(e) => onToggleCleanPresentation(e.target.checked)}
-            className="w-4 h-4 accent-blue-600 rounded"
-          />
+          <span>Hide the viewer's controls on the PC</span>
+          <Switch checked={cleanPresentation} onChange={onToggleCleanPresentation} />
         </label>
 
         {/* Collapsible USB Tethering hint */}

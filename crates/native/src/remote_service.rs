@@ -119,6 +119,7 @@ pub fn lan_ipv4() -> Option<std::net::Ipv4Addr> {
 }
 
 static SESSION: OnceLock<Mutex<Option<ActiveSession>>> = OnceLock::new();
+static PIN: OnceLock<String> = OnceLock::new();
 pub static MIRROR_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn session_lock() -> &'static Mutex<Option<ActiveSession>> {
@@ -138,6 +139,13 @@ pub struct MirrorStatus {
     pub pin: Option<String>,
     pub port: Option<u16>,
     pub clients: usize,
+}
+
+/// The URL other devices on the Wi-Fi open (and the QR code carries): this device's LAN address,
+/// never loopback (127.0.0.1 sent the other device to itself).
+fn cast_url(port: u16, pin: &str) -> String {
+    let host = lan_ipv4().map(|ip| ip.to_string()).unwrap_or_else(|| "127.0.0.1".into());
+    format!("http://{host}:{port}/?pin={pin}")
 }
 
 pub fn mirror_start(meta: &str) -> Result<(String, Vec<u8>), String> {
@@ -167,9 +175,10 @@ pub fn mirror_start(meta: &str) -> Result<(String, Vec<u8>), String> {
     }
 
     let initial_port = req.port.unwrap_or(DEFAULT_PORT);
+    // The same PIN for every cast of the app's run: a PC's tab left open connects again by itself.
     let pin = req
         .pin
-        .unwrap_or_else(MirrorBroadcaster::generate_random_pin);
+        .unwrap_or_else(|| PIN.get_or_init(MirrorBroadcaster::generate_random_pin).clone());
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -181,6 +190,7 @@ pub fn mirror_start(meta: &str) -> Result<(String, Vec<u8>), String> {
     // A viewer that connects gets the note near the view at once; then, while any is connected,
     // what changed (a stroke, other pages in view, a rotation) every `CAST_SYNC`.
     broadcaster.set_snapshot_provider(Arc::new(|| crate::canvas_service::cast_document(None)));
+    broadcaster.set_picture_provider(Arc::new(|key, width| crate::canvas_service::library().for_viewer(key, width)));
     let b_clone = broadcaster.clone();
     let b_sync = broadcaster.clone();
 
@@ -194,10 +204,7 @@ pub fn mirror_start(meta: &str) -> Result<(String, Vec<u8>), String> {
         .map_err(|e| format!("failed to bind listener: {e}"))?;
 
     let actual_port = local_addr.port();
-    // The URL other devices on the Wi-Fi open (and the QR code carries): this device's LAN address,
-    // never loopback (127.0.0.1 sent the other device to itself).
-    let host = lan_ipv4().map(|ip| ip.to_string()).unwrap_or_else(|| "127.0.0.1".into());
-    let url = format!("http://{host}:{actual_port}/?pin={pin}");
+    let url = cast_url(actual_port, &pin);
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel::<()>();
 
     // Spawn server in runtime
@@ -237,6 +244,18 @@ pub fn mirror_start(meta: &str) -> Result<(String, Vec<u8>), String> {
         "clients": 0,
         "qr": qr,
     });
+
+    // The camera, for the first viewer: a still canvas sends none. The last one sent belonged to
+    // the cast before: kept, a cast started again at the same place never sent any, and the PC
+    // stayed blank.
+    {
+        let mut last = LAST_CAMERA.lock().unwrap_or_else(|e| e.into_inner());
+        *last = [f64::NAN; 3];
+        if let Some([k, x, y]) = crate::canvas_service::cast_camera() {
+            *last = [k, x, y];
+            send_camera(&broadcaster, k, x, y);
+        }
+    }
 
     *guard = Some(ActiveSession {
         broadcaster,
@@ -303,8 +322,24 @@ fn laser(x: f32, y: f32, on: bool) {
     }
 }
 
+/// The app is in front again: the cast listens anew (server.rs `wake`).
+pub fn mirror_wake(meta: &str) -> Result<(String, Vec<u8>), String> {
+    if let Some(s) = session_lock().lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        s.broadcaster.wake();
+    }
+    mirror_status(meta)
+}
+
 pub fn mirror_status(_meta: &str) -> Result<(String, Vec<u8>), String> {
-    let guard = session_lock().lock().unwrap();
+    let mut guard = session_lock().lock().unwrap();
+    // The device may have joined another network since: the address shown is the one it has now.
+    if let Some(s) = guard.as_mut() {
+        let url = cast_url(s.port, &s.pin);
+        if url != s.url {
+            s.qr = qr_svg_path(&url);
+            s.url = url;
+        }
+    }
     let resp = match guard.as_ref() {
         Some(s) => json!({
             "active": true,
@@ -338,9 +373,6 @@ pub fn broadcast_camera(k: f64, x: f64, y: f64) {
         Err(_) => return,
     };
     let Some(s) = guard.as_ref() else { return };
-    if s.broadcaster.receiver_count() == 0 {
-        return;
-    }
     // Only a camera that moved (the canvas draws more often than it moves; at rest nothing goes).
     // A viewer connecting later is sent the last one (the broadcaster keeps it).
     {
@@ -390,8 +422,8 @@ pub fn mirror_clean(meta: &str) -> Result<(String, Vec<u8>), String> {
     Ok(("{}".into(), Vec::new()))
 }
 
-/// Broadcast live pen point sample.
-pub fn broadcast_live_point(stroke_id: u32, x: f32, y: f32, pressure: f32, t_ms: f32, width: f32) {
+/// Broadcast live pen point sample (`width` page px, `color_rgba` as the pen's).
+pub fn broadcast_live_point(stroke_id: u32, x: f32, y: f32, pressure: f32, t_ms: f32, width: f32, color_rgba: u32) {
     let guard = match session_lock().try_lock() {
         Ok(g) => g,
         Err(_) => return,
@@ -404,7 +436,7 @@ pub fn broadcast_live_point(stroke_id: u32, x: f32, y: f32, pressure: f32, t_ms:
     s.broadcaster.broadcast_live_points(StrokeLiveAddPayload {
         stroke_id,
         tool_type: ToolType::Pen,
-        color_rgba: 0x000000FF,
+        color_rgba,
         base_width: width,
         points: vec![PointData {
             x,
@@ -468,6 +500,18 @@ mod tests {
 
     /// The shells' laser (opennote_laser, the JNI `laser`) sends the cast what the page's
     /// mirrorLaser did for the same pen sample: the page's toPoint, its number through JSON.
+    #[test]
+    fn a_cast_started_again_at_the_same_place_sends_its_camera() {
+        for _ in 0..2 {
+            let (meta, _) = mirror_start(r#"{"port":39400}"#).unwrap();
+            assert!(meta.contains("\"active\":true"));
+            broadcast_camera(2.5, 10.0, 20.0);
+            let kept = session_lock().lock().unwrap().as_ref().unwrap().broadcaster.has_camera();
+            mirror_stop("").unwrap();
+            assert!(kept, "the first viewer would get no camera: a blank page");
+        }
+    }
+
     #[test]
     fn the_shells_laser_mirrors_what_the_page_did() {
         // The canvas's rect and size as a zoomed, scrolled page measures them.
