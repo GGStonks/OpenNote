@@ -46,6 +46,8 @@ interface Built {
   area: Path2D | null;
   arrow: Path2D | null;
   bounds: { minX: number; minY: number; maxX: number; maxY: number };
+  /** The room `bounds` has around the points. */
+  pad: number;
 }
 
 const cache = new WeakMap<Stroke, Built>();
@@ -578,7 +580,7 @@ function build(points: Point[], style: InkStyle, last: boolean, stroke?: Stroke,
     }
   }
   const pad = style.tool === 'highlighter' ? style.width * 3 : Math.max(style.width * 2, style.arrow ? arrowSize(style.width) : 0, 4);
-  return { path, filled, area, arrow, bounds: boundsOf(points, pad) };
+  return { path, filled, area, arrow, bounds: boundsOf(points, pad), pad };
 }
 
 export interface PaintOptions {
@@ -611,7 +613,8 @@ function paintFill(ctx: CanvasRenderingContext2D, b: Built, style: InkStyle, opt
     ctx.globalAlpha = 0.5;
     ctx.strokeStyle = style.color;
     ctx.lineWidth = 1.1;
-    const { minX, minY, maxX, maxY } = b.bounds;
+    // From the points' own box, as the SVG's and the GPU's hatching: the same lines in all three.
+    const minX = b.bounds.minX + b.pad, minY = b.bounds.minY + b.pad, maxX = b.bounds.maxX - b.pad, maxY = b.bounds.maxY - b.pad;
     const h = maxY - minY;
     ctx.beginPath();
     for (let x = minX - h; x < maxX + h; x += HATCH_SPACING) {
@@ -755,6 +758,7 @@ function built(s: Stroke, smooth = false): Built {
         area: o.area ? (o.area === o.path ? null : movedPath(o.area, m.dx, m.dy)) : null,
         arrow: o.arrow ? movedPath(o.arrow, m.dx, m.dy) : null,
         bounds: { minX: o.bounds.minX + m.dx, minY: o.bounds.minY + m.dy, maxX: o.bounds.maxX + m.dx, maxY: o.bounds.maxY + m.dy },
+        pad: o.pad,
       };
       if (o.area === o.path) b.area = b.path;
     } else b = build(s.points, styleOf(s), true, s, smooth);

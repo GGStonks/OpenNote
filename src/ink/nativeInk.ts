@@ -125,8 +125,11 @@ export interface ShellLine {
   penWidth?: number;
 }
 
-/** The shell computes the live line from its own samples (iOS: OpenNoteShell.m; Android: OpenNoteInkPlugin). */
-/** Asked once per stroke (cheap: a property on iOS, a method call on Android). */
+/**
+ * The shell computes the live line from its own samples (iOS: OpenNoteShell.m; Android:
+ * OpenNoteInkPlugin). Asked once per stroke (`NativeInk.rust`): a property on iOS, but on Android a
+ * call into Java that the page waits for (0.7 ms on a Galaxy Tab A8).
+ */
 function shellComputesLine(): boolean {
   const w = window as unknown as { OpenNoteNative?: { rustInk?: boolean }; OpenNoteInk?: { rustInk?: boolean | (() => boolean) } };
   const android = w.OpenNoteInk?.rustInk;
@@ -254,6 +257,8 @@ export class NativeInk {
   private shown = false;
   /** The shell computes this stroke's line itself (`r`). */
   private own = false;
+  /** `shellComputesLine`, asked at this stroke's first update. */
+  private rust?: boolean;
 
   static get available(): boolean {
     if (send === undefined) send = sender();
@@ -267,7 +272,7 @@ export class NativeInk {
    */
   update(stroke: SmoothLiveStroke, style: InkStyle, tf: InkTransform, shell?: ShellLine): void {
     if (this.done || !NativeInk.available) return;
-    const own = !!shell && shellComputesLine();
+    const own = !!shell && (this.rust ??= shellComputesLine());
     // The shell's own line does not depend on the pressure seen so far (it decides that itself).
     const key = `${style.color}|${style.width}|${own ? 'shell' : style.variable}|${tf.ox}|${tf.oy}|${tf.k}`;
     if (stroke !== this.model || key !== this.key) {

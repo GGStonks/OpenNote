@@ -220,8 +220,12 @@ struct View {
     /// Whether the camera last pushed was moving (a page that does not follow hears once of it).
     pushed_active: bool,
     pushed_at: f64,
+    /// The zoom it showed.
+    pushed_zoom: f64,
     /// The canvas's missing pages as last pushed (their generation).
     pushed_missing: u64,
+    /// What lay under the glass bars, as last pushed (`glass_under`'s change count).
+    pushed_under: u64,
     /// Fingers waiting for their time, and the ids taken (Began accepted, not yet ended).
     queue: VecDeque<Sample>,
     held: Vec<i64>,
@@ -281,7 +285,9 @@ fn with_view<R>(f: impl FnOnce(&mut View) -> R) -> R {
         pushed_seq: 0,
         pushed_active: false,
         pushed_at: f64::NEG_INFINITY,
+        pushed_zoom: 0.0,
         pushed_missing: 0,
+        pushed_under: 0,
         queue: VecDeque::with_capacity(QUEUE),
         held: Vec::with_capacity(FINGERS),
         contacts: Vec::with_capacity(FINGERS),
@@ -455,6 +461,7 @@ pub fn pen(down: bool) -> Option<String> {
         v.pushed_active = false;
         v.pushed_seq = v.vp.camera().seq;
         v.pushed_at = clock_ms();
+        v.pushed_zoom = v.vp.camera().ez;
         Some(camera_value(v).to_string())
     })
 }
@@ -1005,6 +1012,8 @@ fn camera_value_with(v: &mut View, take_log: bool) -> Value {
     // (ADR-007). VIEW is held: the canvas service's page lock is a leaf.
     let (missing, gen) = crate::canvas_service::missing();
     v.pushed_missing = gen;
+    let (glass, gen) = crate::canvas_service::glass_under();
+    v.pushed_under = gen;
     json!({
         "owned": owned(v),
         "camera": v.vp.camera(),
@@ -1013,8 +1022,14 @@ fn camera_value_with(v: &mut View, take_log: bool) -> Value {
         "fingers": v.vp.fingers(),
         "log": log,
         "missing": missing,
+        "glass": glass,
     })
 }
+
+/// How often a page that does not follow hears of a changing zoom, ms.
+const ZOOM_PUSH_MS: f64 = 95.0;
+/// How often it hears of a page's edge moving under a glass bar, ms (told ahead: canvas `LABELS_LATE_MS`).
+const UNDER_PUSH_MS: f64 = 30.0;
 
 fn poll_ready(v: &View, now_ms: f64) -> Option<(u64, bool)> {
     if !owned(v) && v.unread.is_empty() {
@@ -1024,16 +1039,20 @@ fn poll_ready(v: &View, now_ms: f64) -> Option<(u64, bool)> {
     let f = v.vp.layout().frame_ms.clamp(4.0, 100.0);
     let gap = f * 0.95;
     let missing_new = crate::canvas_service::missing().1 != v.pushed_missing;
-    if (seq == v.pushed_seq && v.unread.is_empty() && !missing_new) || now_ms - v.pushed_at < gap {
+    let under_new = crate::canvas_service::glass_under_gen() != v.pushed_under && now_ms - v.pushed_at >= UNDER_PUSH_MS;
+    if (seq == v.pushed_seq && v.unread.is_empty() && !missing_new && !under_new) || now_ms - v.pushed_at < gap {
         return None;
     }
     // A page that does not follow (Layout::follow) hears of the camera once it rests, not on
     // every frame of a gesture (each push is work for the web view's main thread); pages the
     // canvas misses still go to it as they come near.
-    // It is told when the camera starts moving (it hides what it shows) and when it rests.
+    // It is told when the camera starts moving (it hides what it shows) and when it rests, and while
+    // the zoom changes ten times a second, for the figure in its zoom pill; and when an edge of a page
+    // moves under a glass bar (its labels).
     let c = v.vp.camera();
     let active = c.gesture || c.moving;
-    if !v.vp.layout().follow && active && v.pushed_active && !missing_new {
+    let zooms = (c.ez / v.pushed_zoom - 1.0).abs() > 0.004 && now_ms - v.pushed_at >= ZOOM_PUSH_MS;
+    if !v.vp.layout().follow && active && v.pushed_active && !missing_new && !zooms && !under_new {
         return None;
     }
     Some((seq, active))
@@ -1053,6 +1072,7 @@ pub fn poll(now_ms: f64) -> Option<String> {
         v.pushed_active = active;
         v.pushed_seq = seq;
         v.pushed_at = now_ms;
+        v.pushed_zoom = v.vp.camera().ez;
         Some(camera_value(v).to_string())
     })
 }
@@ -1667,6 +1687,30 @@ mod tests {
         let (newest, pushes) = pan_with_page(false);
         assert!(newest.iter().all(|n| *n), "{newest:?}");
         assert!(pushes <= 2, "{pushes} pushes");
+        // A pinch: its zoom about ten times a second, for the page's figure, and the last at rest.
+        reset();
+        let mut l: Value = serde_json::from_str(&layout()).unwrap();
+        l["layout"]["follow"] = json!(false);
+        viewport_layout(&l.to_string()).unwrap();
+        let (t0, period) = (clock_ms() - 900.0, 1000.0 / 120.0);
+        let mut zooms = Vec::new();
+        for k in 0..150 {
+            let t = t0 + k as f64 * period;
+            let d = 2.0 * k.min(60) as f64;
+            if k <= 60 {
+                let phase = if k == 0 { 0 } else if k == 60 { 2 } else { 1 };
+                touch(1, phase, 300.0 - d, 600.0, Some(t));
+                touch(2, phase, 420.0 + d, 600.0, Some(t));
+            }
+            draw_tick(t + period);
+            if let Some(p) = poll(t + period) {
+                let p: Value = serde_json::from_str(&p).unwrap();
+                zooms.push(p["camera"]["ez"].as_f64().unwrap());
+            }
+        }
+        let end = with_view(|v| v.vp.camera().ez);
+        assert!((5..=12).contains(&zooms.len()) && zooms.windows(2).all(|z| z[1] >= z[0] * 0.999), "{zooms:?}");
+        assert_eq!(zooms.last(), Some(&end), "{zooms:?}");
         reset();
     }
 

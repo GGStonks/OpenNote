@@ -45,7 +45,9 @@ export function useDockPrefs(): [DockPrefs, (patch: Partial<DockPrefs>) => void]
 /** A drag starts after this much movement (px): less is a tap on what lies under it. */
 const DRAG_SLOP = 8;
 /** Held still this long (ms) anywhere but on its grabber, the bar comes loose and can be dragged. */
-const HOLD_MS = 350;
+const HOLD_MS = 250;
+/** Pulled this far (px) away from its line of tools, it comes loose at once: no swipe goes that way. */
+const PULL = 18;
 /** Dropped this near an edge's middle, it goes to the middle. */
 const MIDDLE = 0.1;
 
@@ -53,9 +55,9 @@ const baseTransform = (p: DockPrefs) => (p.edge === 'bottom' ? `translateX(${-p.
 
 /**
  * The tool dock's glass bar, moved as iPadOS's Pencil palette is: dragged, it goes to the nearest of
- * the bottom, left and right edges, at the place along it where it was let go. Its grabber drags it at
- * once; anywhere else it must be held first, so a hand resting on it or a swipe over the tools leaves
- * it where it is.
+ * the bottom, left and right edges, at the place along it where it was let go. Its grabber and its rim
+ * drag it at once, and so does a finger pulling it away from its line of tools; along the tools it must
+ * be held first, so a hand resting on it or a swipe over them leaves it where it is.
  */
 export const DockFrame: React.FC<{
   dockRef: RefObject<HTMLDivElement | null>;
@@ -66,7 +68,7 @@ export const DockFrame: React.FC<{
 }> = ({ dockRef, prefs, onPrefs, onDragStart, children }) => {
   const area = useRef<HTMLDivElement>(null);
   const from = useRef<DOMRect | null>(null);
-  const drag = useRef<{ id: number; x: number; y: number; on: boolean; hold: boolean; stop: () => void } | null>(null);
+  const drag = useRef<{ id: number; x: number; y: number; on: boolean; hold: boolean; pull: boolean; stop: () => void } | null>(null);
   useGlass(dockRef);
 
   // Let go: it glides from where the finger left it to its new place.
@@ -98,7 +100,7 @@ export const DockFrame: React.FC<{
   const press = (e: React.PointerEvent) => {
     if (drag.current || (e.target as Element).closest('[data-ui-panel]') || (e.pointerType === 'mouse' && e.button !== 0)) return;
     if (e.pointerType === 'touch' && Math.max(e.width, e.height) / 2 >= PALM_RADIUS) return;
-    const grabber = !!(e.target as Element).closest('[data-dock-grabber]');
+    const grabber = e.target === e.currentTarget || !!(e.target as Element).closest('[data-dock-grabber]');
     const timer = grabber ? 0 : window.setTimeout(() => begin(), HOLD_MS);
     // Once it is loose the strip of tools must not scroll under the finger.
     const still = (ev: TouchEvent) => drag.current?.on && ev.cancelable && ev.preventDefault();
@@ -110,7 +112,7 @@ export const DockFrame: React.FC<{
       window.removeEventListener('pointerup', end);
       window.removeEventListener('pointercancel', end);
     };
-    drag.current = { id: e.pointerId, x: e.clientX, y: e.clientY, on: false, hold: !grabber, stop };
+    drag.current = { id: e.pointerId, x: e.clientX, y: e.clientY, on: false, hold: !grabber, pull: e.pointerType !== 'pen', stop };
     window.addEventListener('pointermove', move);
     window.addEventListener('pointerup', end);
     window.addEventListener('pointercancel', end);
@@ -135,10 +137,14 @@ export const DockFrame: React.FC<{
     if (!d.on) {
       if (Math.hypot(dx, dy) < DRAG_SLOP) return;
       if (d.hold) {
-        // Moved before it was held: a swipe or a tap that slid, not a drag.
-        d.stop();
-        drag.current = null;
-        return;
+        const across = Math.abs(prefs.edge === 'bottom' ? dy : dx), along = Math.abs(prefs.edge === 'bottom' ? dx : dy);
+        if (!d.pull || across < along * 1.5) {
+          // Moved before it was held: a swipe or a tap that slid, not a drag.
+          d.stop();
+          drag.current = null;
+          return;
+        }
+        if (across < PULL) return;
       }
       begin();
     }
@@ -184,7 +190,7 @@ export const DockFrame: React.FC<{
         data-no-pan
         data-viewport-hole
         onPointerDown={press}
-        className={`glass-pill absolute rounded-full p-[5px] flex pointer-events-auto touch-none select-none max-w-full max-h-full ${vertical ? 'flex-col' : ''}`}
+        className={`glass-pill absolute rounded-full p-[5px] sm:p-1.5 flex pointer-events-auto touch-none select-none max-w-full max-h-full ${vertical ? 'flex-col' : ''}`}
         style={{
           transform: baseTransform(prefs),
           ...(prefs.edge === 'bottom'
@@ -206,8 +212,8 @@ export const DockGrabber: React.FC<{ vertical: boolean; onMinimise: () => void }
     data-dock-grabber
     title="Drag to move the toolbar, tap to shrink it"
     aria-label="Shrink the toolbar"
-    className={`flex-shrink-0 flex items-center justify-center rounded-full text-gray-500 dark:text-gray-400 ${vertical ? 'h-6 w-10' : 'w-6 h-10'}`}
+    className={`flex-shrink-0 flex items-center justify-center rounded-full text-gray-500 dark:text-gray-400 ${vertical ? 'h-7 w-10 sm:h-9 sm:w-[46px]' : 'w-7 h-10 sm:w-9 sm:h-[46px]'}`}
   >
-    <span className={`rounded-full bg-current opacity-60 ${vertical ? 'h-1 w-4' : 'w-1 h-4'}`} />
+    <span className={`rounded-full bg-current opacity-60 ${vertical ? 'h-[5px] w-[22px]' : 'w-[5px] h-[22px]'}`} />
   </button>
 );

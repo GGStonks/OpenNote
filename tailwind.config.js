@@ -4,7 +4,14 @@ export default {
     "./index.html",
     "./src/**/*.{js,ts,jsx,tsx}",
   ],
-  darkMode: 'class',
+  // `dark:` follows the theme, but on a glass bar the canvas draws (services/nativeGlass.ts) the
+  // labels' own shade, each button's (`data-shade`) before the bar's (`data-labels`); the menus
+  // opened from the bar are panels in the theme's colours again.
+  darkMode: ['variant', [
+    '&:is(.dark *):not([data-labels], [data-labels] *:not(.glass-panel, .glass-panel *))',
+    '&:is([data-labels="light"], [data-labels="light"] *):not(.glass-panel, .glass-panel *, [data-shade], [data-shade] *)',
+    '&:is([data-shade="light"], [data-shade="light"] *)',
+  ]],
   theme: {
     extend: {
       // Panels drawn with bg-white take the theme's lightest surface (cream in Sepia).

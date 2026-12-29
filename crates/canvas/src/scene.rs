@@ -105,8 +105,8 @@ pub enum Op {
     See {
         first: u32,
         count: u32,
-        /// The run in `Scene::far`: first and count (0: none, `caps` at every zoom).
-        far: (u32, u32),
+        /// The run in `Scene::far` for each of `TIERS`: first and count (0: `caps` there too).
+        far: Far,
         col: [f32; 4],
         bx: PageBox,
         glow: f32,
@@ -287,25 +287,33 @@ pub enum OpsLayer<'a> {
     Image(ImageItem),
 }
 
-/// How far (page px) the outline of `Scene::far` may lie from that of `Scene::caps`.
-pub(crate) const FAR_TOLERANCE: f32 = 0.035;
+/// The ink in fewer capsules for the smaller zooms: up to how many device px a page px each run of
+/// `Scene::far` is drawn, and how far (page px) its outline may lie from that of `Scene::caps`: a
+/// tenth of a device px at most, less than antialiasing shows. A frame's cost on a small GPU is its
+/// capsules, not their pixels (a page of writing took a Mali-G52 as long at half the size), and
+/// zoomed in they lie over each other: a Mali-G52 dropped to 30-50 fps while a dense
+/// page was pinched larger.
+///
+/// Above the last, fewer capsules would be within a tenth of a px too, but saved a frame 0-1.5 ms
+/// for twice the bytes and work of each scene.
+pub(crate) const TIERS: [(f32, f32); 3] = [(1.0, 0.1), (1.6, 0.0625), (2.6, 0.0385)];
 
-/// Up to this many device px a page px the ink is drawn from `Scene::far`: at most 0.08 device px
-/// off, less than `caps` themselves (within 0.015 page px of the line) are at the deepest zooms.
-/// A frame's cost on a small GPU is its capsules, not their pixels: a page of writing took a
-/// Mali-G52 as long at half the size.
-pub(crate) const FAR_PX: f32 = 2.2;
+/// A run's place (first, count) in `Scene::far` for each of `TIERS`.
+pub type Far = [(u32, u32); TIERS.len()];
 
-/// Appends `caps` to `out`, each stretch of a chain that one capsule draws within `FAR_TOLERANCE`
-/// as that one.
-fn thin_into(out: &mut Vec<CapInst>, caps: &[CapInst]) {
+/// A tier is kept when it has at most this share of the finer one's capsules, else that is drawn.
+const TIER_GAIN: f32 = 0.9;
+
+/// Appends `caps` to `out`, each stretch of a chain that one capsule draws within `tolerance`
+/// (page px) as that one.
+fn thin_into(out: &mut Vec<CapInst>, caps: &[CapInst], tolerance: f32) {
     let mut i = 0;
     while i < caps.len() {
         let mut j = i + 1;
         while j < caps.len()
             && j - i < 64
             && caps[j].a == caps[j - 1].b
-            && one_draws(caps[i].a, caps[j].b, &caps[i..j])
+            && one_draws(caps[i].a, caps[j].b, &caps[i..j], tolerance)
         {
             j += 1;
         }
@@ -318,8 +326,8 @@ fn thin_into(out: &mut Vec<CapInst>, caps: &[CapInst]) {
 }
 
 /// Whether the capsule from `a` to `b` passes each of `caps`' second ends, in order, within
-/// `FAR_TOLERANCE` (place and radius together).
-fn one_draws(a: [f32; 3], b: [f32; 3], caps: &[CapInst]) -> bool {
+/// `tolerance` (place and radius together).
+fn one_draws(a: [f32; 3], b: [f32; 3], caps: &[CapInst], tolerance: f32) -> bool {
     let d = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
     let len2 = d[0] * d[0] + d[1] * d[1];
     let mut last = 0.0;
@@ -329,8 +337,11 @@ fn one_draws(a: [f32; 3], b: [f32; 3], caps: &[CapInst]) -> bool {
             let t = (p[0] * d[0] + p[1] * d[1]) / len2;
             let on = t >= last && t <= 1.0;
             last = t;
-            on && (d[0] * t - p[0]).hypot(d[1] * t - p[1]) + (d[2] * t - p[2]).abs()
-                <= FAR_TOLERANCE
+            // The distance off the line and the radius's error together, without a square root (run
+            // for each capsule of a page after every stroke).
+            let (ex, ey) = (d[0] * t - p[0], d[1] * t - p[1]);
+            let left = tolerance - (d[2] * t - p[2]).abs();
+            on && left >= 0.0 && ex * ex + ey * ey <= left * left
         })
 }
 
@@ -338,7 +349,7 @@ fn one_draws(a: [f32; 3], b: [f32; 3], caps: &[CapInst]) -> bool {
 #[derive(Clone, Debug, Default)]
 pub struct Scene {
     pub caps: Vec<CapInst>,
-    /// The coverage runs again in fewer capsules, within `FAR_TOLERANCE`: drawn up to `FAR_PX`.
+    /// The coverage runs again in fewer capsules, for the smaller zooms (`TIERS`).
     pub far: Vec<CapInst>,
     pub flat: Vec<[f32; 2]>,
     pub ops: Vec<Op>,
@@ -479,7 +490,7 @@ impl Scene {
                             hl.push(Op::See {
                                 first: sc.push_caps(caps, op.color),
                                 count: caps.len() as u32,
-                                far: (0, 0),
+                                far: Far::default(),
                                 col: rgba(op.color),
                                 bx: box_of_caps(caps),
                                 glow: 0.0,
@@ -560,7 +571,7 @@ impl Scene {
                                     ink.push(Op::See {
                                         first,
                                         count: caps.len() as u32,
-                                        far: (0, 0),
+                                        far: Far::default(),
                                         col,
                                         bx,
                                         glow: 0.0,
@@ -626,7 +637,7 @@ impl Scene {
                                     glow_ops.push(Op::See {
                                         first,
                                         count: caps.len() as u32,
-                                        far: (0, 0),
+                                        far: Far::default(),
                                         col,
                                         bx,
                                         glow,
@@ -653,10 +664,21 @@ impl Scene {
                 first, count, far, ..
             } = op
             {
-                let at = sc.far.len() as u32;
                 let run = *first as usize..(*first + *count) as usize;
-                thin_into(&mut sc.far, &sc.caps[run]);
-                *far = (at, sc.far.len() as u32 - at);
+                // The finest first: each tier is measured against the one before it.
+                let mut finer = (0, *count);
+                for (tier, (_, tolerance)) in TIERS.iter().enumerate().rev() {
+                    let at = sc.far.len();
+                    thin_into(&mut sc.far, &sc.caps[run.clone()], *tolerance);
+                    let n = (sc.far.len() - at) as u32;
+                    if n as f32 <= finer.1 as f32 * TIER_GAIN {
+                        finer = (at as u32, n);
+                    } else {
+                        sc.far.truncate(at);
+                    }
+                    // Still `caps` when no tier so far was worth it.
+                    far[tier] = if finer.1 == *count { (0, 0) } else { finer };
+                }
             }
         }
         sc
@@ -686,7 +708,7 @@ impl Scene {
                 } => Op::See {
                     first: first + cap_off,
                     count,
-                    far: (far.0 + far_off, far.1),
+                    far: far.map(|(at, n)| (at + far_off, n)),
                     col,
                     bx,
                     glow,
@@ -800,22 +822,25 @@ mod tests {
             .iter()
             .flat_map(|l| l.windows(2).map(|w| CapInst::new(w[0], w[1], [0.0; 4])))
             .collect();
-        let mut far = Vec::new();
-        thin_into(&mut far, &caps);
-        assert!(far.len() * 2 < caps.len(), "{} of {}", far.len(), caps.len());
-        assert_eq!(far[0].a, one[0]);
-        assert_eq!(far.last().unwrap().b, *two.last().unwrap());
-        assert!(far.iter().any(|c| c.b == *one.last().unwrap()));
-        let mut worst = 0.0f32;
-        for iy in -20..260 {
-            for ix in -40..800 {
-                let (x, y) = (ix as f32 * 0.25, iy as f32 * 0.25);
-                let d = distance(&caps, x, y);
-                if d.abs() < 0.5 {
-                    worst = worst.max((d - distance(&far, x, y)).abs());
+        for (px, tolerance) in TIERS {
+            assert!(px * tolerance <= 0.1 + 1e-3, "over a tenth of a device px");
+            let mut far = Vec::new();
+            thin_into(&mut far, &caps, tolerance);
+            assert!(far.len() * 3 < caps.len() * 2, "{} of {}", far.len(), caps.len());
+            assert_eq!(far[0].a, one[0]);
+            assert_eq!(far.last().unwrap().b, *two.last().unwrap());
+            assert!(far.iter().any(|c| c.b == *one.last().unwrap()));
+            let mut worst = 0.0f32;
+            for iy in -20..260 {
+                for ix in -40..800 {
+                    let (x, y) = (ix as f32 * 0.25, iy as f32 * 0.25);
+                    let d = distance(&caps, x, y);
+                    if d.abs() < 0.5 {
+                        worst = worst.max((d - distance(&far, x, y)).abs());
+                    }
                 }
             }
+            assert!(worst <= tolerance + 1e-3, "{worst} at {tolerance}");
         }
-        assert!(worst <= FAR_TOLERANCE + 1e-3, "{worst}");
     }
 }

@@ -134,6 +134,7 @@ pub fn cast_document(last: Option<&mut u64>) -> Option<Vec<u8>> {
         let picked: Vec<CastPick> = frame
             .pages
             .iter()
+            .filter(|pl| pl.paper.is_none_or(|q| q.style != canvas::Paper::PAGE_LINE))
             .filter_map(|pl| {
                 // A placement of the page's own transform (a note with pictures): where that puts
                 // it on the surface.
@@ -1296,27 +1297,40 @@ pub fn offscreen_pixels() -> Vec<u8> {
 static GLASS: Mutex<canvas::glass::GlassSpec> = Mutex::new(canvas::glass::GlassSpec {
     bars: Vec::new(),
     scale: 1.0,
-    dark: false,
+    id: 0,
 });
+/// What lay under them in the last frame drawn (canvas glass.rs `Under::for_labels`): the page's list
+/// it is of, the numbers, and how many times they changed. A leaf lock.
+static UNDER: Mutex<(u64, Vec<[f32; 6]>, u64)> = Mutex::new((0, Vec::new(), 0));
 static CAN_GLASS: AtomicBool = AtomicBool::new(false);
 
-/// `{ rects: [[x, y, w, h]] (CSS px), dpr, dark }`: the bars' places now. Answers whether they are
-/// drawn (`ok`): the page's bars are then a faint tint, else a denser fill.
+/// `{ rects: [[x, y, w, h]] (CSS px), light: [bool], dpr }`: the bars' places now, and which have light
+/// labels. Answers whether they are drawn (`ok`): the page's bars are then clear, else a dense fill.
 pub fn canvas_glass(meta: &str) -> Result<(String, Vec<u8>), String> {
     #[derive(Deserialize)]
     struct Req {
         rects: Vec<[f32; 4]>,
         dpr: f32,
         #[serde(default)]
-        dark: bool,
+        id: u64,
     }
     let req: Req = serde_json::from_str(meta).map_err(|e| format!("canvasGlass: {e}"))?;
     *lock(&GLASS) = canvas::glass::GlassSpec {
         bars: req.rects.iter().map(|r| r.map(|v| v * req.dpr)).collect(),
         scale: req.dpr,
-        dark: req.dark,
+        id: req.id,
     };
     Ok((json!({ "ok": CAN_GLASS.load(Ordering::Relaxed) }).to_string(), Vec::new()))
+}
+
+/// What lies under the page's glass bars, for their labels: `{ id, under }`; and its change count.
+pub fn glass_under() -> (Value, u64) {
+    let u = lock(&UNDER);
+    (json!({ "id": u.0, "under": u.1 }), u.2)
+}
+
+pub fn glass_under_gen() -> u64 {
+    lock(&UNDER).2
 }
 
 /// The render thread's draw: what the page changed, then the frame when anything changed.
@@ -1473,7 +1487,7 @@ fn draw_locked(present_ms: f64) -> bool {
             crate::remote_service::broadcast_camera(k, x, y);
         }
     }
-    CAN_GLASS.store(host.draws_glass(), Ordering::Relaxed);
+    CAN_GLASS.store(true, Ordering::Relaxed);
     host.set_glass(&lock(&GLASS));
     host.frame_ms = crate::viewport_service::frame_ms();
     let result = host.draw();
@@ -1486,6 +1500,15 @@ fn draw_locked(present_ms: f64) -> bool {
             gpu_ms = Some(host.wait_gpu());
         }
     }
+    if result == Ok(false) {
+        host.rest_glass();
+    }
+    let (id, under) = host.glass_under();
+    let mut u = lock(&UNDER);
+    if (u.0, &u.1[..]) != (id, under) {
+        *u = (id, under.to_vec(), u.2 + 1);
+    }
+    drop(u);
     // What is near the view and what it misses, for the bridge (eviction) and the page.
     let gen = host.near_gen();
     if gen != slot.near_gen {

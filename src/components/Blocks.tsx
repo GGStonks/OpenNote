@@ -4,11 +4,10 @@ import { ImageBlock, LatexBlock, TextBlock, TextPara, TextSpan } from '../types'
 import { textCss } from '../editor/textStyle';
 import { checkboxAt, indentParagraphs, listAtCaret, paragraphsOf, readTextHtml, refreshMarkers, richTextClass, textBlockHtml, toggleList } from '../editor/richText';
 import { activeTextEditor } from '../editor/textEditing';
-import { renderLatexContent } from '../services/latexRender';
+import { BASE_MATH_PX, MATH_LAYOUT, renderLatexContent } from '../services/latexRender';
 import { renderTikzPreview, renderTikzWithTeX } from '../services/tikzEngine';
 import { OnScreen } from './onScreen';
 
-const BASE_MATH_PX = 22;
 
 /**
  * Block views re-render only when their data changes, not on every edit of the page (each pen
@@ -120,17 +119,6 @@ export const LatexBlockView = React.memo<LatexBlockViewProps>(
   (props) => (props.block.isTikz ? <TikzBlockView {...props} /> : <MathBlockView {...props} />),
   sameData
 );
-
-/**
- * Formulas and text are laid out at this many times their page size, at every zoom, and scaled to
- * the zoom inside the block's layer. Laid out at each zoom's own size, they moved as the zoom
- * changed: the browser rounds a font's ascent and descent to whole pixels at the size it lays text
- * out at, and every line holding taller maths gained or lost a little, adding up line after line (a
- * long block was off by several screen pixels at 500%). One layout, one set of roundings. The scale
- * inside the layer is drawn from the vectors (only a layer of its own is drawn as a bitmap), so it
- * stays sharp; the layer itself is still the block's size on screen.
- */
-const MATH_LAYOUT = 5;
 
 const MathBlockView: React.FC<LatexBlockViewProps> = ({ block, inkColor, interactive, selected, zoom, onSelect, onEdit, onDelete, onSilentUpdate, measure = true, native }) => {
   const rendered = useMemo(() => renderLatexContent(block.latexCode), [block.latexCode]);

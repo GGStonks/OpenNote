@@ -206,6 +206,12 @@ Smoothness lives in the camera, which the DOM and the canvas share; never in one
   its content while the camera moves (useViewport `out`; a touch on it places it first).
   `a_page_that_does_not_follow_is_neither_waited_for_nor_pushed_each_frame`; `--native --only
   rustcamera` (without `--latex`: the page hidden while moving, exact at rest; with it: follows).
+  What the page still draws goes while the note moves: page numbers and bookmark ribbons. The line
+  between two pages is the canvas's (`Paper::PAGE_LINE`, frame.rs, over the pages' pictures; not in the
+  cast): the page's vanished with every scroll. The zoom pill's figure (ZoomFigure.tsx, its own store
+  zoomFigure.ts: a new figure renders nothing else) needs the camera meanwhile: `poll` pushes it to a
+  page that does not follow only while the zoom changes, every `ZOOM_PUSH_MS` (95). `--native --only
+  glass` checks both while fingers move the note, the camera pushed as the shells do (`viewportPoll`).
   PDF pages are the canvas's since S1: PdfBackground asks for the whole page at the fit zoom and
   the part in view at the zoom once the view rests, as pictures placed under the sheet's ink
   (CanvasPage `pdfPictures`); a replaced drawing leaves the page's keys (`forgetImage`) and the
@@ -476,9 +482,12 @@ Smoothness lives in the camera, which the DOM and the canvas share; never in one
 - What a frame costs the GPU is the ink's capsules, not their pixels (Mali-G52: a page of 45,720
   took 23.5 ms at 1200 x 1920, as long at half the size; blank paper 2.6). So a corner hands the
   pixels 24 bytes (`Cap` in shaders.wgsl: the distance in the capsule's own axes; it was 80), the
-  quad ends 0.6 device px outside the outline (1.5), and up to `FAR_PX` (2.2 device px a page px)
-  the ink is drawn from `Scene::far`, the same line in fewer capsules (within `FAR_TOLERANCE`, 0.035
-  page px): 11.9 ms. `crates/canvas/tests/gpu_cost.rs` (`--ignored --nocapture`, `--release`) prints
+  quad ends 0.6 device px outside the outline (1.5), and up to 2.6 device px a page px the ink is drawn
+  from `Scene::far`, the same line in fewer capsules, one of three `TIERS` by zoom (each within 0.1
+  device px; a fourth, for 4.5, doubled the time to rebuild a scene after a stroke; the three take about half as much GPU memory again per page, inside the same budget). A paper's lines
+  are strips over a plain paper (`Paper::lines`), not a pattern worked out for every pixel. Ruled paper
+  4.2 -> 2.4 ms, handwriting on it 13.2 -> 9.5; a dense note on the tablet 57 -> 59.6 fps, its worst
+  100 ms from 30-50 to 50-60. `crates/canvas/tests/gpu_cost.rs` (`--ignored --nocapture`, `--release`) prints
   it part by part, on the PC or a device: run it there before and after a change to the shaders.
 - Rubber banding (crates/viewport): pans past any edge stretch on UIScrollView's curve
   (`rubber`, `RUBBER_C`), the committed scroll staying in range; a fling reaching an edge runs on
@@ -776,8 +785,9 @@ show the iPad's compositing cost).
   a strip that scrolls (ends fade where tools lie beyond, the chosen tool is scrolled into view,
   `useScrollStrip`), its popovers anchor to the dock outside the strip's clip. It holds six tools, the
   colour in hand and "…" (laser, hand, finger ink, its place, and which of them, the favourite
-  colours and the widths also stand in the bar); it is dragged by its grabber, or by
-  anything else once held 350 ms (a hand resting on it, or a swipe, moved it), to the bottom, left
+  colours and the widths also stand in the bar); it is dragged at once by its
+  grabber, its rim, the shrunk circle, or a finger pulling a tool away from the bar's line (`PULL`,
+  18 px); along the tools once held 250 ms (a hand resting on it, or a swipe, moved it), to the bottom, left
   or right edge and along it, and shrinks to a circle by a tap on the grabber (as
   PencilKit's palette); kept per device in localStorage `opennote_dock_v1`. A drag is heard on the
   window (a fast first step already leaves the bar). `--only dock [--shots <dir>]`. Bars along the bottom (paste, zoom) stand above a
@@ -790,20 +800,39 @@ show the iPad's compositing cost).
   22:17), their dates by `noteLine` (the creation date when sorted by it).
   Over the native canvas no `backdrop-filter` sees the ink (it is behind the web view), and the
   system's glass laid between them (`UIVisualEffectView`, UIGlassEffect) came out solid black on the
-  owner's iPad (3.2.2 build 270: the bar's pixel exactly its CSS tint over 0,0,0). The canvas draws it:
-  with bars, the frame goes into a texture of its own (crates/canvas glass.rs `Glass::frame`,
-  glass.wgsl), what lies under each bar marked `useGlass` + `data-glass` is blurred from it at a
-  quarter of the size and bent at the rim, and one last pass puts the frame and the bars on the
-  screen. Never read the screen's own drawable: on the owner's iPad Pro (M4, 13") a copy from it was
-  solid magenta below device row 2064 (build 271). The page sends the places
+  owner's iPad (3.2.2 build 270: the bar's pixel exactly its CSS tint over 0,0,0). The canvas draws it
+  (crates/canvas glass.rs, glass.wgsl) under each bar marked `useGlass` + `data-glass`: clear all the
+  way through, what lies there sharp and in its place, the ink a little fainter, bent by the bevel at
+  the rim only (the owner's choice, 2026-12-28: until then the middle was blurred, and toned so dark
+  under white icons over white paper that the tablet's bar looked solid). It has no
+  tone of its own: glass.wgsl steps back only what is of the labels' shade, worked out per pixel from
+  the papers' boxes in that very frame (glass.rs `Under`). One tone per bar, chosen by the page, made grey
+  slabs where white paper met the black desk (zoomed out) and snapped at rest (until 2026-12-28). The
+  rim's bend never turns back on itself (lines showed twice, as rings). The canvas tells the page what
+  lies under each bar with the camera (`glass` in `camera_value`, pushed as a page's edge moves there,
+  `UNDER_PUSH_MS`, as far ahead as the labels are late, `LABELS_LATE_MS`, exact at rest), and
+  nativeGlass.ts gives each button its shade (`data-shade`; `data-split`: an edge through it, its text cut
+  in two shades), which Tailwind's `dark:` (tailwind.config.js) goes by inside the bar, by the theme in
+  the menus opened from it (`.glass-panel`). The parts under the bars are small
+  pictures: drawn a second time on Metal and Vulkan, copied
+  from the frame on GLES (`copy_window`: wgpu's surface there is a renderbuffer, read with one raw GL
+  call). Never a picture of the whole screen: it cost a Mali-G52 6.6 ms a frame (now 1-4.5,
+  nearly all of it the copy waiting for the ink; drawing the parts again there 8 on dense ink); each extra submit costs its CPU too. The tablet's dense note:
+  59.6 fps without glass, 58-59 with. Never read the screen's own drawable on iOS: on the owner's iPad
+  Pro (M4, 13") a copy from it was solid magenta below device row 2064 (build 271).
+  `glass_changes_only_what_is_under_its_bars` (run it on a Mali too: the copy is only there). The page sends the places
   (services/nativeGlass.ts → `canvasGlass`; bars under `data-bars-hidden` get none); a bar moved by
   anything but a render or a resize calls `syncGlass` and, once at rest, sends `BARS_MOVED`, so that
   the shell's camera learns its `data-viewport-hole` too: measured as the dropped dock began its
   glide, the hole stayed where the finger let go, and dragging the dock again scrolled the page. The
-  page's bar is then a faint tint (`glassTint`, html.canvas-glass); on GLES the canvas draws none and
-  the bars keep a denser fill (`glassDense`). `--native --only glass [--shots <dir>]` (canvas and page laid
-  together: the ink softened under the bars, nothing changed outside them, a dragged bar, which a
+  page's bar is then see-through (html.canvas-glass); until the canvas has a surface the
+  bars keep a denser fill (`glassDense`). `--native --only glass [--shots <dir>]` (canvas and page laid
+  together: the ink sharp under the bars, labels that read there, nothing changed outside them, a dragged bar, which a
   finger must still take).
+  A solid bar in the apps means the page draws the note (`canvas-fallback` in the crash
+  log, no `canvas-glass` on html): until 2026-12-28 leaving the Android app and coming back did it, as
+  the canvas has no surface then and CanvasPage's health check gave it up for the rest of the run. It
+  now judges only while the app shows, from its return on, and on two bad readings in a row.
   Glass (`.glass-pill`, theme.ts `glass` / `border` / `rim`): a 0.5 px edge, an inset 1 px
   highlight, `rounded-full` bars and dock, `glass-chosen` for the chosen tool, `glass-press`
   for presses; no `color-mix` (the Android 10 WebView is Chrome 74). `--only header` checks 280-1920 px wide screens for

@@ -11,7 +11,7 @@
 
 use crate::frame::{Frame, PageDraw};
 use crate::picture::Library;
-use crate::scene::{CapInst, Op, Scene, Transform, FAR_PX};
+use crate::scene::{CapInst, Op, Scene, Transform, TIERS};
 use crate::textures::Pictures;
 use bytemuck::{Pod, Zeroable};
 use renderer::color::Rgba;
@@ -48,7 +48,15 @@ pub(crate) struct Uniforms {
     pub(crate) i_rot: [f32; 4],
 }
 
-pub(crate) type PagePlan = (usize, Option<usize>, usize, usize);
+/// A page of the frame being drawn: its index, its paper's uniform slot and lines in
+/// `lines_scratch` (None: `fs_paper` draws the pattern), its range in `slot_of_scratch`.
+#[derive(Clone, Copy)]
+pub(crate) struct PagePlan {
+    pub(crate) pi: usize,
+    pub(crate) paper: Option<(usize, Option<(u32, u32)>)>,
+    pub(crate) slot_offset: usize,
+    pub(crate) slot_count: usize,
+}
 
 pub(crate) const UNIFORM_STRIDE: u64 = 256;
 const _: () = assert!(std::mem::size_of::<Uniforms>() == UNIFORM_STRIDE as usize);
@@ -113,7 +121,7 @@ pub struct GpuScene {
     pub(crate) op_chunks: Vec<(u32, u32)>,
     /// `Scene::far` lies in `caps` from here, its runs' chunks beside the others.
     far_at: u32,
-    far_chunks: Vec<(u32, u32)>,
+    far_chunks: [Vec<(u32, u32)>; TIERS.len()],
 }
 
 impl GpuScene {
@@ -131,10 +139,10 @@ impl GpuScene {
         else {
             return (0, 0, &[]);
         };
-        let (first, count, table) = if px <= FAR_PX && far.1 > 0 {
-            (self.far_at + far.0, far.1, &self.far_chunks)
-        } else {
-            (*first, *count, &self.op_chunks)
+        let tier = TIERS.iter().position(|(max, _)| px <= *max);
+        let (first, count, table) = match tier.map(|t| (far[t], &self.far_chunks[t])) {
+            Some(((at, n), table)) if n > 0 => (self.far_at + at, n, table),
+            _ => (*first, *count, &self.op_chunks),
         };
         let (cf, cc) = table.get(op_idx).copied().unwrap_or((0, 0));
         (first, count, &self.chunks[cf as usize..(cf + cc) as usize])
@@ -143,17 +151,28 @@ impl GpuScene {
     fn build_chunks(&mut self, scene: &Scene) {
         self.far_at = scene.caps.len() as u32;
         self.chunks.clear();
-        let runs = |far_run: bool| {
+        let runs = |tier: Option<usize>| {
             scene.ops.iter().map(move |op| match op {
-                Op::See { far, .. } if far_run => *far,
-                Op::See { first, count, .. } => (*first, *count),
+                Op::See {
+                    first, count, far, ..
+                } => tier.map_or((*first, *count), |t| far[t]),
                 _ => (0, 0),
             })
         };
-        let (chunks, near, far) = (&mut self.chunks, &mut self.op_chunks, &mut self.far_chunks);
-        build_see_chunks_into(&scene.caps, runs(false), 0, chunks, near);
-        build_see_chunks_into(&scene.far, runs(true), self.far_at, chunks, far);
+        let chunks = &mut self.chunks;
+        build_see_chunks_into(&scene.caps, runs(None), 0, chunks, &mut self.op_chunks);
+        for (t, table) in self.far_chunks.iter_mut().enumerate() {
+            build_see_chunks_into(&scene.far, runs(Some(t)), self.far_at, chunks, table);
+        }
     }
+}
+
+/// What a target of `size` is drawn with: its coverage, group and stencil textures.
+pub(crate) struct Drawn {
+    size: (u32, u32),
+    group_tex: Option<(wgpu::TextureView, wgpu::BindGroup)>,
+    cov_tex: Option<(wgpu::Texture, wgpu::TextureView, wgpu::BindGroup)>,
+    stencil: Option<wgpu::TextureView>,
 }
 
 pub struct GpuCanvas {
@@ -173,10 +192,13 @@ pub struct GpuCanvas {
     pub(crate) caps_hatch: wgpu::RenderPipeline,
     pub(crate) flat_plain: wgpu::RenderPipeline,
     pub(crate) paper: wgpu::RenderPipeline,
+    pub(crate) paper_plain: wgpu::RenderPipeline,
+    pub(crate) paper_line: wgpu::RenderPipeline,
     pub(crate) picture: wgpu::RenderPipeline,
     /// The pictures' textures (textures.rs).
     pub(crate) pictures: Pictures,
-    /// The pages' rectangles of the frame being drawn (6 vertices each).
+    /// The pages' rectangles of the frame being drawn (6 vertices each), then their papers' lines
+    /// (`Paper::lines`); its capacity in rectangles.
     pub(crate) rects: wgpu::Buffer,
     pub(crate) rects_capacity: usize,
     pub(crate) uniforms: wgpu::Buffer,
@@ -186,9 +208,12 @@ pub struct GpuCanvas {
     pub(crate) group_tex: Option<(wgpu::TextureView, wgpu::BindGroup)>,
     pub(crate) cov_tex: Option<(wgpu::Texture, wgpu::TextureView, wgpu::BindGroup)>,
     pub(crate) stencil: Option<wgpu::TextureView>,
+    /// The same for the other size drawn each frame: the parts under the glass bars (glass.rs).
+    pub(crate) aside: Option<Drawn>,
     pub(crate) slots_scratch: Vec<Uniforms>,
     pub(crate) rects_scratch: Vec<[f32; 2]>,
-    /// Per page drawn: its index in the frame, its paper's uniform slot, and its range in slot_of_scratch.
+    pub(crate) lines_scratch: Vec<[f32; 2]>,
+    /// Per page drawn.
     pub(crate) plan_scratch: Vec<PagePlan>,
     pub(crate) slot_of_scratch: Vec<(usize, usize)>,
     pub(crate) see_batch_scratch: Vec<crate::ink::SeeItem>,
@@ -542,6 +567,34 @@ impl GpuCanvas {
             W::ALL,
             None,
         );
+        let paper_plain = make(
+            &layout,
+            "paper-plain",
+            "vs_page",
+            "fs_paper_plain",
+            std::slice::from_ref(&flat_layout),
+            T::TriangleList,
+            format,
+            Some(OVER),
+            W::ALL,
+            None,
+        );
+        let line_layout = wgpu::VertexBufferLayout {
+            step_mode: wgpu::VertexStepMode::Instance,
+            ..flat_layout.clone()
+        };
+        let paper_line = make(
+            &layout,
+            "paper-line",
+            "vs_paper_line",
+            "fs_paper_line",
+            std::slice::from_ref(&line_layout),
+            T::TriangleStrip,
+            format,
+            Some(OVER),
+            W::ALL,
+            None,
+        );
         let pic_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("picture"),
             entries: &[
@@ -582,7 +635,8 @@ impl GpuCanvas {
             None,
         );
         let pictures = Pictures::new(&device, pic_bgl, &limits, Library::new());
-        let rects_capacity = 16;
+        // With room for the papers' lines too: not made again in the middle of a gesture.
+        let rects_capacity = 512;
         let rects = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("rects"),
             size: (rects_capacity * 6 * 8) as u64,
@@ -609,6 +663,8 @@ impl GpuCanvas {
             caps_hatch,
             flat_plain,
             paper,
+            paper_plain,
+            paper_line,
             picture,
             pictures,
             rects,
@@ -620,8 +676,10 @@ impl GpuCanvas {
             cov_tex: None,
             group_tex: None,
             stencil: None,
+            aside: None,
             slots_scratch: Vec::new(),
             rects_scratch: Vec::new(),
+            lines_scratch: Vec::new(),
             plan_scratch: Vec::new(),
             slot_of_scratch: Vec::new(),
             see_batch_scratch: Vec::new(),
@@ -703,7 +761,7 @@ impl GpuCanvas {
             chunks: Vec::new(),
             op_chunks: Vec::new(),
             far_at: 0,
-            far_chunks: Vec::new(),
+            far_chunks: Default::default(),
         };
         if fits {
             gpu.build_chunks(scene);
@@ -780,8 +838,18 @@ impl GpuCanvas {
         if self.size == (w, h) && self.cov_tex.is_some() {
             return;
         }
+        let was = Drawn {
+            size: self.size,
+            group_tex: self.group_tex.take(),
+            cov_tex: self.cov_tex.take(),
+            stencil: self.stencil.take(),
+        };
+        let other = self.aside.replace(was);
         self.size = (w, h);
-        self.group_tex = None;
+        if let Some(o) = other.filter(|o| o.size == (w, h) && o.cov_tex.is_some()) {
+            (self.group_tex, self.cov_tex, self.stencil) = (o.group_tex, o.cov_tex, o.stencil);
+            return;
+        }
         let ext = wgpu::Extent3d {
             width: w.max(1),
             height: h.max(1),

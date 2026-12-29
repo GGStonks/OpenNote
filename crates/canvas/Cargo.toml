@@ -21,7 +21,9 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 resvg = { version = "0.45", default-features = false }
 base64 = "0.22"
 
+# The window's picture on GLES, copied under the glass bars (glass.rs `copy_window`): wgpu's own version.
+[target.'cfg(any(target_os = "android", target_os = "linux"))'.dependencies]
+glow = "0.16"
+
 [dev-dependencies]
 viewport = { path = "../viewport" }
-
-

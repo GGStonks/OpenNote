@@ -4,7 +4,7 @@ import type { Selection } from '../editor/selection';
 import { textHeight } from '../editor/selection';
 import { ZLayer, zLayers } from '../editor/zorder';
 import { strokeToSvg } from '../ink/strokeRenderer';
-import { renderLatexContent } from './latexRender';
+import { BASE_MATH_PX, MATH_LAYOUT, renderLatexContent } from './latexRender';
 import { renderTikzPreview } from './tikzEngine';
 import { textCssString } from '../editor/textStyle';
 import { RICH_TEXT_CSS, richTextClass, textBlockHtml } from '../editor/richText';
@@ -84,8 +84,10 @@ export function layerSvg(l: ZLayer, dy: number, paper: string, ink: string): str
   if (l.kind === 'text') {
     const t = l.block;
     const h = textHeight(t);
+    // Its height is a guess (textHeight): a foreignObject cuts what runs past it, so it gets room
+    // for a box three times as tall (a monospaced font in a narrow box), empty space showing nothing.
     const body = xhtml(richTextClass(t), `${textCssString(t)};color:${t.color};width:${t.width}px;min-height:${t.height ?? 0}px`, textBlockHtml(t));
-    return turn(`<foreignObject x="${t.x}" y="${t.y + dy}" width="${t.width}" height="${Math.max(t.height ?? 0, h + t.fontSize * 4)}">${body}</foreignObject>`, t.rotation, t.x + t.width / 2, t.y + dy + h / 2);
+    return turn(`<foreignObject x="${t.x}" y="${t.y + dy}" width="${t.width}" height="${h * 3 + t.fontSize * 4}">${body}</foreignObject>`, t.rotation, t.x + t.width / 2, t.y + dy + h / 2);
   }
   const b = l.block;
   if (b.isTikz) {
@@ -99,18 +101,22 @@ export function layerSvg(l: ZLayer, dy: number, paper: string, ink: string): str
     if (stretched) inner = inner.replace(/<svg\b([^>]*?)(\s+preserveAspectRatio="[^"]*")?([^>]*)>/, '<svg$1$3 preserveAspectRatio="none">');
     return turn(inner, b.rotation, b.x + b.width / 2, b.y + dy + b.height / 2);
   }
-  // A formula laid out as in the editor (Blocks.tsx MathBlockView): its size, its sideways stretch.
+  // A formula laid out as in the editor (Blocks.tsx MathBlockView): its size, its sideways stretch,
+  // and at MATH_LAYOUT x its page size, scaled back: laid out at 1x its fonts' metrics are rounded
+  // otherwise, and its lines stood up to a page px or so off the page's.
   const html = renderLatexContent(b.latexCode).html;
   const textual = html.includes('<p>') || html.includes('on-h');
   const sx = b.stretchX ?? 1;
   const style = [
-    `font-size:${22 * (b.scale ?? 1)}px`,
+    `font-size:${BASE_MATH_PX * (b.scale ?? 1) * MATH_LAYOUT}px`,
     `color:${b.color ?? ink}`,
-    textual ? `width:${b.width / sx}px` : 'display:inline-block;white-space:nowrap',
+    textual ? `width:${(b.width * MATH_LAYOUT) / sx}px` : 'display:inline-block;white-space:nowrap',
     sx !== 1 ? `transform:scaleX(${sx});transform-origin:0 0` : '',
   ].filter(Boolean).join(';');
   const body = xhtml(`on-math ${textual ? 'on-math-text' : ''}`.trim(), style, html);
-  return turn(`<foreignObject x="${b.x}" y="${b.y + dy}" width="${Math.max(b.width, 40) + 20}" height="${Math.max(b.height, 30) + 10}">${body}</foreignObject>`, b.rotation, b.x + b.width / 2, b.y + dy + b.height / 2);
+  const [w, h] = [(Math.max(b.width, 40) + 20) * MATH_LAYOUT, (Math.max(b.height, 30) + 10) * MATH_LAYOUT];
+  const placed = `<g transform="translate(${b.x} ${b.y + dy}) scale(${1 / MATH_LAYOUT})"><foreignObject width="${w}" height="${h}">${body}</foreignObject></g>`;
+  return turn(placed, b.rotation, b.x + b.width / 2, b.y + dy + b.height / 2);
 }
 
 /** The <svg> element's opening tag and the style sheets its items need. */

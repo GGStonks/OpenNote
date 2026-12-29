@@ -12,7 +12,7 @@
 
 use crate::frame::{clamp_rgba, drawable_tf};
 pub use crate::frame::{FrameSpec, PagePlacement};
-use crate::glass::{Glass, GlassSpec};
+use crate::glass::{Glass, GlassSpec, Under};
 use crate::gpu::{device_descriptor, pc_device_backend};
 use crate::pages::{PageStats, PageStore};
 use crate::paper::Paper;
@@ -155,6 +155,10 @@ pub struct CanvasHost {
     note_box: Option<PageBox>,
     /// The page's bars drawn as glass over the frame (glass.rs), and what draws them.
     glass: GlassSpec,
+    /// What lay under each of them in the last frame, as the page's labels need it.
+    glass_under: Vec<[f32; 6]>,
+    /// The same exactly, and when it was drawn.
+    glass_seen: Option<(Instant, u64, Vec<Under>)>,
     glass_gpu: Option<Glass>,
     pub dirty: bool,
     stats: Stats,
@@ -346,6 +350,8 @@ impl CanvasHost {
                 frame: FrameSpec::default(),
                 note_box: None,
                 glass: GlassSpec::default(),
+                glass_under: Vec::new(),
+                glass_seen: None,
                 glass_gpu: None,
                 dirty: false,
                 stats,
@@ -392,6 +398,8 @@ impl CanvasHost {
                 frame: FrameSpec::default(),
                 note_box: None,
                 glass: GlassSpec::default(),
+                glass_under: Vec::new(),
+                glass_seen: None,
                 glass_gpu: None,
                 dirty: true,
                 stats: Stats {
@@ -558,12 +566,19 @@ impl CanvasHost {
     pub fn set_frame(&mut self, frame: FrameSpec) {
         if frame != self.frame {
             self.pages.set_frame(&frame);
-            // The page's surface, as its sheets' boxes cover it: what sticks out of it (a wide
+            // The page's surface, as its sheets' papers and boxes cover it: what sticks out of it (a wide
             // formula, ink over the edge) is cut there, as the page's own drawing is.
             self.note_box = frame
                 .pages
                 .iter()
-                .filter_map(|p| Some((p.bx?, p.at.unwrap_or([0.0; 2]))))
+                .filter_map(|p| {
+                    // A paper on the surface is a sheet of it; one placed by itself is not.
+                    let sheet = p
+                        .paper
+                        .filter(|_| p.at.is_some())
+                        .map(|q| [0.0, 0.0, q.width as f64, q.height as f64]);
+                    Some((p.bx.or(sheet)?, p.at.unwrap_or([0.0; 2])))
+                })
                 .map(|([x0, y0, x1, y1], [ax, ay])| PageBox {
                     x0: (x0 + ax) as f32,
                     y0: (y0 + ay) as f32,
@@ -664,12 +679,6 @@ impl CanvasHost {
         }
     }
 
-    /// Whether the bars are drawn as glass: not on GLES, whose GPUs (Malis before Valhall) have
-    /// none to spare for a second full-screen pass while the page scrolls.
-    pub fn draws_glass(&self) -> bool {
-        self.backend != wgpu::Backend::Gl
-    }
-
     /// The page's bars, drawn as glass over everything (empty: none).
     pub fn set_glass(&mut self, spec: &GlassSpec) {
         if self.glass != *spec {
@@ -679,6 +688,28 @@ impl CanvasHost {
             }
             self.dirty = true;
         }
+    }
+
+    fn tell_glass(&mut self, under: &[Under]) {
+        self.glass_under.clear();
+        self.glass_under
+            .extend(under.iter().zip(&self.glass.bars).map(|(u, b)| u.for_labels(b, self.glass.scale)));
+    }
+
+    /// No frame drawn at this tick: once the note rests, what lies under the bars is told as it is.
+    pub fn rest_glass(&mut self) {
+        if let Some((at, _, under)) = &self.glass_seen {
+            if at.elapsed().as_secs_f32() * 1000.0 > LABELS_LATE_MS {
+                let under = under.clone();
+                self.tell_glass(&under);
+            }
+        }
+    }
+
+    /// What lay under each glass bar in the last frame (`Under::for_labels`), and which of the page's
+    /// lists the bars were (`GlassSpec::id`).
+    pub fn glass_under(&self) -> (u64, &[[f32; 6]]) {
+        (self.glass.id, &self.glass_under)
     }
 
     pub fn stats(&self) -> Stats {
@@ -874,7 +905,7 @@ impl CanvasHost {
                     scene,
                     tf,
                     paper,
-                    clip: self.note_box.filter(|_| p.bx.is_some()).map(|b| {
+                    clip: self.note_box.filter(|_| p.at.is_some() || p.bx.is_some()).map(|b| {
                         let [ax, ay] = p.at.unwrap_or([0.0; 2]).map(|v| v as f32);
                         PageBox {
                             x0: b.x0 - ax,
@@ -924,12 +955,36 @@ impl CanvasHost {
             clear: self.frame.clear.map(clamp_rgba),
             pages,
         };
-        let glass = (!self.glass.bars.is_empty() && self.draws_glass()).then(|| {
+        // The papers' boxes on the target, for the glass (a turned one: no page of the editor's).
+        let light = |[r, g, b]: [f32; 3]| 0.2126 * r + 0.7152 * g + 0.0722 * b > 0.5;
+        let desk = frame.clear.is_none_or(|c| light([c.r, c.g, c.b].map(|v| v as f32)));
+        let papers: Vec<([f32; 4], bool)> = if self.glass.bars.is_empty() {
+            Vec::new()
+        } else {
+            let box_of = |p: &PageDraw| {
+                let (paper, tf) = (p.paper.filter(|q| q.style != Paper::PAGE_LINE)?, p.tf);
+                let end = [tf.ox + paper.width * tf.a, tf.oy + paper.height * tf.d];
+                let [r, g, b, _] = paper.base;
+                Some(([tf.ox, tf.oy, end[0], end[1]], light([r, g, b])))
+            };
+            frame.pages.iter().filter_map(box_of).collect()
+        };
+        let under: Vec<Under> = self.glass.bars.iter().map(|b| Under::of(b, &papers, desk)).collect();
+        // The labels show a few frames after what they are told: where the edges will be then.
+        let led = match &self.glass_seen {
+            Some((at, id, before)) if *id == self.glass.id && before.len() == under.len() => {
+                let dt = at.elapsed().as_secs_f32() * 1000.0;
+                under.iter().zip(before).map(|(u, b)| u.led(b, LABELS_LATE_MS / dt.max(4.0))).collect()
+            }
+            _ => under.clone(),
+        };
+        let glass = (!self.glass.bars.is_empty()).then(|| {
             let gpu = self
                 .glass_gpu
                 .get_or_insert_with(|| Glass::new(&self.canvas.device, self.canvas.format()));
-            (gpu, &self.glass)
+            (gpu, &self.glass, &under[..])
         });
+        let gl = self.backend == wgpu::Backend::Gl;
         let drawn = match &mut self.target {
             Target::Surface {
                 surface,
@@ -970,7 +1025,7 @@ impl CanvasHost {
                 };
                 let view = st.texture.create_view(&Default::default());
                 let (tw, th) = (st.texture.width(), st.texture.height());
-                let drawn = draw_with_glass(&mut self.canvas, glass, &view, tw, th, &frame);
+                let drawn = draw_with_glass(&mut self.canvas, glass, &view, gl.then_some(&st.texture), tw, th, &frame);
                 // Suboptimal (Android's pre-rotation, a size not told yet) is configured again
                 // once; a surface that stays suboptimal is drawn as it is: reconfiguring the
                 // swapchain on every frame of a gesture is what a Mali Vulkan driver crashed on.
@@ -986,9 +1041,11 @@ impl CanvasHost {
             Target::Offscreen { texture } => {
                 let view = texture.create_view(&Default::default());
                 let (tw, th) = (texture.width(), texture.height());
-                draw_with_glass(&mut self.canvas, glass, &view, tw, th, &frame)
+                draw_with_glass(&mut self.canvas, glass, &view, gl.then_some(&*texture), tw, th, &frame)
             }
         };
+        self.glass_seen = Some((Instant::now(), self.glass.id, under));
+        self.tell_glass(&led);
         if self.paced {
             // Seen done by a later tick's poll (Pace).
             self.submitted += 1;
@@ -1094,21 +1151,48 @@ impl CanvasHost {
     }
 }
 
-/// `frame` onto `view`; with bars, through the glass's own picture of it (glass.rs).
+/// How long after a frame of the canvas the page's labels made for it are seen, ms (a push of the
+/// camera, the page's frame, the web view's own compositing: 2-3 frames on a Galaxy Tab A8).
+const LABELS_LATE_MS: f32 = 45.0;
+
+/// `frame` onto `view`, and the page's bars over it as glass (glass.rs): what is under them is copied
+/// from the frame where it is `readable` (GLES), else drawn a second time.
 fn draw_with_glass(
     canvas: &mut GpuCanvas,
-    glass: Option<(&mut Glass, &GlassSpec)>,
+    glass: Option<(&mut Glass, &GlassSpec, &[Under])>,
     view: &wgpu::TextureView,
+    readable: Option<&wgpu::Texture>,
     w: u32,
     h: u32,
     frame: &Frame,
 ) -> bool {
-    let Some((gpu, spec)) = glass else {
+    let Some((gpu, spec, under)) = glass else {
         return canvas.draw_frame(view, w, h, frame);
     };
-    let under = gpu.frame(&canvas.device, w, h);
-    let drawn = canvas.draw_frame(&under, w, h, frame);
-    gpu.draw(&canvas.device, &canvas.queue, view, spec);
+    canvas.prepare(w, h, frame);
+    let ((pw, ph), parts) = gpu.parts(&canvas.device, &canvas.queue, spec, under, w, h);
+    if let Some(screen) = readable {
+        let drawn = canvas.draw_prepared(view, w, h, frame);
+        if crate::glass::copy(&canvas.device, &canvas.queue, screen, &parts) {
+            gpu.draw(&canvas.device, &canvas.queue, view);
+        } else {
+            canvas.health().record("glass: the frame could not be copied");
+        }
+        return drawn;
+    }
+    for p in parts {
+        let mut part = Frame {
+            clear: frame.clear,
+            pages: frame.pages.clone(),
+        };
+        for page in &mut part.pages {
+            page.tf.ox -= p.at[0] as f32;
+            page.tf.oy -= p.at[1] as f32;
+        }
+        canvas.draw_prepared(&p.view, pw, ph, &part);
+    }
+    let drawn = canvas.draw_prepared(view, w, h, frame);
+    gpu.draw(&canvas.device, &canvas.queue, view);
     drawn
 }
 
@@ -1127,7 +1211,7 @@ fn self_test(canvas: &mut GpuCanvas, empty: &GpuScene) -> Option<String> {
         ops: vec![Op::See {
             first: 0,
             count: 1,
-            far: (0, 0),
+            far: Default::default(),
             col: [0.0, 0.0, 0.0, 1.0],
             bx: PageBox {
                 x0: 0.0,

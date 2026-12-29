@@ -6,7 +6,7 @@
 //!   host of w x h device px, the active one), as the iOS / Android shells keep it: calls in a
 //!   row, each `u32 method length, method, u32 request length, request` in, `u32 reply length,
 //!   reply` out (little endian). `canvasSnapshot` draws the frame (the pictures in view decoded
-//!   first) and replies its RGBA pixels.
+//!   first) and replies its RGBA pixels; `viewportPoll` the camera the shells would push now.
 //!   `--serve <w> <h> --tick <hz>`: also a display link: `draw_active` every 1/hz s on a thread
 //!   of its own, as the shells' render threads call it (the Rust camera advances there).
 //!   `--gpu-wait`: each drawn frame waits for the GPU to finish it (a surface's next image waits
@@ -73,6 +73,10 @@ fn main() {
                 }
                 let px = opennote_native::canvas_service::offscreen_pixels();
                 opennote_native::frame(&format!("{{\"width\":{w},\"height\":{h}}}"), &px)
+            } else if method == "viewportPoll" {
+                // The camera the shells push to the page now, or null (`opennote_viewport_poll`).
+                let camera = opennote_native::viewport_service::poll(opennote_native::clock_ms());
+                opennote_native::frame(&camera.unwrap_or_else(|| "null".into()), &[])
             } else {
                 opennote_native::call_framed(&method, &request)
             };

@@ -1,93 +1,43 @@
-// The glass of the page's floating bars (glass.rs): what the canvas drew under each, blurred, bent
-// at the rim as a lens bends it, with light along the edge.
+// The glass of the page's floating bars (glass.rs): clear all the way through, what the canvas drew
+// under each sharp behind the labels, bent by the bevel at the rim as a lens bends it, with light
+// along the edge.
 
 struct Inst {
     @location(0) bar: vec4<f32>,   // x, y, w, h on the target
-    @location(1) src: vec4<f32>,   // the part of the frame blurred for it: x, y, w, h
-    @location(2) misc: vec4<f32>,  // its first row in the atlas; device px per CSS px; dark; sigma
-    @location(3) size: vec4<f32>,  // the target's size, the atlas's
+    @location(1) part: vec4<f32>,  // the part of the frame drawn for it: its corner, its picture's size
+    @location(2) misc: vec4<f32>,  // device px per CSS px; the shades (glass.rs `Under::code`); the target's size
+    @location(3) paper: vec4<f32>, // the paper under it: left, top, right, bottom
 };
 struct V {
     @builtin(position) pos: vec4<f32>,
     @location(0) p: vec2<f32>,
     @location(1) @interpolate(flat) bar: vec4<f32>,
-    @location(2) @interpolate(flat) src: vec4<f32>,
+    @location(2) @interpolate(flat) part: vec4<f32>,
     @location(3) @interpolate(flat) misc: vec4<f32>,
-    @location(4) @interpolate(flat) size: vec4<f32>,
+    @location(4) @interpolate(flat) paper: vec4<f32>,
 };
 
 @group(0) @binding(0) var tex: texture_2d<f32>;
 @group(0) @binding(1) var smp: sampler;
 
-fn corner(i: u32) -> vec2<f32> {
-    return vec2<f32>(f32(i & 1u), f32((i >> 1u) & 1u));
-}
-fn ndc(p: vec2<f32>, size: vec2<f32>) -> vec4<f32> {
-    return vec4<f32>(p.x / size.x * 2.0 - 1.0, 1.0 - p.y / size.y * 2.0, 0.0, 1.0);
-}
-
-// A bar's part of the atlas, onto a target laid out as the atlas (a quarter of its size).
-@vertex
-fn vs_atlas(@builtin(vertex_index) i: u32, in: Inst) -> V {
-    let p = vec2<f32>(0.0, in.misc.x) + corner(i) * in.src.zw;
-    return V(ndc(p, in.size.zw), p, in.bar, in.src, in.misc, in.size);
-}
-// The bar itself, on the frame.
 @vertex
 fn vs_bar(@builtin(vertex_index) i: u32, in: Inst) -> V {
-    let p = in.bar.xy - 1.0 + corner(i) * (in.bar.zw + 2.0);
-    return V(ndc(p, in.size.xy), p, in.bar, in.src, in.misc, in.size);
+    let corner = vec2<f32>(f32(i & 1u), f32((i >> 1u) & 1u));
+    let p = in.bar.xy - 1.0 + corner * (in.bar.zw + 2.0);
+    let size = in.misc.zw;
+    let at = vec4<f32>(p.x / size.x * 2.0 - 1.0, 1.0 - p.y / size.y * 2.0, 0.0, 1.0);
+    return V(at, p, in.bar, in.part, in.misc, in.paper);
 }
 
-// The atlas at `p` (its px), never reading the next bar's rows; `m` keeps clear of the edges.
-fn at(v: V, p: vec2<f32>, m: f32) -> vec3<f32> {
-    let lo = vec2<f32>(m, v.misc.x + m);
-    let hi = vec2<f32>(v.src.z - m, v.misc.x + v.src.w - m);
-    return textureSampleLevel(tex, smp, clamp(p, lo, hi) / v.size.zw, 0.0).rgb;
+// The frame `bend` further in than this px.
+fn under(v: V, bend: vec2<f32>) -> vec3<f32> {
+    let p = clamp(v.p - bend, vec2<f32>(0.5), v.misc.zw - 0.5) - v.part.xy;
+    return textureSampleLevel(tex, smp, p / v.part.zw, 0.0).rgb;
 }
-
-// The frame under the bar, down to the atlas (each px of it 4 x 4 of the frame).
-@fragment
-fn fs_down(v: V) -> @location(0) vec4<f32> {
-    let p = v.src.xy + v.p - vec2<f32>(0.0, v.misc.x);
-    let hi = v.size.xy - 0.5;
-    var c = vec3<f32>(0.0);
-    for (var i = 0u; i < 4u; i = i + 1u) {
-        c = c + textureSampleLevel(tex, smp, clamp(p + corner(i) * 2.0 - 1.0, vec2<f32>(0.5), hi) / v.size.xy, 0.0).rgb;
-    }
-    return vec4<f32>(c * 0.25, 1.0);
-}
-
-// The frame itself onto the screen, px for px.
-@vertex
-fn vs_frame(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
-    return vec4<f32>(corner(i) * 4.0 - 1.0, 0.0, 1.0);
-}
-@fragment
-fn fs_frame(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
-    return textureLoad(tex, vec2<i32>(p.xy), 0);
-}
-
-fn blur(v: V, dir: vec2<f32>) -> vec4<f32> {
-    let s = v.misc.w / 4.0;
-    var sum = vec3<f32>(0.0);
-    var w = 0.0;
-    for (var i = -8; i <= 8; i = i + 1) {
-        let x = f32(i);
-        let g = exp(-x * x / (2.0 * s * s));
-        sum = sum + at(v, v.p + dir * x * 4.0, 2.0) * g;
-        w = w + g;
-    }
-    return vec4<f32>(sum / w, 1.0);
-}
-@fragment
-fn fs_h(v: V) -> @location(0) vec4<f32> { return blur(v, vec2<f32>(1.0, 0.0)); }
-@fragment
-fn fs_v(v: V) -> @location(0) vec4<f32> { return blur(v, vec2<f32>(0.0, 1.0)); }
 
 @fragment
 fn fs_glass(v: V) -> @location(0) vec4<f32> {
-    let s = v.misc.y;
+    let s = v.misc.x;
     let hf = v.bar.zw * 0.5;
     let q = v.p - v.bar.xy - hf;
     let r = min(hf.x, hf.y);
@@ -99,20 +49,33 @@ fn fs_glass(v: V) -> @location(0) vec4<f32> {
     let d = len - r;
     let cover = clamp(0.5 - d, 0.0, 1.0);
     if (cover <= 0.0) { discard; }
-    // The rim's lens: the nearer the edge, the further in it looks.
-    let t = clamp(1.0 + d / min(11.0 * s, r), 0.0, 1.0);
-    let p = v.p - n * t * t * t * 16.0 * s;
-    var c = at(v, p - v.src.xy + vec2<f32>(0.0, v.misc.x), 2.0);
-    // Livelier colours, as light gathered by glass.
+    // The rim is a rounded bevel: the nearer the edge, the further in it looks, so what lies there is
+    // drawn out towards the edge. Never so steep that it turns back (0.38 < half a band): a line at the
+    // rim then showed twice, as a ring. The middle is flat: what lies there shows where it is.
+    let band = min(13.0 * s, r * 0.62);
+    let t = clamp(1.0 + d / band, 0.0, 1.0);
+    let bend = n * band * 0.38 * t * t;
+    var c = under(v, bend);
+    // The glass has no colour of its own: it only steps back what is of the labels' own shade, the
+    // ink, and the labels take the shade that reads on what is under each (nativeGlass.ts). Light
+    // paper and a dark desk under one bar each keep theirs, to the px: one tone for the whole bar made
+    // half of it a grey slab, and the page, told of the camera late, chose the wrong one while it moved.
+    let g = v.p - bend;
+    let on = clamp(min(min(g.x - v.paper.x, v.paper.z - g.x), min(g.y - v.paper.y, v.paper.w - g.y)) + 0.5, 0.0, 1.0);
+    let inside = v.misc.y % 2.0;
+    let light = 1.0 - mix(floor(v.misc.y * 0.5), inside, on);
     let l = dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
-    c = clamp(mix(vec3<f32>(l), c, 1.35), vec3<f32>(0.0), vec3<f32>(1.0));
-    // Lifted a little off the page under it: lighter on dark paper, brighter on light.
-    let dark = v.misc.z;
-    c = mix(c, vec3<f32>(1.0), mix(0.10, 0.05, dark));
-    // Light along the edge, strongest at the upper left and lower right.
-    let facing = abs(dot(n, normalize(vec2<f32>(-0.6, -0.8))));
-    let rim = smoothstep(-1.6 * s, -0.2 * s, d) * (0.25 + 0.75 * facing * facing);
-    c = mix(c, vec3<f32>(1.0), rim * mix(0.85, 0.42, dark));
-    c = c + vec3<f32>(t * t * mix(0.02, 0.035, dark));
+    let up = 0.5 - 0.5 * q.y / hf.y;
+    c = mix(mix(c, vec3<f32>(1.0), 0.6 * (1.0 - l)), c * (1.0 - 0.42 * l) + 0.035 + 0.025 * up, light);
+    // The bevel's shade, which white paper needs to show an edge at all, and its glow on dark.
+    c = c * (1.0 - mix(0.12, 0.0, light) * t * t * (1.0 - 0.5 * up));
+    c = c + vec3<f32>(0.05 * light * t * t);
+    // Light caught along the edge: all of it at the upper left, part at the lower right.
+    let facing = dot(n, vec2<f32>(-0.5524, -0.8336));
+    let caught = 0.18 + facing * facing * select(-0.5 * facing, 0.82, facing > 0.0);
+    let rim = smoothstep(-1.9 * s, -0.7 * s, d) * caught;
+    c = mix(c, vec3<f32>(1.0), rim * mix(0.95, 0.5, light));
+    // On light paper the light at the edge does not show: a hairline round it does.
+    c = c * (1.0 - 0.2 * (1.0 - light) * smoothstep(-1.1 * s, -0.3 * s, d));
     return vec4<f32>(clamp(c, vec3<f32>(0.0), vec3<f32>(1.0)) * cover, cover);
 }

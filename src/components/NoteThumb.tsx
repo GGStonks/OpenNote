@@ -3,7 +3,7 @@ import { zLayers } from '../editor/zorder';
 import { LatexBlock, NoteDocument, NotePage, PaperColor, PaperStyle, PdfPageRef, Stroke } from '../types';
 import { sheetSlice, surfaceLayout } from '../editor/sheets';
 import { drawStrokes, strokeBounds } from '../ink/strokeRenderer';
-import { renderLatexContent } from '../services/latexRender';
+import { BASE_MATH_PX, renderLatexContent } from '../services/latexRender';
 import { renderTikzPreview } from '../services/tikzEngine';
 import { paperBackground, paperIsDark } from './CanvasPage';
 import { rotationStyle } from './Blocks';
@@ -36,7 +36,6 @@ interface ThumbCache {
   offset: { x: number; y: number };
 }
 
-const BASE_MATH_PX = 22;
 
 const ThumbImage: React.FC<{ src: string; style: React.CSSProperties }> = ({ src, style }) => {
   const [ready, setReady] = useState(false);

@@ -6,6 +6,7 @@ import { crashLog, powerState } from '../services/crashLog';
 import { nativePinch } from './nativePinch';
 import { cameraFeed, onRustGesture, rustViewportCamera, rustViewportLayout, rustViewportSet, rustViewportShown, shellPushesCamera, type RustCamera, type RustViewportLayout } from '../services/rustCore';
 import { frameRate } from '../services/frameRate';
+import { zoomFigure } from './zoomFigure';
 import {
   FIT_MARGIN, MAX_ZOOM, MIN_ZOOM, MOMENTUM_MIN_SPEED, MOMENTUM_STOP_SPEED, PINCH_START, PULL_EDGE, PULL_RESISTANCE, PULL_THRESHOLD,
   BROAD_RADIUS, PALM_RADIUS, RELEASE_RECENT_MS, TAP_MAX_MS, TAP_SLOP, VELOCITY_WINDOW_MS, clampZoom, fitWidthZoom as fitZoomFor, momentumStep, pinchZoom, releaseVelocity,
@@ -106,6 +107,11 @@ export function useViewport({ contentWidth, fingersNavigate: fingersNavigateProp
   const outerRef = useRef<HTMLDivElement | null>(null);
   const [zoom, setZoomState] = useState(1);
   const zoomRef = useRef(1);
+  useLayoutEffect(() => {
+    // While the Rust camera moves its own zoom is shown (`apply`).
+    const c = rustLive.current ? cameraFeed.latest?.camera : null;
+    if (!c?.gesture && !c?.moving) zoomFigure.set(zoom);
+  }, [zoom]);
   const [fitMode, setFitModeState] = useState<FitMode>('width');
   const fitModeRef = useRef<FitMode>('width');
   /** Where to put the content after a zoom change (applied once the new size is laid out). */
@@ -422,6 +428,7 @@ export function useViewport({ contentWidth, fingersNavigate: fingersNavigateProp
     const trackPinch = (pz: NonNullable<typeof pinch.current>) => {
       const z = pinchZoom(pz.z0, spread(), pz.d0, el.clientWidth, contentWidthRef.current);
       pz.k = z / pz.z0;
+      zoomFigure.set(z);
       pz.c = centroid();
       if (pz.native !== null) nativePinch.move(pz.native, pz.k, pz.c);
     };
@@ -1011,6 +1018,7 @@ export function useViewport({ contentWidth, fingersNavigate: fingersNavigateProp
       if (c.seq === applied && laid === appliedLaid) return;
       applied = c.seq;
       appliedLaid = laid;
+      zoomFigure.set(c.ez);
       const isActive = c.gesture || c.moving;
       const settled = wasActive && !isActive;
       wasActive = isActive;

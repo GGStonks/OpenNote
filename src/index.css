@@ -132,7 +132,7 @@
   box-shadow: inset 0 1px 0.5px var(--ui-rim), inset 0 0 0 0.5px var(--ui-rim), inset 0 -8px 12px -10px var(--ui-rim), var(--ui-shadow-float);
 }
 /* The ink drawn natively under the page, where no backdrop filter sees it (services/nativeGlass.ts):
-   a denser fill, or a faint tint over the glass the canvas draws there. */
+   a denser fill until the canvas draws the glass there, clear. */
 /* The tool dock held and loose (ToolDock.tsx): it can be dragged now. */
 .glass-pill[data-loose] {
   scale: 1.04;
@@ -142,11 +142,28 @@ html.canvas-behind .glass-pill {
   background: var(--ui-glass-dense);
 }
 html.canvas-glass .glass-pill[data-glass] {
-  background: var(--ui-glass-tint);
+  background: transparent;
   -webkit-backdrop-filter: none;
   backdrop-filter: none;
-  box-shadow: var(--ui-shadow-float);
+  /* The same on light paper in every theme: the dark themes' lay as a stain on it. */
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.10), 0 1px 4px rgba(0, 0, 0, 0.07);
 }
+/* Its labels, each in the shade that reads on what is under it (services/nativeGlass.ts). A colour
+   taken from the bar gives way to any the label has of its own. */
+button:where([data-shade='light']), input:where([data-shade='light']) { color: rgb(229 231 235); }
+button:where([data-shade='dark']), input:where([data-shade='dark']) { color: rgb(55 65 81); }
+:where([data-shade]:not([data-split])) { transition: color 0.1s; }
+/* A page's edge runs down through it (at --split): the text in two shades, the icon with a halo. */
+[data-split]:not(.glass-chosen) {
+  background: linear-gradient(to right, var(--split-a) var(--split), var(--split-b) var(--split)) text;
+  -webkit-background-clip: text;
+  background-clip: text;
+  -webkit-text-fill-color: transparent;
+}
+[data-split='dark-light'] { --split-a: rgb(31 41 55); --split-b: rgb(243 244 246); }
+[data-split='light-dark'] { --split-a: rgb(243 244 246); --split-b: rgb(31 41 55); }
+[data-split][data-shade='dark'] svg { filter: drop-shadow(0 0 1px rgba(255, 255, 255, 0.95)); }
+[data-split][data-shade='light'] svg { filter: drop-shadow(0 0 1px rgba(0, 0, 0, 0.8)); }
 
 /* Menus, popovers and the pages panel: the theme's panel colour, opaque. They open from inside the
    glass bars, where a second blur does nothing (a backdrop filter only sees up to the nearest one
@@ -189,7 +206,9 @@ html.canvas-glass .glass-pill[data-glass] {
   background: rgba(37, 99, 235, 0.12);
   color: var(--ui-accent);
 }
-.dark .glass-chosen {
+/* As `dark:` (tailwind.config.js): the theme's, but on a clear bar the shade of its labels. */
+.dark .glass-chosen:not([data-shade]),
+.glass-chosen[data-shade='light'] {
   background: rgba(255, 255, 255, 0.14);
   color: #93c5fd;
 }

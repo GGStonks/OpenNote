@@ -2110,6 +2110,15 @@ export interface RustCameraReply {
   log: RustGesture[];
   /** Pages near the view the canvas does not have (in view first): the page sends them (ADR-007). */
   missing?: string[];
+  /** What lies under the glass bars of list `id` (canvasGlass), in the last frame the canvas drew. */
+  glass?: { id: number; under: GlassUnder[] };
+}
+
+/** Left, top, right, bottom (client px) of the paper under a bar; it is light (1); what is beside it is. */
+export type GlassUnder = [number, number, number, number, number, number];
+let glassListener: ((u: { id: number; under: GlassUnder[] }) => void) | null = null;
+export function onGlassUnder(fn: (u: { id: number; under: GlassUnder[] }) => void): void {
+  glassListener = fn;
 }
 
 /** The layout the camera needs (crates/viewport `Layout`). */
@@ -2172,6 +2181,7 @@ function takeCamera(r: RustCameraReply | null | undefined): RustCameraReply | nu
   if (!r || !r.camera) return null;
   for (const g of r.log ?? []) gestureLogger?.(g);
   if (r.missing?.length) missingListener?.(r.missing);
+  if (r.glass) glassListener?.(r.glass);
   if (!cameraFeed.latest || r.camera.seq >= cameraFeed.latest.camera.seq || !r.owned) cameraFeed.latest = r;
   return r;
 }
@@ -2275,13 +2285,13 @@ export async function mirrorStatus(): Promise<MirrorStatus> {
   return reply.meta as unknown as MirrorStatus;
 }
 
-/** The app is in front again: the cast listens anew (iOS takes a suspended app's socket away). */
-/** The bars the canvas draws as glass (services/nativeGlass.ts); whether it can. */
-export async function canvasGlass(rects: number[][], dark: boolean): Promise<boolean> {
-  const r = await rustCall('canvasGlass', { rects, dark, dpr: window.devicePixelRatio || 1 });
+/** The bars the canvas draws as glass (services/nativeGlass.ts), list `id` of them; whether it can. */
+export async function canvasGlass(rects: number[][], id: number): Promise<boolean> {
+  const r = await rustCall('canvasGlass', { rects, id, dpr: window.devicePixelRatio || 1 });
   return !!r.meta.ok;
 }
 
+/** The app is in front again: the cast listens anew (iOS takes a suspended app's socket away). */
 export function mirrorWake(): void {
   rustCall('mirrorWake', {}).catch(() => undefined);
 }

@@ -39,6 +39,51 @@ impl Capsule {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use model::{PenStyle, Point};
+
+    fn line(ls: LineStyle, f: impl Fn(&mut Stroke)) -> Vec<Capsule> {
+        let mut s = Stroke {
+            tool: "pen".into(),
+            width: 4.0,
+            line_style: Some(ls),
+            points: (0..41)
+                .map(|i| Point {
+                    x: i as f64 * 5.0,
+                    pressure: 0.5,
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        f(&mut s);
+        stroke_gl_geometry(&s).0
+    }
+
+    /// strokeRenderer.ts `strokeCaps` and `inkRuns`: a dotted shape's dots are 1.8 x its width
+    /// across, a dotted highlighter's as wide as its line, handwriting's 1.25 x the ink's there.
+    #[test]
+    fn dots_are_as_wide_as_the_page_draws_them() {
+        let radius = |caps: Vec<Capsule>| {
+            assert!(caps.len() > 5);
+            caps[2].ra
+        };
+        let shape = line(LineStyle::Dotted, |s| s.is_shape = Some(true));
+        assert!((radius(shape) - 3.6).abs() < 1e-9);
+        let marker = line(LineStyle::Dotted, |s| {
+            s.tool = "highlighter".into();
+            s.points = (0..401)
+                .map(|i| Point { x: i as f64 * 5.0, ..Default::default() })
+                .collect();
+        });
+        assert!((radius(marker) - 11.0).abs() < 1e-9);
+        let ballpoint = line(LineStyle::Dotted, |s| s.pen_style = Some(PenStyle::Ballpoint));
+        assert!((radius(ballpoint) - 4.0 * 1.5 / 2.0 * 1.25).abs() < 1e-9);
+    }
+}
+
 #[inline]
 pub fn cro(x: (f64, f64), y: (f64, f64)) -> f64 {
     x.0 * y.1 - x.1 * y.0
@@ -254,8 +299,12 @@ pub fn stroke_gl_geometry(s: &Stroke) -> (Vec<Capsule>, Option<Vec<XY>>, Option<
         if is_highlighter {
             let width = s.width * 5.5;
             stroke_caps(&mut caps, &g_pts_xy, width, s.line_style, true, s);
-        } else if let Some(widths) = &g.widths {
-            let radii: Vec<f64> = widths.iter().map(|w| w / 2.0).collect();
+        } else {
+            // A ballpoint's line has one width, its dashes and dots are handwriting's all the same.
+            let radii: Vec<f64> = match &g.widths {
+                Some(widths) => widths.iter().map(|w| w / 2.0).collect(),
+                None => vec![g.width / 2.0; g_pts_xy.len()],
+            };
             if let Some((pattern, dot_scale)) = ink::hand_dash(s.line_style, s.width) {
                 let runs = dash_runs(
                     &g_pts_xy,
@@ -270,9 +319,6 @@ pub fn stroke_gl_geometry(s: &Stroke) -> (Vec<Capsule>, Option<Vec<XY>>, Option<
             } else {
                 chain_caps(&mut caps, &g_pts_xy, &radii);
             }
-        } else {
-            let width = stroke_width(s);
-            stroke_caps(&mut caps, &g_pts_xy, width, s.line_style, false, s);
         }
         if fillable {
             area = Some(g_pts_xy);
@@ -348,9 +394,14 @@ fn stroke_caps(
     };
 
     if let Some(pat) = pattern {
-        let dot_scale = if style == LineStyle::Dotted { 1.8 } else { 1.0 };
+        // Dots are 1.8 x the pen's width across, as the page draws them; a highlighter's its own.
+        let r = if style == LineStyle::Dotted && !is_highlighter {
+            s.width * 1.8 / 2.0
+        } else {
+            r
+        };
         let radii = vec![r; pts.len()];
-        let runs = dash_runs(pts, &radii, &pat, s.dash_offset.unwrap_or(0.0), dot_scale);
+        let runs = dash_runs(pts, &radii, &pat, s.dash_offset.unwrap_or(0.0), 1.0);
         for run in runs {
             chain_caps(out, &run.pts, &run.radii);
         }

@@ -273,6 +273,49 @@ fn fs_paper(i: PageOut) -> @location(0) vec4<f32> {
   return vec4<f32>(c.rgb * c.a, c.a);
 }
 
+/** The paper without its pattern. */
+@fragment
+fn fs_paper_plain() -> @location(0) vec4<f32> {
+  return vec4<f32>(u.p_base.rgb * u.p_base.a, u.p_base.a);
+}
+
+struct LineOut {
+  @builtin(position) pos: vec4<f32>,
+  // From the line's first edge, across it (page px).
+  @location(0) q: f32,
+  @location(1) @interpolate(flat) col: vec4<f32>,
+};
+
+/** One line of the pattern (paper.rs `lines`: its place across, its kind) as a strip over the page,
+    half a device px wider on each side for its edges' share, and never past the page. */
+@vertex
+fn vs_paper_line(@builtin(vertex_index) vi: u32, @location(0) line: vec2<f32>) -> LineOut {
+  let along = f32(vi & 1u);
+  let side = f32(vi >> 1u);
+  let kind = u32(line.y);
+  let down = (kind & 1u) == 1u;
+  let h = 0.5 / u.px;
+  let across = clamp(line.x + side + (side * 2.0 - 1.0) * h, 0.0, select(u.p_size.y, u.p_size.x, down));
+  var o: LineOut;
+  o.q = across - line.x;
+  let what = kind >> 1u;
+  if (what == 0u) { o.col = u.p_line; }
+  else if (what == 1u) { o.col = u.p_margin; }
+  else if (what == 2u) { o.col = u.p_grid; }
+  else if (what == 3u) { o.col = u.p_minor; }
+  else { o.col = u.p_major; }
+  let p = select(vec2<f32>(along * u.p_size.x, across), vec2<f32>(across, along * u.p_size.y), down);
+  o.pos = clip(turn(p) + u.t);
+  return o;
+}
+
+/** The share of the pixel the line covers (as `band`), in its colour. */
+@fragment
+fn fs_paper_line(i: LineOut) -> @location(0) vec4<f32> {
+  let a = i.col.a * band(i.q, 0.0, 1.0, 0.5 / u.px);
+  return vec4<f32>(i.col.rgb * a, a);
+}
+
 // ---------------------------------------------------------------------------------- pictures
 
 @group(2) @binding(0) var pic_tex: texture_2d<f32>;

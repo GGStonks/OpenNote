@@ -2353,6 +2353,179 @@ if (ONLY.has('nativepdf')) {
   shell.stdin.end();
 }
 
+// --native --only messy [--notes N] [--seed S] [--shots <dir>]. Notes nobody would draw on purpose:
+// every kind of ink, line, fill (holes over fills, over pictures, over nothing), formula (stretched,
+// turned, off the page's edge), text box, picture and paper, thrown on five pages from a seed. Each
+// is drawn by the page itself and by the native canvas, at the fit, scrolled and zoomed in; every
+// 8 x 8 device px cell of the two pictures must be the same colour (bars left out). A cell that
+// differs is something one of them draws and the other does not. A note that fails fails again with
+// the same --seed. Written after the owner's "Testing" note showed five faults no bench had seen.
+if (ONLY.has('messy')) {
+  const root = join(dirname(fileURLToPath(import.meta.url)), '..');
+  buildShell();
+  await cdp.send('Emulation.setCPUThrottlingRate', { rate: 1 });
+  const vp = page.viewportSize(), dpr = Number(arg('dpr', 2)), W = vp.width * dpr, H = vp.height * dpr;
+  const seed0 = Number(arg('seed', 1)), count = Number(arg('notes', 3));
+  const T = 1700000000000, PW = 816, PH = 1056, PAGES = 5;
+  const SVG = (body, vb = '0 0 100 60') => `<svg xmlns="http://www.w3.org/2000/svg" viewBox="${vb}" width="100" height="60">${body}</svg>`;
+  const makeNote = (seed) => {
+    let a = seed * 2654435761 >>> 0;
+    const rnd = () => { a = (a + 0x6d2b79f5) >>> 0; let t = a; t = Math.imul(t ^ (t >>> 15), t | 1); t ^= t + Math.imul(t ^ (t >>> 7), t | 61); return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
+    const num = (lo, hi) => lo + rnd() * (hi - lo), one = (list) => list[Math.floor(rnd() * list.length)], maybe = (q) => rnd() < q;
+    const color = () => one(['#111827', '#dc2626', '#1d4ed8', '#047857', '#7c3aed', '#ea580c', '#0891b2']);
+    const at = () => ({ x: num(-60, PW - 40), y: num(20, PH * PAGES - 160) });
+    let n = 0;
+    const made = () => T + Math.floor(rnd() * 1e6);
+    const pt = (x, y, i, pressure = 0.5) => ({ x, y, pressure, t: i * 8 });
+    const squiggle = (x, y, len, amp) => { const f = num(0.1, 0.5), g = num(-0.4, 0.4); return Array.from({ length: Math.round(len / 5) }, (_, i) => pt(x + i * 5 * Math.cos(g), y + i * 5 * Math.sin(g) + amp * Math.sin(i * f), i, 0.35 + 0.3 * Math.sin(i / 9) ** 2)); };
+    const strokes = [], latexBlocks = [], textBlocks = [], imageBlocks = [];
+    const add = (st) => strokes.push({ id: `m${n++}`, tool: 'pen', color: color(), width: num(1.2, 5), opacity: 1, penStyle: 'ballpoint', createdAt: made(), ...st });
+    const closed = (fill, o = at(), k = 1) => {
+      const w = num(40, 260) * k, h = num(40, 200) * k, kind = one(['rectangle', 'ellipse', 'polygon', 'curve']);
+      const ring = (m, r = () => 1) => Array.from({ length: m }, (_, i) => { const q = r(); return pt(o.x + w / 2 + (w / 2) * q * Math.cos((2 * Math.PI * i) / m), o.y + h / 2 + (h / 2) * q * Math.sin((2 * Math.PI * i) / m), i); });
+      if (kind === 'curve' && /north|cross/.test(fill)) fill = 'solid'; // The page's own hatching starts elsewhere in a curve.
+      const points = kind === 'rectangle' ? [pt(o.x, o.y, 0), pt(o.x + w, o.y, 1), pt(o.x + w, o.y + h, 2), pt(o.x, o.y + h, 3)] : kind === 'ellipse' ? ring(64) : ring(kind === 'polygon' ? 5 : 7, () => num(0.6, 1));
+      add({ isShape: true, closed: true, shapeKind: kind, fill, points, lineStyle: one(['solid', 'solid', 'dashed', 'dotted']), ...(fill === 'solid' && maybe(0.4) ? { fillColor: color(), fillOpacity: num(0.3, 1) } : {}) });
+      return { x: o.x + w * 0.25, y: o.y + h * 0.25 };
+    };
+    for (let i = 0; i < 40; i++) { const o = at(); add({ points: squiggle(o.x, o.y, num(60, 500), num(3, 40)), penStyle: one(['fountain', 'fountain', 'ballpoint']), lineStyle: one(['solid', 'solid', 'solid', 'dashed', 'dotted', 'dashdot', 'longdash']), ...(maybe(0.15) ? { opacity: num(0.3, 0.8) } : {}) }); }
+    for (let i = 0; i < 12; i++) { const o = at(); add({ tool: 'highlighter', color: one(['#ffdd33', '#7ee787', '#ff9ecb']), points: squiggle(o.x, o.y, num(80, 400), num(0, 20)), ...(maybe(0.5) ? { highlightAlpha: num(0.2, 0.7) } : {}) }); }
+    for (let i = 0; i < 14; i++) closed(one(['none', 'solid', 'solid', 'northEast', 'northWest', 'crosshatch', 'hole']));
+    for (let i = 0; i < 6; i++) closed('hole', closed(one(['solid', 'crosshatch'])), 0.5);
+    for (let i = 0; i < 8; i++) { const o = at(), e = pt(o.x + num(-200, 200), o.y + num(-120, 120), 1); add({ isShape: true, shapeKind: maybe(0.5) ? 'arrow' : 'line', arrow: maybe(0.6), points: [pt(o.x, o.y, 0), e], lineStyle: one(['solid', 'dashed', 'dashdot']) }); }
+    for (let i = 0; i < 3; i++) { const o = at(); add({ isShape: true, shapeKind: 'point', points: [pt(o.x, o.y, 0)] }); }
+    const block = () => ({ id: `b${n++}`, ...at(), createdAt: made(), ...(maybe(0.35) ? { rotation: num(-180, 180) } : {}) });
+    for (let i = 0; i < 6; i++) { const scale = one([1, 1, 1.5, 3, 9]); latexBlocks.push({ ...block(), width: 120 * scale, height: 40 * scale, scale, ...(maybe(0.4) ? { stretchX: num(0.6, 2.8) } : {}), latexCode: one(['2x', '\\int_0^1 x^2\\,dx = \\frac{1}{3}', '\\begin{pmatrix} a & b \\\\ c & d \\end{pmatrix}', '\\sqrt{x^2+\\frac{1}{y}}', '\\sum_{n=0}^{\\infty} \\frac{x^n}{n!}']), ...(maybe(0.4) ? { color: color() } : {}) }); }
+    for (let i = 0; i < 3; i++) { const latexCode = `\\draw (0,0) circle (${i});`, w = num(80, 300); latexBlocks.push({ ...block(), width: w, height: w * num(0.4, 1.4), isTikz: true, latexCode, tikzSvgSource: latexCode, tikzSvg: SVG('<circle cx="50" cy="30" r="25" fill="none" stroke="currentColor" stroke-width="2"/><path d="M10 30H90" stroke="#c01010" stroke-width="2"/>') }); }
+    for (let i = 0; i < 8; i++) { const list = maybe(0.4), lines = list ? ['First item', 'a second item long enough to be broken', 'done'] : [one(['Plain text long enough to wrap onto more than one line of its box.', 'G', 'Àccents, “quotes” – and dashes'])]; textBlocks.push({ ...block(), width: num(120, 340), text: lines.join('\n'), fontSize: num(12, 34), color: color(), bold: maybe(0.25), italic: maybe(0.2), underline: maybe(0.15), fontFamily: one(['sans', 'serif', 'mono']), align: one(['left', 'left', 'center', 'right']), ...(list ? { paras: lines.map((_, k) => ({ list: one(['bullet', 'number', 'check']), checked: k === 2, level: k === 1 ? 1 : 0 })) } : {}), ...(maybe(0.4) ? { background: one(['#fef3c7', '#dbeafe']), radius: num(0, 14), padding: [10, 6] } : {}) }); }
+    for (let i = 0; i < 4; i++) { const w = num(80, 320); imageBlocks.push({ ...block(), width: w, height: w * 0.6, dataUrl: 'data:image/svg+xml;base64,' + Buffer.from(SVG(`<rect width="100" height="60" fill="${color()}"/><circle cx="30" cy="25" r="15" fill="#fde047"/><path d="M0 60L60 20L100 60Z" fill="#166534"/>`)).toString('base64') }); }
+    const paper = () => ({ paperStyle: one(['blank', 'ruled', 'narrow', 'lines', 'grid', 'graph', 'dots']), paperColor: one(['white', 'white', 'cream', 'yellow', 'blue', 'dark', '#e0c0ff']), ...(maybe(0.3) ? { patternColor: '#d946ef' } : {}) });
+    return { id: `doc_messy${seed}`, title: `Messy ${seed} note`, createdAt: T, updatedAt: T, ...paper(), schemaVersion: 5,
+      pages: [{ id: `page_messy${seed}`, pageNumber: 1, strokes, latexBlocks, textBlocks, imageBlocks }],
+      sheets: Array.from({ length: PAGES }, (_, i) => ({ id: `sh_m${seed}_${i}`, size: 'letter', orientation: i === 3 ? 'landscape' : 'portrait', ...(maybe(0.5) ? paper() : {}) })) };
+  };
+  const notes = Array.from({ length: count }, (_, i) => makeNote(seed0 + i));
+  await page.evaluate(async (ns) => {
+    const db = await new Promise((res, rej) => { const r = indexedDB.open('OpenNote_Database'); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
+    await new Promise((res, rej) => { const tx = db.transaction('notes', 'readwrite'); for (const n of ns) tx.objectStore('notes').put(n); tx.oncomplete = res; tx.onerror = () => rej(tx.error); });
+  }, notes);
+  const views = [[1, 0, 0], [1, 0, 1700], [1, 0, 3400], [2.6, 40, 500], [2.6, 380, 2500], [0.5, 0, 0]].map(([zoom, cx, cy], i) => ({ zoom, cx, cy, i })).filter((v) => arg('views', '0,1,2,3,4,5').split(',').includes(String(v.i)));
+  const shownByPage = () => page.evaluate(() => [...document.querySelectorAll('[data-text-id], .on-math, .on-tikz, img[data-image]')].filter((e) => {
+    for (let n = e; n; n = n.parentElement) if (n.style?.opacity === '0') return false;
+    const r = e.getBoundingClientRect();
+    return r.width > 0 && r.bottom > 0 && r.top < innerHeight && r.right > 0 && r.left < innerWidth;
+  }).length);
+  const openAt = async (note, v, tick) => {
+    await page.reload();
+    await page.evaluate(([id, v]) => localStorage.setItem('opennote_note_views_v1', JSON.stringify({ [id]: { zoom: v.zoom, cx: v.cx, cy: v.cy, fit: null, at: Date.now() } })), [note.id, v]);
+    await page.getByText(note.title).first().click();
+    for (let t = 0; t < 1500; t += 300) { await tick?.(); await sleep(300); }
+    for (let t = 0; tick && t < 6000 && (await shownByPage()) > 0; t += 300) { await tick(); await sleep(300); }
+    for (let t = 0; t < 600; t += 300) { await tick?.(); await sleep(300); }
+  };
+  const holes = () => page.evaluate((k) => [...document.querySelectorAll('[data-viewport-hole], [data-editor-bar] > *, [data-tool-dock]')].map((e) => e.getBoundingClientRect()).filter((r) => r.width > 0 && r.width * r.height < innerWidth * innerHeight * 0.5).map((r) => [r.left - 24, r.top - 24, r.right + 24, r.bottom + 24].map((v) => Math.round(v * k))), dpr);
+  const pageShots = [];
+  for (const note of notes) for (const v of views) {
+    await openAt(note, v);
+    pageShots.push({ shot: (await page.screenshot()).toString('base64'), holes: await holes() });
+  }
+  const shell = spawn(join(root, 'target/release/opennote_native_cli'), ['--serve', String(W), String(H)], { stdio: ['pipe', 'pipe', 'inherit'] });
+  let buf = Buffer.alloc(0);
+  const waiting = [];
+  shell.stdout.on('data', (d) => {
+    buf = Buffer.concat([buf, d]);
+    while (buf.length >= 4 && buf.length >= 4 + buf.readUInt32LE(0)) { const n = buf.readUInt32LE(0); waiting.shift()(buf.subarray(4, 4 + n)); buf = buf.subarray(4 + n); }
+  });
+  const rust = (method, req) => new Promise((res) => {
+    waiting.push(res);
+    const m = Buffer.from(method), a = Buffer.alloc(4), b = Buffer.alloc(4);
+    a.writeUInt32LE(m.length); b.writeUInt32LE(req.length);
+    shell.stdin.write(Buffer.concat([a, m, b, req]));
+  });
+  const framed = (obj) => { const m = Buffer.from(JSON.stringify(obj)), h = Buffer.alloc(4); h.writeUInt32LE(m.length); return Buffer.concat([h, m]); };
+  const log = [];
+  await page.route('**/__rust/*', async (route) => {
+    const method = route.request().url().split('/__rust/')[1], req = route.request().postDataBuffer() ?? Buffer.alloc(0);
+    const m = /canvasFrame|viewport(Set|Layout|Shown)/.test(method) ? JSON.parse(req.subarray(4, 4 + req.readUInt32LE(0)).toString()) : null;
+    if (m) log.push(method === 'canvasFrame' ? [m.keep ? 'keep' : 'full', ...(m.surface ?? []).map((q) => Math.round(q * 100) / 100)] : [method, JSON.stringify(m).slice(0, 120)]);
+    await route.fulfill({ status: 200, contentType: 'application/octet-stream', body: await rust(method, req) });
+  });
+  await page.addInitScript(() => {
+    // The text boxes as the page draws them: Rust picks this PC's fonts by other rules than Chromium
+    // (textlayout compares its text, with the same font files on both sides).
+    localStorage.setItem('opennote_rust_text', '0');
+    window.OpenNoteNative = { platform: 'ios', version: 'bench', nativeCanvas: true };
+    window.webkit = { messageHandlers: { opennote: { postMessage: async (m) => (m.cmd === 'pendingFiles' ? { files: [] } : {}) } } };
+  });
+  const cpage = await ctx.newPage();
+  let fails = 0, k = 0;
+  for (const note of notes) for (const v of views) {
+    const vi = v.i;
+    await openAt(note, v, () => rust('canvasSnapshot', framed({})));
+    const byPage = await shownByPage();
+    const snap = await rust('canvasSnapshot', framed({}));
+    const canvasPx = Buffer.from(snap.subarray(4 + snap.readUInt32LE(0))).toString('base64');
+    const over = (await page.screenshot({ omitBackground: true })).toString('base64');
+    const { shot, holes: was } = pageShots[k++];
+    // Chromium rounds a line's baseline in device px on the page and in CSS px inside a picture: a text
+    // box's lines are up to one page px apart (WebKit rounds in CSS px in both).
+    const reach = Math.ceil(v.zoom * dpr) + 1;
+    const texts = await page.evaluate((k) => [...document.querySelectorAll('[data-text-id]')].map((e) => e.getBoundingClientRect()).map((r) => [r.left - 4, r.top - 4, r.right + 4, r.bottom + 4].map((v) => v * k)), dpr);
+    const res = await cpage.evaluate(async ([canvasPx, over, shot, holes, w, h, shots, texts, reach]) => {
+      const load = async (b64) => { const i = new Image(); i.src = 'data:image/png;base64,' + b64; await i.decode(); return i; };
+      const canvas = () => { const c = document.createElement('canvas'); c.width = w; c.height = h; return [c, c.getContext('2d', { willReadFrequently: true })]; };
+      const [nat, nx] = canvas(), [pg, px] = canvas();
+      const bin = atob(canvasPx), arr = new Uint8ClampedArray(bin.length);
+      for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+      nx.putImageData(new ImageData(arr, w, h), 0, 0);
+      nx.drawImage(await load(over), 0, 0, w, h);
+      px.drawImage(await load(shot), 0, 0, w, h);
+      const A = nx.getImageData(0, 0, w, h).data, B = px.getImageData(0, 0, w, h).data;
+      const C = 8, bad = [];
+      let cells = 0;
+      for (let y = 0; y + C <= h; y += C) for (let x = 0; x + C <= w; x += C) {
+        if (holes.some((r) => x + C > r[0] && x < r[2] && y + C > r[1] && y < r[3])) continue;
+        cells++;
+        const d = [0, 0, 0];
+        for (let j = y; j < y + C; j++) for (let i = x; i < x + C; i++) { const o = (j * w + i) * 4; for (let c = 0; c < 3; c++) d[c] += A[o + c] - B[o + c]; }
+        if (Math.max(...d.map(Math.abs)) / (C * C) <= 40) continue;
+        // Not a difference when it is the same picture up to 2 device px over (a glyph's rounding).
+        let best = Infinity;
+        const R = texts.some((r) => x + C > r[0] && x < r[2] && y + C > r[1] && y < r[3]) ? reach : 2;
+        for (let sy = -R; sy <= R; sy++) for (let sx = -R; sx <= R; sx++) {
+          let m = 0;
+          for (let j = y; j < y + C; j++) for (let i = x; i < x + C; i++) {
+            const o = (j * w + i) * 4, jj = Math.min(h - 1, Math.max(0, j + sy)), ii = Math.min(w - 1, Math.max(0, i + sx)), q = (jj * w + ii) * 4;
+            m += Math.max(Math.abs(A[o] - B[q]), Math.abs(A[o + 1] - B[q + 1]), Math.abs(A[o + 2] - B[q + 2]));
+          }
+          best = Math.min(best, m / (C * C));
+        }
+        if (best > 30) bad.push([x, y, Math.round(best)]);
+      }
+      if (shots) for (const g of [nx, px]) { g.strokeStyle = '#ff00ff'; for (const [x, y] of bad) g.strokeRect(x - 2, y - 2, C + 4, C + 4); }
+      return { cells, bad: bad.length, some: bad.slice(0, 3), urls: shots ? [nat.toDataURL(), pg.toDataURL()] : null };
+    }, [canvasPx, over, shot, [...was, ...(await holes())], W, H, !!arg('shots'), texts, reach]);
+    const wrong = res.bad > 12 || byPage > 0;
+    if (process.env.BENCH_DEBUG) console.log(JSON.stringify(log), JSON.stringify(await page.evaluate(() => { const r = document.querySelector('[data-page-index]').getBoundingClientRect(); return [r.left, r.top, r.width]; })));
+    if (wrong) fails++;
+    // Badly wrong: what the canvas last heard and says of itself, and whether it is still so later.
+    if (res.bad > 2000) {
+      const meta = async (m) => { const b = await rust(m, framed({})); return b.subarray(4, 4 + b.readUInt32LE(0)).toString(); };
+      const st = await meta('canvasStats');
+      await sleep(1000);
+      const later = await rust('canvasSnapshot', framed({}));
+      const px2 = later.subarray(4 + later.readUInt32LE(0)), px1 = snap.subarray(4 + snap.readUInt32LE(0));
+      console.log('  messages', JSON.stringify(log), '\n  status', st, '\n  a second later the canvas is', px2.equals(px1) ? 'the same' : 'another picture');
+    }
+    log.length = 0;
+    if (res.urls && wrong) ['native', 'page'].forEach((n, i) => writeFileSync(join(arg('shots'), `messy-${note.id.slice(9)}-${vi}-${n}.png`), Buffer.from(res.urls[i].split(',')[1], 'base64')));
+    console.log(`messy seed ${note.id.slice(9)} view ${vi} (${Math.round(v.zoom * 100)}% at ${v.cy}): ${res.bad} of ${res.cells} cells differ${res.bad ? ` ${JSON.stringify(res.some)}` : ''}, blocks shown by the page ${byPage}${wrong ? '  FAIL' : '  ok'}`);
+  }
+  if (fails) process.exitCode = 1;
+  await cpage.close();
+  shell.stdin.end();
+}
+
 // --native --only nativeblocks [--shots <dir>]. docs/native-editor.md S1: text boxes (a list, bold,
 // a background, one turned), a formula and a TikZ drawing drawn by the page itself (the native
 // canvas off) and by the native canvas (services/blockPictures.ts: each block a picture among the
@@ -4589,7 +4762,7 @@ if (ONLY.has('inkplace') && process.argv.includes('--native')) {
 }
 
 // --native --only glass [--shots <dir>]: the bars as the canvas draws them (crates/canvas glass.rs):
-// the ink under a bar shows through it, softened; the canvas changes nowhere else; dragged, the glass
+// the ink under a bar shows through it, sharp; the labels read on the paper there; the canvas changes nowhere else; dragged, the glass
 // goes with the bar; light and dark. The pictures are the canvas with the page laid over it, as the
 // screen shows them (`UIVisualEffectView` there was solid black on an iPad: 3.2.2's test build 270).
 if (ONLY.has('glass') && process.argv.includes('--native')) {
@@ -4619,12 +4792,14 @@ if (ONLY.has('glass') && process.argv.includes('--native')) {
   const meta = (reply) => JSON.parse(reply.subarray(4, 4 + reply.readUInt32LE(0)).toString());
   const call = async (method, obj) => meta(await rust(method, framed(obj)));
   // Where the page says fingers are a control's and not the camera's (the last layout it sent).
-  let holes = [], camera = null;
+  let holes = [], camera = null, noSurface = false;
   await page.route('**/__rust/*', async (route) => {
     const method = route.request().url().split('/__rust/')[1], body = route.request().postDataBuffer() ?? Buffer.alloc(0);
     if (body.length > 4) { const m = meta(body); if (Array.isArray(m.layout?.holes ?? m.holes)) holes = m.layout?.holes ?? m.holes; }
-    const reply = await rust(method, body);
+    let reply = await rust(method, body);
     if (method === 'viewportCamera') camera = meta(reply);
+    // The app in the background has no surface (and, back again, a moment more).
+    if (method === 'canvasStats' && noSurface) reply = framed({ ...meta(reply), attached: false });
     await route.fulfill({ status: 200, contentType: 'application/octet-stream', body: reply });
   });
   await page.addInitScript(() => {
@@ -4666,7 +4841,7 @@ if (ONLY.has('glass') && process.argv.includes('--native')) {
   };
   const bars = () => page.evaluate(() => [...document.querySelectorAll('[data-glass]')].map((e) => { const r = e.getBoundingClientRect(); return [r.left, r.top, r.width, r.height]; }));
   const dockBox = () => page.evaluate(() => { const r = document.querySelector('[data-tool-dock]').getBoundingClientRect(); return [r.left, r.top, r.width, r.height]; });
-  const noGlass = () => call('canvasGlass', { rects: [], dark: false, dpr });
+  const noGlass = () => call('canvasGlass', { rects: [], light: [], dpr });
   // The spread (0-255) of a box's brightness, and how much it changes from one pixel to the next.
   const look = (px, [x, y, w, h]) => {
     let n = 0, sum = 0, sq = 0, step = 0;
@@ -4676,9 +4851,31 @@ if (ONLY.has('glass') && process.argv.includes('--native')) {
     }
     return { spread: Math.sqrt(Math.max(0, sq / n - (sum / n) ** 2)), step: step / n };
   };
-  for (const theme of ['light', 'dark']) {
-    if (theme === 'dark') {
-      await page.evaluate(() => { const st = JSON.parse(localStorage.getItem('opennote_settings_v2') || '{}'); st.theme = 'oled'; localStorage.setItem('opennote_settings_v2', JSON.stringify(st)); });
+  // Each label's colour against what the canvas shows under it (without glass): the light px of the
+  // paper or the desk there, its median. One an edge crosses is cut in two shades, or has a halo.
+  const labelsOn = async (px) => {
+    const items = await page.evaluate(() => [...document.querySelectorAll('[data-glass] button, [data-glass] input')].filter((e) => !e.closest('.glass-panel') && !e.disabled && !e.matches('.glass-chosen')).map((e) => {
+      const m = getComputedStyle(e).color.match(/[\d.]+/g).map(Number), r = e.getBoundingClientRect(), bar = e.closest('[data-glass]').getBoundingClientRect();
+      const c = [r.left + r.width / 2, r.top + r.height / 2];
+      return { what: e.getAttribute('aria-label') || e.title || e.innerText, lum: (m[0] * 0.2126 + m[1] * 0.7152 + m[2] * 0.0722) / 255, box: [r.left, r.top, r.width, r.height], split: e.dataset.split ?? null, shade: e.dataset.shade ?? null, shown: r.width > 0 && c[0] > bar.left && c[0] < bar.right && c[1] > bar.top && c[1] < bar.bottom };
+    }));
+    const wrong = [];
+    let read = 0;
+    for (const it of items.filter((q) => q.shown)) {
+      const [x, y, w, h] = it.box, v = [];
+      for (let j = y; j < y + h; j += 1) for (let i = Math.max(0, x); i < Math.min(vp.width, x + w); i += 1) { const k = (Math.floor(j * dpr) * W + Math.floor(i * dpr)) * 4; v.push(px[k] * 0.2126 + px[k + 1] * 0.7152 + px[k + 2] * 0.0722); }
+      // Mostly ink there says nothing of the paper: its lighter part does.
+      v.sort((a, b) => a - b);
+      const under = v[Math.floor(v.length * 0.75)] / 255, dim = v[Math.floor(v.length * 0.1)] / 255;
+      read++;
+      if (it.split ? !(under > 0.5 && dim < 0.5) : (under > 0.5) === (it.lum > 0.5)) wrong.push({ what: it.what, lum: +it.lum.toFixed(2), under: +under.toFixed(2), dim: +dim.toFixed(2), split: it.split, shade: it.shade });
+    }
+    return [read, wrong];
+  };
+  // 'paper': the dark theme over light paper.
+  for (const theme of ['light', 'dark', 'paper']) {
+    if (theme !== 'light') {
+      await page.evaluate((adapt) => { const st = JSON.parse(localStorage.getItem('opennote_settings_v2') || '{}'); st.theme = 'oled'; st.adaptDarkPaper = adapt; localStorage.setItem('opennote_settings_v2', JSON.stringify(st)); }, theme === 'dark');
       await page.reload();
       await page.getByText('Bench note').first().click();
       await sleep(2500);
@@ -4703,7 +4900,9 @@ if (ONLY.has('glass') && process.argv.includes('--native')) {
     }
     check(`${theme} nothing changes outside the bars`, outside === 0, `${outside} px`);
     const g = look(withGlass, dock), b = look(bare, dock);
-    check(`${theme} the ink shows through, softened`, g.spread > b.spread * 0.15 && g.step < b.step * 0.4, `spread ${g.spread.toFixed(1)} (bare ${b.spread.toFixed(1)}), step ${g.step.toFixed(2)} (bare ${b.step.toFixed(2)})`);
+    check(`${theme} the ink shows through, sharp`, g.step > b.step * 0.4, `spread ${g.spread.toFixed(1)} (bare ${b.spread.toFixed(1)}), step ${g.step.toFixed(2)} (bare ${b.step.toFixed(2)})`);
+    const [read, wrong] = await labelsOn(bare);
+    check(`${theme} the labels read on what is under them`, read > 12 && !wrong.length, `${read} labels${wrong.length ? `, wrong: ${JSON.stringify(wrong.slice(0, 4))}` : ''}`);
     // As in the apps, where the shell pushes the camera: the page then sends its layout only when
     // something wakes it (asking for the camera each frame, it sent the bar's every place).
     await page.evaluate((c) => window.__opennoteCamera(c), camera);
@@ -4723,6 +4922,92 @@ if (ONLY.has('glass') && process.argv.includes('--native')) {
     await picture(`${theme}-left`, moved);
     await page.evaluate(() => localStorage.removeItem('opennote_dock_v1'));
   }
+  // While the note moves, the shell pushing the camera as the apps' do (`viewportPoll`): the line
+  // between two pages stays, the zoom's figure follows the fingers, the pill and the labels keep still.
+  await page.evaluate(() => { localStorage.removeItem('opennote_note_views_v1'); });
+  await page.reload();
+  await page.getByText('Bench note').first().click();
+  await sleep(2500);
+  await page.evaluate((c) => window.__opennoteCamera(c), camera);
+  let pumping = true;
+  const pump = (async () => { while (pumping) { const c = await call('viewportPoll', {}); if (c) await page.evaluate((r) => window.__opennoteCamera(r), c); await sleep(8); } })();
+  const cam = async () => (await call('viewportCamera', { keep: true })).camera;
+  const { layout } = await call('viewportCamera', { keep: true, layout: true });
+  // The line's darkness against the paper around it, at the page's right margin.
+  const lineAt = (px, c) => {
+    const [l, t, w] = layout.sheets[1], X = Math.round((layout.view[0] + c.x + (layout.surface[0] + l + w - 6) * c.ez) * dpr), Y = Math.round((layout.view[1] + c.y + (layout.surface[1] + t) * c.ez) * dpr);
+    const v = (y) => px[(y * W + X) * 4];
+    let least = 255;
+    for (let y = Y - 3; y <= Y + 3; y++) least = Math.min(least, v(y));
+    return { y: Y, paper: v(Y - 9), line: least };
+  };
+  const two = async (phase, a, b) => call('viewportTouch', { touches: [[1, phase, ...a], [2, phase, ...b]] });
+  const seen = () => page.evaluate(() => { const f = document.querySelector('[data-zoom-figure]'), r = f.closest('[data-glass]').getBoundingClientRect(); return { figure: f.textContent, pill: [r.left, r.width].map((v) => +v.toFixed(2)).join(), labels: [...document.querySelectorAll('[data-glass]')].map((e) => e.dataset.labels).join() }; });
+  const lines = [], figures = [];
+  let y = 900;
+  await two(0, [350, y], [450, y]);
+  for (let i = 0; i < 30; i++) {
+    y -= 7;
+    await two(1, [350, y], [450, y]);
+    await sleep(16);
+    if (i % 6 === 5) { const px = await canvas(), c = await cam(); lines.push({ ...lineAt(px, c), moving: c.gesture }); if (i === 17) await picture('moving', px); }
+  }
+  await two(2, [350, y], [450, y]);
+  await sleep(900);
+  const inView = lines.filter((q) => q.y > 60 * dpr && q.y < H - 20 && q.paper !== undefined);
+  check('the line between pages stays while the note moves', inView.length >= 2 && inView.every((q) => q.moving && q.paper > 240 && q.line < q.paper - 20), JSON.stringify(lines));
+  await two(0, [380, 500], [430, 500]);
+  for (let i = 1; i <= 50; i++) { await two(1, [380 - 2 * i, 500], [430 + 2 * i, 500]); await sleep(16); if (i % 5 === 0) figures.push(await seen()); }
+  await two(2, [280, 500], [530, 500]);
+  await sleep(900);
+  const last = await seen(), ez = (await cam()).ez;
+  check("the zoom's figure follows the fingers", new Set(figures.map((f) => f.figure)).size >= 5 && last.figure === `${Math.round(ez * 100)}%`, `${figures.map((f) => f.figure).join(' ')} -> ${last.figure} (zoom ${ez.toFixed(4)})`);
+  check('the pill and the labels keep still', new Set(figures.map((f) => f.pill)).size === 1 && new Set(figures.map((f) => f.labels)).size === 1, `${[...new Set(figures.map((f) => f.pill))].join(' | ')}; ${[...new Set(figures.map((f) => f.labels))].join(' | ')}`);
+  // Zoomed out until the page's edges lie under the bars, on a black desk: each label by what is
+  // under it, changing as the page narrows (not only at rest), and the glass with no tone of its own.
+  const shades = () => page.evaluate(() => [...document.querySelectorAll('[data-shade]')].map((e) => e.dataset.shade[0] + (e.dataset.split ? '|' : '')).join(''));
+  const during = [];
+  const spread = async (from, to, n, look) => {
+    await two(0, [400 - from, 600], [400 + from, 600]);
+    for (let i = 1; i <= n; i++) { const d = from + ((to - from) * i) / n; await two(1, [400 - d, 600], [400 + d, 600]); await sleep(16); if (look && i % 5 === 0) during.push(await shades()); }
+    await two(2, [400 - to, 600], [400 + to, 600]);
+    await sleep(1000);
+  };
+  await spread(360, 60, 40, true);
+  await spread(330, 60, 40, true);
+  const lens = await canvas();
+  await picture('edges', lens);
+  const atRest = await shades(), boxes = await bars();
+  await noGlass();
+  await sleep(120);
+  const plain = await canvas(), [read, wrong] = await labelsOn(plain);
+  check("labels at a page's edges read", read > 12 && !wrong.length && atRest.includes('l') && atRest.includes('d'), `${read} labels, ${atRest}${wrong.length ? `, wrong: ${JSON.stringify(wrong.slice(0, 5))}` : ''}`);
+  check('the labels change while the note moves', new Set(during).size >= 3, during.join(' '));
+  let slab = 0, n = 0;
+  for (const [x, y, w, h] of boxes) for (let j = Math.ceil((y + 14) * dpr); j < (y + h - 14) * dpr; j++) for (let i = Math.ceil((x + 16) * dpr); i < (x + w - 16) * dpr; i++) {
+    const k = (j * W + i) * 4;
+    n++;
+    if ((plain[k + 1] > 200 && lens[k + 1] < plain[k + 1] - 6) || (plain[k + 1] < 30 && plain[k + 1] === plain[k] && lens[k + 1] > 60)) slab++;
+  }
+  // Black px on the paper are ink, which the glass lightens there: few.
+  check('no grey slab where paper meets desk', slab < n * 0.12, `${((100 * slab) / n).toFixed(1)} % of ${n} px toned`);
+  // Away and back: the canvas still draws. A canvas that has no surface in front is given up.
+  const visible = (v) => page.evaluate((s) => { Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => s }); document.dispatchEvent(new Event('visibilitychange')); }, v);
+  const draws = () => page.evaluate(() => document.documentElement.classList.contains('canvas-behind') && document.documentElement.classList.contains('canvas-glass'));
+  noSurface = true;
+  await visible('hidden');
+  await sleep(3500);
+  await visible('visible');
+  await sleep(1200);
+  noSurface = false;
+  await sleep(3000);
+  const back = await draws();
+  noSurface = true;
+  await sleep(4500);
+  const without = await draws();
+  check('the canvas draws on after the app was away', back && !without, `back: ${back ? 'the canvas' : 'the page'}; no surface in front: ${without ? 'the canvas' : 'the page'}`);
+  pumping = false;
+  await pump;
   const st = await call('canvasStats', {});
   check('no GPU errors', !st.errors, `${st.errors ?? 0}, last draw ${(st.lastDrawMs ?? 0).toFixed(2)} ms`);
   console.log(`glass ${bad ? `${bad} problems` : 'all ok'}`);
@@ -5813,9 +6098,13 @@ if (ONLY.has('dock')) {
     const s1 = await state();
     check(`${device} to the left edge`, s1.edge === 'left' && s1.on && s1.h > s1.w && s1.l < 30, say(s1));
     await shot('left');
-    await dragTo(eraser, width - 15, height * 0.45);
+    await dragTo(eraser, s1.l + s1.w / 2 + 12, height * 0.8);
     const s1b = await state();
-    check(`${device} a quick swipe from a tool`, s1b.edge === 'left' && Math.abs(s1b.t - s1.t) < 1 && s1b.tool === s0.tool, say(s1b));
+    check(`${device} a quick swipe along the tools`, s1b.edge === 'left' && Math.abs(s1b.t - s1.t) < 1 && s1b.tool === s0.tool, say(s1b));
+    await dragTo(eraser, width - 15, height * 0.45);
+    const s1c = await state();
+    check(`${device} pulled away by a tool`, s1c.edge === 'right' && s1c.on && s1c.tool === s0.tool, say(s1c));
+    await dragTo(grab, 20, height / 2);
     await dragTo(eraser, width - 15, height * 0.45, 450);
     const s2 = await state();
     check(`${device} to the right, held by a tool`, s2.edge === 'right' && s2.on && s2.tool === s0.tool && s2.l + s2.w > width - 30, say(s2));
@@ -5826,11 +6115,14 @@ if (ONLY.has('dock')) {
     await pp.click(grab);
     await sleep(300);
     const s4 = await state();
-    check(`${device} shrunk`, s4.on && s4.w < 60 && s4.h < 60 && s4.buttons === 1, say(s4));
+    check(`${device} shrunk`, s4.on && s4.w < 62 && s4.h < 62 && s4.buttons === 1, say(s4));
     await shot('small');
+    await dragTo('[data-tool-dock] [title="Show the toolbar"]', width / 2, height - 25);
+    const s4b = await state();
+    check(`${device} the circle dragged`, s4b.edge === 'bottom' && s4b.buttons === 1 && Math.abs(s4b.l + s4b.w / 2 - width / 2) < 40, say(s4b));
     await open();
     const s5 = await state();
-    check(`${device} after a reload`, s5.edge === 'bottom' && s5.w < 60 && Math.abs(s5.l - s4.l) < 2, say(s5));
+    check(`${device} after a reload`, s5.edge === 'bottom' && s5.w < 62 && Math.abs(s5.l - s4b.l) < 2, say(s5));
     await pp.click('[data-tool-dock] [title="Show the toolbar"]');
     await sleep(200);
     await pp.click('[title="More tools and toolbar options"]');

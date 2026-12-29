@@ -209,7 +209,7 @@ const ToolDockButton: React.FC<{
     aria-label={title}
     aria-pressed={active}
     data-active={active || undefined}
-    className={`flex-shrink-0 min-w-[40px] min-h-[40px] h-10 w-10 rounded-full flex items-center justify-center relative glass-press ${
+    className={`flex-shrink-0 min-w-[40px] min-h-[40px] h-10 w-10 sm:h-[46px] sm:w-[46px] sm:[&>svg]:w-[22px] sm:[&>svg]:h-[22px] rounded-full flex items-center justify-center relative glass-press ${
       active ? 'glass-chosen' : 'text-gray-700 dark:text-gray-200 hover:bg-black/5 dark:hover:bg-white/10'
     }`}
   >
@@ -700,7 +700,7 @@ export const Toolbar: React.FC<ToolbarProps> = (p) => {
           ========================================================================= */}
       <DockFrame dockRef={dockPop.ref} prefs={p.dock} onPrefs={p.onDock} onDragStart={() => dockPop.setOpen(null)}>
         {p.dock.min ? (
-          <button onClick={() => p.onDock({ min: false })} title="Show the toolbar" aria-label="Show the toolbar" className="relative w-11 h-11 rounded-full flex items-center justify-center text-gray-800 dark:text-gray-100">
+          <button onClick={() => p.onDock({ min: false })} title="Show the toolbar" aria-label="Show the toolbar" data-dock-grabber className="relative w-11 h-11 sm:w-[46px] sm:h-[46px] sm:[&>svg]:w-6 sm:[&>svg]:h-6 rounded-full flex items-center justify-center text-gray-800 dark:text-gray-100">
             {TOOL_ICON[tools.tool] ?? <PenLine className="w-5 h-5" strokeWidth={1.75} />}
             {colored && <span className="absolute bottom-1.5 right-1.5 w-2.5 h-2.5 rounded-full ring-1 ring-white/90 dark:ring-white/50" style={{ backgroundColor: currentStrokeColor }} />}
           </button>
@@ -977,7 +977,7 @@ export const Toolbar: React.FC<ToolbarProps> = (p) => {
               <button
                 key={color}
                 onClick={() => setQuickColor(color)}
-                className={`min-w-[28px] min-h-[28px] w-7 h-7 rounded-full transition-all active:scale-90 flex items-center justify-center ${
+                className={`min-w-[28px] min-h-[28px] w-7 h-7 sm:w-8 sm:h-8 rounded-full transition-all active:scale-90 flex items-center justify-center ${
                   isSelected ? 'ring-2 ring-blue-500 ring-offset-2 ring-offset-white dark:ring-offset-ui-raised scale-105 shadow-[inset_0_0_0_1px_rgba(255,255,255,0.35)]' : 'hover:scale-105 ring-1 ring-black/10 dark:ring-white/35'
                 }`}
                 style={{ backgroundColor: color }}
@@ -1001,7 +1001,7 @@ export const Toolbar: React.FC<ToolbarProps> = (p) => {
               <button
                 key={w}
                 onClick={() => setWidthPreset(w)}
-                className={`min-w-[28px] min-h-[28px] w-7 h-7 rounded-xl flex items-center justify-center transition-all active:scale-90 ${
+                className={`min-w-[28px] min-h-[28px] w-7 h-7 sm:w-8 sm:h-8 rounded-xl flex items-center justify-center transition-all active:scale-90 ${
                   isSelected ? 'bg-blue-500/20 text-blue-600 dark:text-blue-400 ring-1 ring-blue-500/50' : 'hover:bg-black/5 dark:hover:bg-white/10 text-gray-700 dark:text-gray-300'
                 }`}
                 title={`Width preset: ${w}px`}
@@ -1017,10 +1017,10 @@ export const Toolbar: React.FC<ToolbarProps> = (p) => {
           <button
             onClick={() => dockPop.setOpen(dockPop.open === colorMenu ? null : colorMenu)}
             disabled={!colored}
-            className="hidden min-[430px]:flex flex-shrink-0 w-10 h-10 items-center justify-center rounded-full glass-press disabled:opacity-30"
+            className="hidden min-[430px]:flex flex-shrink-0 w-10 h-10 sm:w-[46px] sm:h-[46px] items-center justify-center rounded-full glass-press disabled:opacity-30"
             title="Colour and width"
           >
-            <span className="w-6 h-6 rounded-full ring-2 ring-white/90 dark:ring-white/40 shadow-[0_0_0_2.5px_rgba(0,0,0,0.12)]" style={{ backgroundColor: currentStrokeColor }} />
+            <span className="w-6 h-6 sm:w-7 sm:h-7 rounded-full ring-2 ring-white/90 dark:ring-white/40 shadow-[0_0_0_2.5px_rgba(0,0,0,0.12)]" style={{ backgroundColor: currentStrokeColor }} />
           </button>
         )}
 
@@ -1059,7 +1059,7 @@ export const Toolbar: React.FC<ToolbarProps> = (p) => {
                   </button>
                 ))}
               </div>
-              <p className="text-xs leading-snug text-gray-500 dark:text-gray-400 mb-2">Or drag the bar by its handle, or hold it anywhere and move it. Tap the handle to shrink it.</p>
+              <p className="text-xs leading-snug text-gray-500 dark:text-gray-400 mb-2">Or drag the bar by its handle, or pull it away from its edge. Tap the handle to shrink it.</p>
               <Label>Also in the bar</Label>
               {([['colors', 'Favourite colours'], ['widths', 'Line widths'], ['laser', 'Laser pointer'], ['hand', 'Hand'], ['finger', 'Finger ink']] as [DockExtra, string][]).map(([id, label]) => (
                 <label key={id} className="flex items-center justify-between min-h-[40px] text-sm cursor-pointer">

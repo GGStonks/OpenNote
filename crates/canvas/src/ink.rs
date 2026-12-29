@@ -9,7 +9,7 @@
 //! finite is skipped before any GPU call.
 
 use crate::frame::{clamp_rgba, drawable_tf, Frame, PageDraw};
-use crate::gpu::{GpuCanvas, GpuScene, Uniforms, UNIFORM_STRIDE};
+use crate::gpu::{GpuCanvas, GpuScene, PagePlan, Uniforms, UNIFORM_STRIDE};
 use crate::paper::Paper;
 use crate::scene::{Op, PageBox, Transform};
 use bytemuck::Zeroable;
@@ -136,28 +136,36 @@ impl GpuCanvas {
         h: u32,
         frame: &Frame,
     ) -> bool {
+        self.prepare(w, h, frame);
+        self.draw_prepared(target, w, h, frame)
+    }
+
+    /// The pictures' textures for a frame of `w` x `h`: what the worker decoded uploaded, what is
+    /// in view asked for.
+    pub(crate) fn prepare(&mut self, w: u32, h: u32, frame: &Frame) {
+        self.pictures
+            .prepare(&self.device, &self.queue, frame, (w, h));
+    }
+
+    /// `draw_frame` after `prepare`: also for a part of that frame, on a smaller target.
+    pub(crate) fn draw_prepared(
+        &mut self,
+        target: &wgpu::TextureView,
+        w: u32,
+        h: u32,
+        frame: &Frame,
+    ) -> bool {
         if w == 0 || h == 0 || w > self.max_dim || h > self.max_dim {
             self.health
                 .record(&format!("target {w} x {h} outside 1..{}", self.max_dim));
             return false;
         }
         self.ensure_size(w, h);
-        // The pictures' textures: what the worker decoded uploaded, what is in view asked for.
-        self.pictures
-            .prepare(&self.device, &self.queue, frame, (w, h));
-        if frame.pages.len() > self.rects_capacity {
-            self.rects_capacity = frame.pages.len().next_power_of_two();
-            self.rects = self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("rects"),
-                size: (self.rects_capacity * 6 * 8) as u64,
-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-        }
         let premul = |c: [f32; 4]| [c[0] * c[3], c[1] * c[3], c[2] * c[3], c[3]];
 
         self.slots_scratch.clear();
         self.rects_scratch.clear();
+        self.lines_scratch.clear();
         self.plan_scratch.clear();
         self.slot_of_scratch.clear();
 
@@ -195,7 +203,8 @@ impl GpuCanvas {
                 ] {
                     self.rects_scratch.push([x, y]);
                 }
-                self.slots_scratch.len() - 1
+                let lines = p.lines(tf, w as f32, h as f32, &mut self.lines_scratch);
+                (self.slots_scratch.len() - 1, lines)
             });
             if paper_slot.is_none() {
                 self.rects_scratch.extend([[0.0f32; 2]; 6]);
@@ -274,8 +283,12 @@ impl GpuCanvas {
                 }
             }
             let slot_count = self.slot_of_scratch.len() - slot_offset;
-            self.plan_scratch
-                .push((pi, paper_slot, slot_offset, slot_count));
+            self.plan_scratch.push(PagePlan {
+                pi,
+                paper: paper_slot,
+                slot_offset,
+                slot_count,
+            });
         }
         self.ensure_group(grouped);
         if self.slots_scratch.is_empty() {
@@ -290,6 +303,18 @@ impl GpuCanvas {
         }
         self.queue
             .write_buffer(&self.uniforms, 0, bytemuck::cast_slice(&self.slots_scratch));
+        // The papers' lines after the rectangles, in one buffer.
+        let lines_at = self.rects_scratch.len() as u32;
+        self.rects_scratch.append(&mut self.lines_scratch);
+        if self.rects_scratch.len() > self.rects_capacity * 6 {
+            self.rects_capacity = self.rects_scratch.len().div_ceil(6).next_power_of_two();
+            self.rects = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("rects"),
+                size: (self.rects_capacity * 6 * 8) as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+        }
         if !self.rects_scratch.is_empty() {
             self.queue
                 .write_buffer(&self.rects, 0, bytemuck::cast_slice(&self.rects_scratch));
@@ -341,27 +366,33 @@ impl GpuCanvas {
                 ..Default::default()
             });
             paper_bound = false;
-            for (pi, paper_slot, _, _) in &self.plan_scratch {
+            for PagePlan { pi, paper: slot, .. } in &self.plan_scratch {
                 let page = &frame.pages[*pi];
-                if let (Some(ps), Some(paper)) = (paper_slot, page.paper) {
-                    let bx = PageBox {
-                        x0: 0.0,
-                        y0: 0.0,
-                        x1: paper.width,
-                        y1: paper.height,
-                    };
-                    if let Some(sc) = self.scissor(&bx, &page.tf, 0.5) {
-                        if !paper_bound {
-                            p.set_bind_group(1, cov_bg, &[]);
-                            p.set_pipeline(&self.paper);
-                            p.set_vertex_buffer(0, self.rects.slice(..));
-                            paper_bound = true;
-                        }
-                        p.set_scissor_rect(sc.0, sc.1, sc.2, sc.3);
-                        p.set_bind_group(0, &self.uniform_bg, &[offset(*ps)]);
-                        let v0 = (*pi * 6) as u32;
-                        p.draw(v0..v0 + 6, 0..1);
-                    }
+                let (Some((ps, lines)), Some(paper)) = (*slot, page.paper) else {
+                    continue;
+                };
+                let bx = PageBox {
+                    x0: 0.0,
+                    y0: 0.0,
+                    x1: paper.width,
+                    y1: paper.height,
+                };
+                let Some(sc) = self.scissor(&bx, &page.tf, 0.5) else {
+                    continue;
+                };
+                if !paper_bound {
+                    p.set_bind_group(1, cov_bg, &[]);
+                    p.set_vertex_buffer(0, self.rects.slice(..));
+                    paper_bound = true;
+                }
+                p.set_scissor_rect(sc.0, sc.1, sc.2, sc.3);
+                p.set_bind_group(0, &self.uniform_bg, &[offset(ps)]);
+                p.set_pipeline(if lines.is_some() { &self.paper_plain } else { &self.paper });
+                let v0 = (*pi * 6) as u32;
+                p.draw(v0..v0 + 6, 0..1);
+                if let Some((from, to)) = lines.filter(|(from, to)| to > from) {
+                    p.set_pipeline(&self.paper_line);
+                    p.draw(0..4, lines_at + from..lines_at + to);
                 }
             }
         }
@@ -383,7 +414,7 @@ impl GpuCanvas {
         let mut flat_batch = std::mem::take(&mut self.flat_batch_scratch);
         flat_batch.clear();
 
-        for (pi, _, slot_offset, slot_count) in &self.plan_scratch {
+        for PagePlan { pi, slot_offset, slot_count, .. } in &self.plan_scratch {
             let page = &frame.pages[*pi];
             let (tf, scene) = (&page.tf, page.scene);
             let slot_of = &self.slot_of_scratch[*slot_offset..*slot_offset + *slot_count];

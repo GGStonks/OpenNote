@@ -58,6 +58,7 @@ pub fn clamp_rgba(c: Rgba) -> Rgba {
 }
 
 /// One page of a frame: its scene through its transform, over its paper.
+#[derive(Clone, Copy)]
 pub struct PageDraw<'a> {
     pub scene: &'a GpuScene,
     pub tf: Transform,
@@ -379,6 +380,22 @@ impl FrameSpec {
             }
         });
         pages.extend(given);
+        // The lines between the pages, over everything on them (a PDF page's picture covers its paper).
+        // The page drew them until 2026-12-28: hidden while the camera moves, they went as one scrolled.
+        for two in jf.sheets.windows(2) {
+            let [[l0, _, w0, _], [l, t, w, _]] = [0, 1].map(|i| two[i].b.map(n64));
+            let (left, right) = (l0.min(l), (l0 + w0).max(l + w));
+            let Some(p) = jf.papers.get(two[1].p).filter(|_| [left, right, t].iter().all(|v| v.is_finite())) else {
+                continue;
+            };
+            pages.push(PagePlacement {
+                page: String::new(),
+                tf: on_surface(left, t - 1.5),
+                paper: Some(Paper::page_line((right - left) as f32, p.dark)),
+                at: Some([left, t - 1.5]),
+                bx: None,
+            });
+        }
         let mut f = FrameSpec {
             clear,
             pages,

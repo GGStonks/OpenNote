@@ -15,6 +15,8 @@ import { authError, serverHeaders } from './serverAuth';
  * black screen.
  */
 
+/** How long a routine entry may wait to be written, ms (any other entry writes it with itself). */
+const ROUTINE_MS = 250;
 const KEY = 'opennote_crashlog_v1';
 const MAX_CRUMBS = 150;
 const SNAPSHOT_MS = 3000;
@@ -72,7 +74,12 @@ function load(): Stored {
   }
 }
 
+/** A routine entry's write, waiting (`event`). */
+let waiting: ReturnType<typeof setTimeout> | null = null;
+
 function save() {
+  if (waiting) clearTimeout(waiting);
+  waiting = null;
   if (!session) return;
   session.lastAt = Date.now();
   store.current = session;
@@ -113,11 +120,12 @@ function snapshot() {
   if (c.lost) canvasesLost('isContextLost');
 }
 
-function push(c: Omit<Crumb, 't'>) {
+function push(c: Omit<Crumb, 't'>, routine = false) {
   if (!session) return;
   session.crumbs.push({ t: Date.now(), ...c } as Crumb);
   if (session.crumbs.length > MAX_CRUMBS) session.crumbs.splice(0, session.crumbs.length - MAX_CRUMBS);
-  save();
+  if (!routine) save();
+  else waiting ??= setTimeout(save, ROUTINE_MS);
 }
 
 function canvasesLost(how: string) {
@@ -168,7 +176,9 @@ export const crashLog = {
     state[key] = value;
   },
   event(kind: string, data: Record<string, unknown> = {}) {
-    push({ kind, ...data });
+    // A scene goes to the canvas at every pen lift, the frame that must not be late: the whole log
+    // (~90 KB) written there twice cost it 4 ms on a Galaxy Tab A8.
+    push({ kind, ...data }, kind === 'canvas-scene' && !data.error);
     if (session && typeof data.worstFps === 'number' && (kind === 'pinch' || kind === 'scroll')) {
       const drops = (session.fpsDrops ??= []);
       drops.push({ t: Date.now(), kind, ...data });

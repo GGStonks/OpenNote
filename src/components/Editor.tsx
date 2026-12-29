@@ -16,6 +16,7 @@ import { ExportModal, SelectionExportModal, baseName } from './ExportModal';
 import { MirrorPopover } from './MirrorPopover';
 import { useDockPrefs } from './ToolDock';
 import { setCanvasBehind, useGlass } from '../services/nativeGlass';
+import { ZoomFigure } from './ZoomFigure';
 import { mirrorClean, mirrorStatus, mirrorWake } from '../services/rustCore';
 import { selectionSvg } from '../services/svgExport';
 import { TextFormatBar } from './TextFormatBar';
@@ -415,8 +416,8 @@ export const Editor: React.FC<EditorProps> = ({ note, settings, setSettings, onS
     if (hasNativeCanvas()) mirrorClean(cleanPresentation);
   }, [cleanPresentation]);
   const [dock, setDock] = useDockPrefs();
-  /** Bars along the bottom edge stand above the tool dock when it is there (dock 52-56 px, 16 px from the edge). */
-  const dockLift = dock.edge === 'bottom' && !zenMode ? 76 : 0;
+  /** Bars along the bottom edge stand above the tool dock when it is there (dock 50-58 px, 14 px from the edge). */
+  const dockLift = dock.edge === 'bottom' && !zenMode ? 84 : 0;
   const [modal, setModal] = useState<LatexModalState | null>(null);
   const [target, setTarget] = useState<ConvTarget | null>(null);
   const [busy, setBusy] = useState<{ label: string; detail?: string } | null>(null);
@@ -1612,7 +1613,7 @@ export const Editor: React.FC<EditorProps> = ({ note, settings, setSettings, onS
                 title={fitMode === 'width' ? 'Fit the whole page' : 'Fit the page width (⌘0)'}
               >
                 {fitMode === 'width' ? <Maximize className="w-3.5 h-3.5" /> : <MoveHorizontal className="w-3.5 h-3.5" />}
-                {Math.round(zoom * 100)}%
+                <ZoomFigure />
               </button>
               <button onClick={() => zoomBy(1.25)} disabled={zoom >= MAX_ZOOM - 1e-3} className="hidden sm:flex px-3 h-9 items-center hover:bg-black/5 dark:hover:bg-white/10 disabled:opacity-40" title="Zoom in (⌘+)">
                 <Plus className="w-3.5 h-3.5" />

@@ -64,10 +64,10 @@ export const FpsOverlay: React.FC = React.memo(() => {
   };
 
   const cornerClasses: Record<Corner, string> = {
-    'top-right': 'top-[calc(var(--sa-top)+3.5rem)] right-[calc(var(--sa-right)+0.75rem)]',
+    'top-right': 'top-[calc(var(--sa-top)+4.5rem)] right-[calc(var(--sa-right)+0.75rem)]',
     'bottom-right': 'bottom-[calc(var(--sa-bottom)+3.5rem)] right-[calc(var(--sa-right)+0.75rem)]',
     'bottom-left': 'bottom-[calc(var(--sa-bottom)+3.5rem)] left-[calc(var(--sa-left)+0.75rem)]',
-    'top-left': 'top-[calc(var(--sa-top)+3.5rem)] left-[calc(var(--sa-left)+0.75rem)]',
+    'top-left': 'top-[calc(var(--sa-top)+4.5rem)] left-[calc(var(--sa-left)+0.75rem)]',
   };
 
   const target = window.OpenNoteNative?.maxFps ?? (fps > 75 ? 120 : 60);

@@ -48,6 +48,20 @@ export function katexCompat(src: string): string {
     .trim();
 }
 
+/** A formula's font size on the page (page px), at scale 1. */
+export const BASE_MATH_PX = 22;
+
+/**
+ * Formulas are laid out at this many times their page size, at every zoom, and scaled to
+ * the zoom inside the block's layer. Laid out at each zoom's own size, they moved as the zoom
+ * changed: the browser rounds a font's ascent and descent to whole pixels at the size it lays text
+ * out at, and every line holding taller maths gained or lost a little, adding up line after line (a
+ * long block was off by several screen pixels at 500%). One layout, one set of roundings. The scale
+ * inside the layer is drawn from the vectors (only a layer of its own is drawn as a bitmap), so it
+ * stays sharp; the layer itself is still the block's size on screen.
+ */
+export const MATH_LAYOUT = 5;
+
 export interface MathRenderResult {
   html: string;
   error?: string;

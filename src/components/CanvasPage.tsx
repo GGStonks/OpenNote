@@ -52,6 +52,9 @@ const DOC_CHECK = (() => {
     return false;
   }
 })();
+/** A text box may be this much taller than `textHeight` guesses: whether it is near the view allows for it. */
+const TEXT_REACH = 3;
+
 const NO_BLOCKS: ReadonlySet<ImageBlock> = new Set();
 
 export interface ToolSettings {
@@ -1503,18 +1506,33 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
   useEffect(() => {
     if (!isNative) return;
     let prev: Record<string, unknown> | null = null;
-    let silent = 0;
+    let silent = 0, bad = 0;
+    // In the background the app has no surface, and gets one a moment after it is back: judged then
+    // (until 2026-12-28), a note left open came back drawn by the page for the rest of the run.
+    let since = performance.now();
+    const hidden = () => document.visibilityState === 'hidden';
+    const again = () => {
+      since = performance.now();
+      prev = null;
+      silent = bad = 0;
+    };
+    document.addEventListener('visibilitychange', again);
     const health = setInterval(() => {
-      if (!firstFrameAt.current || canvasFellBack()) return;
+      if (!firstFrameAt.current || canvasFellBack() || hidden()) return;
+      const asked = since;
       void rustGetCanvasStats().then((st) => {
-        if (canvasFellBack()) return;
+        if (canvasFellBack() || hidden() || asked !== since) return;
         silent = st ? 0 : silent + 1;
-        const why = canvasHealth(prev, st, firstFrameAt.current, performance.now());
-        if (why && (st || silent >= 3)) fallBackFromNativeCanvas(why, st);
+        const why = canvasHealth(prev, st, Math.max(since, firstFrameAt.current), performance.now());
+        bad = why ? bad + 1 : 0;
+        if (why && (st ? bad >= 2 : silent >= 3)) fallBackFromNativeCanvas(why, st);
         prev = st;
       });
     }, 1000);
-    return () => clearInterval(health);
+    return () => {
+      clearInterval(health);
+      document.removeEventListener('visibilitychange', again);
+    };
   }, [isNative]);
 
   // Strokes being moved / reshaped are drawn on a floating or live layer instead of the page canvas.
@@ -1577,7 +1595,7 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
   /** TikZ on dark paper: the page inverts it with a filter, its picture is darkened the same way. */
   const darkTikz = (l: BlockLayer) => l.kind !== 'text' && !!l.block.isTikz && darkAt(l.block.y + l.block.height / 2);
   const picInk = (l: BlockLayer) => pictureInk(blockInk(l), darkTikz(l));
-  const blockSpan = (l: BlockLayer): [number, number] => [l.block.y, l.block.y + (l.kind === 'text' ? textHeight(l.block) : l.block.height)];
+  const blockSpan = (l: BlockLayer): [number, number] => [l.block.y, l.block.y + (l.kind === 'text' ? textHeight(l.block) * TEXT_REACH : l.block.height)];
   const blockNear = (l: BlockLayer) => {
     const [y0, y1] = blockSpan(l);
     return !sheetWin || (y1 >= winTop - 200 && y0 <= winBottom + 200);
@@ -4035,7 +4053,7 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
           );
         }
         const t = l.block;
-        if (!blockShown(t.y, t.y + textHeight(t), t.id)) return null;
+        if (!blockShown(t.y, t.y + textHeight(t) * TEXT_REACH, t.id)) return null;
         return (
           <TextBlockView
             key={l.key}
@@ -4253,7 +4271,8 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
       {!printMode &&
         layout.sheets.filter((sh) => inSheetWin(sh.index)).map((sh) => (
           <React.Fragment key={sh.id}>
-            {sh.index > 0 && (
+            {/* Over the native canvas the line is the canvas's (crates/canvas frame.rs). */}
+            {sh.index > 0 && !isNative && (
               <div
                 className="absolute pointer-events-none"
                 style={{

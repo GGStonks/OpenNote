@@ -97,8 +97,8 @@ fn a_long_note_costs_what_is_on_screen() {
     let st = stats();
     let pg = &st["pages"];
     assert!(
-        pg["drawn"].as_u64().unwrap() <= 4,
-        "only what is in view is drawn: {pg}"
+        pg["drawn"].as_u64().unwrap() <= 7,
+        "only what is in view is drawn (4 pages, the lines between them): {pg}"
     );
     assert_eq!(pg["visibleMissing"], 2, "{pg}");
     let (missing, _) = opennote_native::canvas_service::missing();
@@ -119,6 +119,12 @@ fn a_long_note_costs_what_is_on_screen() {
         "paper in view: {:?}",
         &px[c..c + 4]
     );
+    // The line between the two pages in view, where the page would draw it, and only there.
+    let y = (0.75 * PAGE_H * k).round() as usize;
+    let grey = |row: usize| px[(row * w as usize + 200) * 4];
+    let darkest = (y - 2..=y + 2).map(grey).min().unwrap();
+    assert!((190..=248).contains(&darkest), "no line between the pages: {darkest}");
+    assert!(grey(y - 4) > 250 && grey(y + 4) > 250, "{} {}", grey(y - 4), grey(y + 4));
 
     // The page sends them: drawn, and their time to ink measured.
     for p in [7000, 7001, 6999, 7002] {
@@ -171,8 +177,10 @@ fn a_long_note_costs_what_is_on_screen() {
     }
     let pg = stats()["pages"].clone();
     assert!(sent >= 300, "{sent}");
+    // What is in view goes over the test's 1 MB: its ink, and that ink again in fewer capsules for three
+    // zooms (scene.rs `TIERS`; 1.6 with the one there was before).
     assert!(
-        worst_gpu <= 1.6,
+        worst_gpu <= 2.0,
         "GPU within its budget (and what is in view): {worst_gpu} MB, {pg}"
     );
     assert!(pg["evictions"].as_u64().unwrap() > 0, "{pg}");

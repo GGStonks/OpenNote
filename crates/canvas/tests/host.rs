@@ -596,3 +596,119 @@ fn raw_rgba_pictures_upload_multiple_in_one_frame() {
     assert!(c1[0] > 190 && c1[1] < 80, "first raw RGBA texture: {c1:?}");
     assert!(c2[1] > 170 && c2[0] < 80, "second raw RGBA texture: {c2:?}");
 }
+
+/// The pattern drawn as strips over a plain paper (`Paper::lines`) is the one `fs_paper` works out
+/// for every pixel (still used for a page turned ever so little: here by nothing anyone could see).
+#[test]
+fn a_papers_lines_are_the_pattern_worked_out_for_every_pixel() {
+    let (w, h) = (300u32, 260u32);
+    let (mut host, _) = CanvasHost::offscreen(w, h).expect("GPU");
+    let mut draw = |style: &str, dark: bool, k: f32, at: [f32; 2], turned: f32| {
+        host.set_frame(FrameSpec {
+            clear: Some(Rgba::parse("#808080", 1.0)),
+            pages: vec![PagePlacement {
+                page: "none".into(),
+                tf: Transform { b: turned, ..Transform::scale(k, at[0], at[1]) },
+                paper: Some(Paper {
+                    width: 210.0,
+                    height: 230.5,
+                    style: Paper::style_code(style),
+                    base: if dark { [0.1, 0.1, 0.12, 1.0] } else { [1.0, 0.98, 0.94, 1.0] },
+                    dark,
+                    pattern: None,
+                    origin: [7.25, 1056.0],
+                }),
+                at: None,
+                bx: None,
+            }],
+            surface: None,
+            placed: None,
+        });
+        host.draw().expect("draw");
+        host.pixels()
+    };
+    for style in ["blank", "ruled", "narrow", "lines", "narrowLines", "grid", "graph", "dots"] {
+        for (k, at) in [(0.4, [20.3, 11.8]), (1.0, [0.0, 0.0]), (1.47, [-33.4, -80.6]), (2.0, [-20.0, 14.5]), (7.5, [-600.2, -590.7])] {
+            for dark in [false, true] {
+                let (strips, pixels) = (draw(style, dark, k, at, 0.0), draw(style, dark, k, at, 1e-9));
+                let worst = strips.iter().zip(&pixels).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+                assert!(worst <= 2, "{style} at {k}: {worst} levels apart");
+            }
+        }
+    }
+}
+
+/// The page's bars as glass: nothing changes outside them, what is under them stays sharp and in its
+/// place (the paper's grid a little fainter), under light labels bright paper steps back, and a bar
+/// looks the same whether its part of the frame is drawn by itself or with its neighbour's.
+#[test]
+fn glass_changes_only_what_is_under_its_bars() {
+    let (w, h) = (640u32, 420u32);
+    let (mut host, _) = CanvasHost::offscreen(w, h).expect("GPU");
+    let mut draw = |bars: &[[f32; 4]], x: f32| {
+        host.set_glass(&canvas::glass::GlassSpec { bars: bars.to_vec(), scale: 1.5, id: 0 });
+        host.set_frame(FrameSpec {
+            clear: Some(Rgba::parse("#101010", 1.0)),
+            pages: vec![PagePlacement {
+                page: "none".into(),
+                tf: Transform::scale(1.3, x, 30.5),
+                paper: Some(Paper {
+                    width: 816.0,
+                    height: 1056.0,
+                    style: Paper::style_code("grid"),
+                    base: [1.0; 4],
+                    dark: false,
+                    pattern: Some([0.1, 0.2, 0.6]),
+                    origin: [0.0; 2],
+                }),
+                at: None,
+                bx: None,
+            }],
+            surface: None,
+            placed: None,
+        });
+        host.draw().expect("draw");
+        host.pixels()
+    };
+    let (left, right, dock) = ([20.0, 60.0, 280.0, 75.0], [330.0, 60.0, 290.0, 75.0], [150.0, 320.0, 340.0, 88.0]);
+    let bare = draw(&[], -20.0);
+    let all = draw(&[left, right, dock], -20.0);
+    let alone = draw(&[left], -20.0);
+    // The page's left edge under the dock: white on its right, the dark desk on its left.
+    let (edge, edge_bare) = (draw(&[dock], 320.0), draw(&[], 320.0));
+    let px = |p: &[u8], x: u32, y: u32| -> [u8; 4] {
+        let i = ((y * w + x) * 4) as usize;
+        p[i..i + 4].try_into().unwrap()
+    };
+    let within = |b: [f32; 4], x: u32, y: u32, by: f32| {
+        let (x, y) = (x as f32, y as f32);
+        x >= b[0] - by && x < b[0] + b[2] + by && y >= b[1] - by && y < b[1] + b[3] + by
+    };
+    let (mut glass, mut sharp, mut both, mut darker, mut desk) = (0i64, 0i64, 0i64, 0u8, 0u8);
+    for y in 0..h {
+        for x in 0..w - 1 {
+            if ![left, right, dock].iter().any(|b| within(*b, x, y, 1.0)) {
+                assert_eq!(px(&bare, x, y), px(&all, x, y), "outside the bars at {x},{y}");
+            }
+            if within(left, x, y, 0.0) {
+                let (a, b) = (px(&all, x, y), px(&alone, x, y));
+                assert!(a.iter().zip(b).all(|(a, b)| a.abs_diff(b) <= 2), "{a:?} {b:?} at {x},{y}");
+            }
+            if within(dock, x, y, -30.0) {
+                let step = |p: &[u8]| px(p, x, y)[0] as i64 - px(p, x + 1, y)[0] as i64;
+                glass += step(&all).abs();
+                sharp += step(&bare).abs();
+                // A step where the frame has one, and the same way.
+                both += if step(&all) * step(&bare) > 0 { step(&all).abs() } else { 0 };
+                // Each keeps its shade up to the edge (no grey slab).
+                if x > 322 {
+                    darker = darker.max(px(&edge_bare, x, y)[0].saturating_sub(px(&edge, x, y)[0]));
+                } else if x < 318 {
+                    desk = desk.max(px(&edge, x, y)[0]);
+                }
+            }
+        }
+    }
+    assert!(sharp > 0 && glass * 2 > sharp && both * 100 >= glass * 98, "steps {glass} under the glass ({both} in place), {sharp} bare");
+    assert!(darker <= 2 && desk < 40, "beside the page's edge: the paper {darker} darker, the desk {desk}");
+}

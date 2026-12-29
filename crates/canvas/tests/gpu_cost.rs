@@ -42,6 +42,43 @@ fn writing(n: usize, colors: &[&str]) -> Vec<Stroke> {
         .collect()
 }
 
+/// The recorded handwriting of `bench/rust-ref/ink.json` (`RUST_REF` on a device) at its own size, a
+/// dense page of it; None without the file.
+fn recorded() -> Option<Vec<Stroke>> {
+    let path = std::env::var("RUST_REF").unwrap_or_else(|_| {
+        concat!(env!("CARGO_MANIFEST_DIR"), "/../../bench/rust-ref/ink.json").into()
+    });
+    let refs: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
+    let strokes = refs["strokes"].as_array()?;
+    let mut out = Vec::new();
+    for (k, r) in strokes.iter().cycle().take(500).enumerate() {
+        let at = |p: &serde_json::Value, i: usize| p[i].as_f64().unwrap_or(0.0);
+        let pts = r["points"].as_array()?;
+        let x0 = pts.iter().map(|p| at(p, 0)).fold(f64::INFINITY, f64::min);
+        let y0 = pts.iter().map(|p| at(p, 1)).fold(f64::INFINITY, f64::min);
+        let (ox, oy) = (20.0 + (k % 25) as f64 * 31.0, 20.0 + (k / 25) as f64 * 50.0);
+        out.push(Stroke {
+            id: format!("r{k}"),
+            tool: "pen".into(),
+            color: "#1a1a1a".into(),
+            width: r["width"].as_f64()?,
+            opacity: 1.0,
+            points: pts
+                .iter()
+                .map(|p| Point {
+                    x: ox + at(p, 0) - x0,
+                    y: oy + at(p, 1) - y0,
+                    pressure: at(p, 3),
+                    t: Some(at(p, 2)),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        });
+    }
+    Some(out)
+}
+
 /// Milliseconds of GPU work per frame, the camera moving a little each frame.
 fn cost(host: &mut CanvasHost, style: Option<&str>, scene: &str, scale: f32) -> f64 {
     let paper = style.map(|s| Paper {
@@ -107,6 +144,20 @@ fn what_a_frame_costs() {
         ink.far.len(),
         ink.caps.iter().map(len).sum::<f64>() / ink.caps.len() as f64
     );
+    let hand = recorded().unwrap_or_default();
+    host.set_scene("hand", &hand);
+    for (what, strokes) in [("loops", writing(120, &["#1a1a1a"])), ("handwriting", hand)] {
+        let sc = Scene::build(&[&strokes]);
+        let mut tiers = canvas::scene::Far::default().map(|_| 0);
+        for op in &sc.ops {
+            if let canvas::scene::Op::See { count, far, .. } = op {
+                for (n, f) in tiers.iter_mut().zip(far) {
+                    *n += if f.1 > 0 { f.1 } else { *count };
+                }
+            }
+        }
+        println!("cost tiers of {what}: {} capsules, {tiers:?}", sc.caps.len());
+    }
     // The page's scene made again from its strokes' lines, as after each stroke (on the CPU).
     let ops: Vec<_> = writing(120, &["#1a1a1a"])
         .iter()
@@ -136,10 +187,34 @@ fn what_a_frame_costs() {
         ("ink on ruled", Some("ruled"), "ink", fit),
         ("ink on ruled, 4x", Some("ruled"), "ink", fit * 4.0),
         ("3 colours on blank", Some("blank"), "colours", fit),
+        ("handwriting on ruled, half size", Some("ruled"), "hand", fit * 0.5),
+        ("handwriting on ruled", Some("ruled"), "hand", fit),
+        ("handwriting on ruled, 1.6x", Some("ruled"), "hand", fit * 1.6),
+        ("handwriting on ruled, 2.5x", Some("ruled"), "hand", fit * 2.5),
+        ("handwriting on ruled, 4x", Some("ruled"), "hand", fit * 4.0),
     ] {
         println!(
             "cost {what}: {:.2} ms",
             cost(&mut host, style, scene, scale)
         );
+    }
+    // The page's four bars as glass, as on the tablet (CSS px, 1.5 device px each).
+    let bars = [[12.0, 12.0, 349.0, 50.0], [450.0, 12.0, 338.0, 50.0], [177.0, 1206.0, 446.0, 60.0], [636.0, 1146.0, 152.0, 38.0]];
+    let glass = canvas::glass::GlassSpec {
+        bars: bars.iter().map(|b| b.map(|v: f32| v * 1.5)).collect(),
+        scale: 1.5,
+        id: 0,
+    };
+    // Each scene without and with, in turn. Most of the difference on a Mali is the copy from the
+    // frame, which waits for its ink to be done, not the bars: 1 ms of 4.5.
+    for (what, scene) in [("ruled paper", "none"), ("ink on ruled", "ink"), ("handwriting on ruled", "hand")] {
+        let mut ms = [0.0; 2];
+        for _ in 0..2 {
+            for (ms, spec) in ms.iter_mut().zip([&Default::default(), &glass]) {
+                host.set_glass(spec);
+                *ms += cost(&mut host, Some("ruled"), scene, fit) / 2.0;
+            }
+        }
+        println!("cost {what}, without and with glass: {:.2}, {:.2} ms", ms[0], ms[1]);
     }
 }
