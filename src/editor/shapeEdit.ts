@@ -9,10 +9,11 @@ import { strokeGeometry } from '../ink/strokeRenderer';
  *  - line, polyline, triangle, polygon, point: one handle per vertex.
  *  - arrow (snapped single-stroke arrow): tail and tip; the head follows the shaft.
  *  - rectangle: four corners, keeping right angles (also for rotated rectangles).
- *  - ellipse: centre, end of the first axis (length and rotation) and end of the second axis;
- *    circle: centre and radius.
+ *  - ellipse: centre, both ends of the first axis (length and rotation) and of the second;
+ *    circle: centre and four points on it, each of which makes it larger or smaller, still a circle.
  *  - curve: at most ~12 handles spread along the spline; dragging one bends the neighbouring
- *    control points with a smooth falloff, so dense PDEDraw curves reshape without kinks.
+ *    control points with a smooth falloff, so dense PDEDraw curves reshape without kinks. A closed
+ *    curve's first is where it closes.
  *  - handwriting (pen, highlighter; open strokes): its two ends. Dragging one moves that end while
  *    the other stays: the whole stroke turns and stretches about the other end (as a line is moved
  *    by its endpoints), the ink's width and look unchanged.
@@ -43,6 +44,16 @@ function centroid(pts: XY[]): XY {
   return { x: x / pts.length, y: y / pts.length };
 }
 
+/** The points at the four quarters of a circle or ellipse of `n` points: the ends of its axes. */
+const quarters = (n: number): number[] => [0, 1, 2, 3].map((k) => Math.round((k * n) / 4) % n);
+
+/** Whether handle `h` of `s` is the point where a closed curve closes. */
+export const closesAt = (s: Stroke, h: ShapeHandle): boolean => s.shapeKind === 'curve' && !!s.closed && h.index === 0;
+
+/** Shapes whose own handles do all a selection's frame does: they are shown without it. */
+export const handlesOnly = (s: Stroke): boolean =>
+  !!s.isShape && (s.shapeKind === 'line' || s.shapeKind === 'arrow' || s.shapeKind === 'point' || s.shapeKind === 'circle' || s.shapeKind === 'ellipse');
+
 /** Control-point indices that carry a handle on a curve. */
 function curveHandleIndices(n: number, closed: boolean): number[] {
   if (n <= MAX_CURVE_HANDLES) return Array.from({ length: n }, (_, i) => i);
@@ -64,7 +75,7 @@ export function shapeHandles(s: Stroke): ShapeHandle[] | null {
       { x: b.x, y: b.y, role: 'end', index: s.points.length - 1, anchor: { x: a.x, y: a.y } },
     ];
   }
-  if (!s.isShape || s.tool !== 'pen' || !s.points.length) return null;
+  if (!s.isShape || (s.tool !== 'pen' && s.tool !== 'highlighter') || !s.points.length) return null;
   const pts = s.points;
   const h = (p: XY, role: HandleRole, index: number): ShapeHandle => ({ x: p.x, y: p.y, role, index });
   switch (s.shapeKind) {
@@ -78,9 +89,9 @@ export function shapeHandles(s: Stroke): ShapeHandle[] | null {
     case 'arrow':
       return pts.length >= 2 ? [h(pts[0], 'vertex', 0), h(pts[1], 'vertex', 1)] : null;
     case 'circle':
-      return [h(centroid(pts), 'center', -1), h(pts[0], 'axisA', 0)];
+      return [h(centroid(pts), 'center', -1), ...quarters(pts.length).map((i) => h(pts[i], 'axisA', i))];
     case 'ellipse':
-      return [h(centroid(pts), 'center', -1), h(pts[0], 'axisA', 0), h(pts[Math.round(pts.length / 4)], 'axisB', Math.round(pts.length / 4))];
+      return [h(centroid(pts), 'center', -1), ...quarters(pts.length).map((i, k) => h(pts[i], k % 2 ? 'axisB' : 'axisA', i))];
     case 'curve': {
       const closed = !!s.closed && pts.length > 2;
       return curveHandleIndices(pts.length, closed).map((i) => h(pts[i], 'curve', i));
@@ -161,11 +172,18 @@ export function dragHandle(orig: Stroke, handle: ShapeHandle, to: XY): Stroke {
       const qb = pts[Math.round(n / 4) % n];
       const rb = Math.hypot(qb.x - c.x, qb.y - c.y);
       if (handle.role === 'center') return { ...orig, points: pts.map((p) => P({ x: p.x + dx, y: p.y + dy }, p)) };
+      if (kind === 'circle') {
+        // Through the pointer, its points where they were around it.
+        const r = Math.hypot(to.x - c.x, to.y - c.y), r0 = Math.hypot(a.x, a.y) || 1;
+        if (r < 2) return orig;
+        return { ...orig, points: ellipsePoints(c, { x: (a.x * r) / r0, y: (a.y * r) / r0 }, r, n) };
+      }
       if (handle.role === 'axisA') {
-        const na = { x: to.x - c.x, y: to.y - c.y };
-        const ra = Math.hypot(na.x, na.y);
-        if (ra < 2) return orig;
-        return { ...orig, points: ellipsePoints(c, na, kind === 'circle' ? ra : rb, n) };
+        // The first axis' other end turns and stretches it from its side.
+        const side = handle.index === 0 ? 1 : -1;
+        const na = { x: (to.x - c.x) * side, y: (to.y - c.y) * side };
+        if (Math.hypot(na.x, na.y) < 2) return orig;
+        return { ...orig, points: ellipsePoints(c, na, rb, n) };
       }
       // Second axis: its length is the distance of the handle from the first axis' line.
       const ra = Math.hypot(a.x, a.y) || 1;

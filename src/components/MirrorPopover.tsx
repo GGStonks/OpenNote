@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
+import { BTN_PRIMARY, BTN_SECONDARY } from './look';
 import { Switch } from './Switch';
-import { Check, ChevronDown, ChevronRight, Copy, Power, RefreshCw, Terminal } from 'lucide-react';
+import { Check, ChevronDown, ChevronRight, Copy, RefreshCw } from 'lucide-react';
 import { mirrorStart, mirrorStatus, mirrorStop, MirrorStatus } from '../services/rustCore';
 import { toast } from './Toast';
 
@@ -13,10 +14,11 @@ const CastQr: React.FC<{ qr: NonNullable<MirrorStatus['qr']> }> = ({ qr }) => (
 );
 
 export const MirrorPopover: React.FC<{
-  onClose: () => void;
+  /** The cast as it is now (every 2 s while this is open, and as it starts and stops). */
+  onStatus: (s: MirrorStatus) => void;
   cleanPresentation: boolean;
   onToggleCleanPresentation: (clean: boolean) => void;
-}> = ({ onClose, cleanPresentation, onToggleCleanPresentation }) => {
+}> = ({ onStatus, cleanPresentation, onToggleCleanPresentation }) => {
   const [status, setStatus] = useState<MirrorStatus>({ active: false, clients: 0 });
   const [loading, setLoading] = useState(false);
   const [copied, setCopied] = useState(false);
@@ -26,6 +28,7 @@ export const MirrorPopover: React.FC<{
     try {
       const s = await mirrorStatus();
       setStatus(s);
+      onStatus(s);
     } catch {
       // offline
     }
@@ -42,14 +45,13 @@ export const MirrorPopover: React.FC<{
     try {
       if (status.active) {
         await mirrorStop();
-        toast.info('PC mirroring stopped');
+        toast.info('Casting stopped');
       } else {
         await mirrorStart();
-        toast.success('PC mirroring started');
       }
       await refresh();
     } catch (err) {
-      toast.error(`Mirror failed: ${err instanceof Error ? err.message : String(err)}`);
+      toast.error(`Could not cast: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
       setLoading(false);
     }
@@ -75,28 +77,21 @@ export const MirrorPopover: React.FC<{
   return (
     <div className="flex flex-col gap-4 text-gray-900 dark:text-gray-100 select-none">
       {/* Header with status pill */}
-      <div className="flex items-center justify-between gap-3 pb-2 border-b border-gray-200/60 dark:border-white/10">
+      <div className="flex items-center justify-between gap-3">
         <div className="flex items-center gap-2">
           <div className="relative flex items-center justify-center">
-            {isLive ? (
-              <>
-                <span className={`w-3 h-3 rounded-full ${hasClients ? 'bg-emerald-500' : 'bg-amber-500'} animate-ping opacity-75 absolute`} />
-                <span className={`w-2.5 h-2.5 rounded-full ${hasClients ? 'bg-emerald-500' : 'bg-amber-500'}`} />
-              </>
-            ) : (
-              <span className="w-2.5 h-2.5 rounded-full bg-gray-400" />
-            )}
+            <span className={`w-2.5 h-2.5 rounded-full ${!isLive ? 'bg-gray-400' : hasClients ? 'bg-emerald-500' : 'bg-amber-500'}`} />
           </div>
           <div>
-            <h4 className="font-semibold text-sm leading-tight flex items-center gap-1.5">
+            <h4 className="font-semibold text-[17px] leading-tight">
               Cast note to PC
             </h4>
-            <span className="text-[11px] text-gray-500 dark:text-gray-400">
+            <span className="text-[13px] text-gray-500 dark:text-gray-400">
               {isLive
                 ? hasClients
-                  ? `Live • ${status.clients} PC${status.clients === 1 ? '' : 's'} connected`
-                  : 'Ready • Waiting for PC connection'
-                : 'Offline'}
+                  ? `Live, ${status.clients} ${status.clients === 1 ? 'PC' : 'PCs'} watching`
+                  : 'Waiting for a PC'
+                : 'Off'}
             </span>
           </div>
         </div>
@@ -104,17 +99,9 @@ export const MirrorPopover: React.FC<{
         <button
           onClick={handleToggle}
           disabled={loading}
-          className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold active:scale-95 transition-all shadow-sm ${
-            isLive
-              ? 'bg-red-500/10 text-red-600 dark:text-red-400 hover:bg-red-500/20 border border-red-500/30'
-              : 'bg-blue-600 text-white hover:bg-blue-700 shadow-blue-600/25'
-          }`}
+          className={isLive ? `${BTN_SECONDARY} !text-red-600 dark:!text-red-400` : BTN_PRIMARY}
         >
-          {loading ? (
-            <RefreshCw className="w-3.5 h-3.5 animate-spin" strokeWidth={1.75} />
-          ) : (
-            <Power className="w-3.5 h-3.5" strokeWidth={1.75} />
-          )}
+          {loading && <RefreshCw className="w-4 h-4 animate-spin" strokeWidth={1.75} />}
           {isLive ? 'Stop' : 'Start'}
         </button>
       </div>
@@ -122,19 +109,19 @@ export const MirrorPopover: React.FC<{
       {isLive && (
         <>
           {/* QR Code and PIN card */}
-          <div className="flex items-center gap-4 bg-gray-50 dark:bg-white/5 p-3 rounded-2xl border border-gray-200/50 dark:border-white/5">
+          <div className="flex items-center gap-4 bg-ui-raised p-3 rounded-[20px]">
             {status.qr && !loopback && (
               <div className="w-28 h-28 rounded-lg overflow-hidden flex-shrink-0">
                 <CastQr qr={status.qr} />
               </div>
             )}
             <div className="flex-1 min-w-0 flex flex-col justify-center">
-              <span className="text-[13px] font-semibold text-gray-500 dark:text-gray-400">Access PIN</span>
-              <span className="text-2xl font-mono font-bold tracking-widest text-blue-600 dark:text-blue-400 tabular-nums">
+              <span className="text-[13px] font-semibold text-gray-500 dark:text-gray-400">PIN</span>
+              <span className="text-[28px] leading-tight font-semibold tracking-wider tabular-nums">
                 {status.pin ?? '----'}
               </span>
-              <span className="text-[11px] text-gray-500 dark:text-gray-400 mt-0.5">
-                Scan the code or open the address below on a PC on the same Wi-Fi.
+              <span className="text-[13px] leading-snug text-gray-500 dark:text-gray-400 mt-1">
+                On the same Wi-Fi, scan the code or open the address below and enter the PIN.
               </span>
             </div>
           </div>
@@ -147,10 +134,10 @@ export const MirrorPopover: React.FC<{
           {/* Copy URL button */}
           <button
             onClick={handleCopy}
-            className="w-full flex items-center justify-between px-3.5 py-2.5 rounded-xl border border-gray-200/80 dark:border-white/10 bg-white/70 dark:bg-white/5 hover:bg-white dark:hover:bg-white/10 text-xs font-medium transition active:scale-98"
+            className="w-full flex items-center justify-between px-4 min-h-[44px] rounded-full bg-ui-raised text-[13px] transition active:scale-[0.98]"
           >
             <span className="truncate flex-1 text-left text-gray-700 dark:text-gray-300 font-mono">
-              {status.url}
+              {status.url?.split('/?')[0]}
             </span>
             <span className="flex items-center gap-1 text-blue-600 dark:text-blue-400 font-semibold ml-2 flex-shrink-0">
               {copied ? <Check className="w-3.5 h-3.5" strokeWidth={1.75} /> : <Copy className="w-3.5 h-3.5" strokeWidth={1.75} />}
@@ -161,30 +148,28 @@ export const MirrorPopover: React.FC<{
       )}
 
       {/* Options */}
-      <div className="flex flex-col gap-2 pt-1 border-t border-gray-200/60 dark:border-white/10 text-xs">
-        <label className="flex items-center justify-between cursor-pointer py-1 text-gray-700 dark:text-gray-300">
+      <div className="flex flex-col border-t border-gray-200/60 dark:border-white/10 pt-1 -mb-2 text-[15px]">
+        <label className="flex items-center justify-between cursor-pointer gap-3 min-h-[44px]">
           <span>Hide the viewer's controls on the PC</span>
           <Switch checked={cleanPresentation} onChange={onToggleCleanPresentation} />
         </label>
 
         {/* Collapsible USB Tethering hint */}
-        <div className="mt-1">
+        <div>
           <button
             onClick={() => setShowTether(!showTether)}
-            className="w-full flex items-center justify-between py-1 text-gray-500 hover:text-gray-800 dark:hover:text-gray-200 text-left font-medium"
+            className="w-full flex items-center justify-between min-h-[44px] text-left"
           >
-            <span className="flex items-center gap-1.5">
-              <Terminal className="w-3.5 h-3.5" strokeWidth={1.75} /> USB Tethering (Zero Wi-Fi Latency)
-            </span>
-            {showTether ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
+            <span>Over a USB cable</span>
+            {showTether ? <ChevronDown className="w-4 h-4 text-gray-400" /> : <ChevronRight className="w-4 h-4 text-gray-400" />}
           </button>
           {showTether && (
-            <div className="p-2.5 mt-1 rounded-xl bg-gray-100 dark:bg-ui-high text-[11px] font-mono leading-relaxed space-y-1">
-              <div className="text-gray-400 font-sans font-semibold">Android (via USB cable):</div>
+            <div className="p-3 mb-2 rounded-[14px] bg-ui-raised text-[11px] font-mono leading-relaxed space-y-1">
+              <div className="text-gray-500 dark:text-gray-400 font-sans font-semibold">Android (via USB cable):</div>
               <div className="text-blue-600 dark:text-blue-400 select-all">adb forward tcp:{port} tcp:{port}</div>
-              <div className="text-gray-400 font-sans font-semibold mt-1.5">iOS (via USB cable):</div>
+              <div className="text-gray-500 dark:text-gray-400 font-sans font-semibold mt-1.5">iOS (via USB cable):</div>
               <div className="text-blue-600 dark:text-blue-400 select-all">iproxy {port} {port}</div>
-              <div className="text-gray-500 font-sans mt-1">Then open <b className="select-all">http://localhost:{port}/{status.pin ? `?pin=${status.pin}` : ''}</b> in your browser.</div>
+              <div className="text-gray-500 dark:text-gray-400 font-sans mt-1">Then open <b className="select-all">http://localhost:{port}/{status.pin ? `?pin=${status.pin}` : ''}</b> in your browser.</div>
             </div>
           )}
         </div>

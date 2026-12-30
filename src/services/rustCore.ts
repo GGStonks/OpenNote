@@ -389,6 +389,12 @@ export function inheritItemKey(copy: object, from: object): void {
 const withKey = <T extends object>(x: T) => ({ ...x, v: itemKey(x) });
 
 const docHeld = new Map<string, NotePage>();
+/**
+ * Strokes Rust's copy has been given since the note opened: a canvas scene names them by key, their
+ * points already there (`setCanvasScene`). One the copy has since let go is answered `missing`, and
+ * sent with its points.
+ */
+let docStrokes = new WeakSet<Stroke>();
 /** The note whose fields and pages (sheets) Rust holds (`documentNote`), and where it comes from. */
 let docNote: NoteDocument | null = null;
 let docSource: (() => NoteDocument) | null = null;
@@ -571,6 +577,7 @@ async function docSendWhole(pages: readonly NotePage[], only: boolean): Promise<
       return takeNative(true);
     }
     docHeld.set(p.id, p);
+    for (const s of p.strokes) docStrokes.add(s);
     first = false;
     // What sending a page whole costs (on open): its strokes and points, the time to the reply.
     const cost = { strokes: p.strokes.length, points: data.length / 48, bytes: data.length, encodeMs, ms: Math.round(performance.now() - t0) };
@@ -583,13 +590,14 @@ async function docSendWhole(pages: readonly NotePage[], only: boolean): Promise<
 async function docSendChange(kind: DocKind, to: NoteDocument): Promise<void> {
   const edits: Record<string, unknown>[] = [];
   const pts = new DocPoints();
+  const added: Stroke[] = [];
   for (const p of to.pages) {
     const held = docHeld.get(p.id);
     if (!held || held === p) continue;
     docHeld.set(p.id, p);
     const e: Record<string, unknown> = { pageId: p.id };
     // Added strokes as fields and points (in this order: the data follows the edits).
-    const s = listEdit(held.strokes, p.strokes, (x) => pts.stroke(x));
+    const s = listEdit(held.strokes, p.strokes, (x) => { added.push(x); return pts.stroke(x); });
     const l = listEdit(held.latexBlocks, p.latexBlocks, withKey), t = listEdit(held.textBlocks, p.textBlocks, withKey);
     const i = listEdit(held.imageBlocks, p.imageBlocks, docImage);
     if (s) e.strokes = s;
@@ -606,7 +614,7 @@ async function docSendChange(kind: DocKind, to: NoteDocument): Promise<void> {
     if (meta.missing) {
       crashLog.event('doc-history', { reset: meta.note ? 'note' : 'whole', kind });
       await docResync(to);
-    }
+    } else for (const s of added) docStrokes.add(s);
   }
 }
 
@@ -718,10 +726,12 @@ function docFlush(): void {
  */
 export function documentStart(pages: readonly NotePage[], check = false): void {
   fontCensusOnce();
+  void rustMethods();
   docOn = true;
   docCheckWhole = check;
   docPending = null;
   docHeld.clear();
+  docStrokes = new WeakSet();
   docNote = null;
   const list = [...pages];
   void docQueue(async () => {
@@ -1358,13 +1368,18 @@ function differs(got: NoteDocument, want: NoteDocument): string {
 }
 
 let methods: Promise<ReadonlySet<string>> | null = null;
+let methodsKnown: ReadonlySet<string> = new Set();
 /** The methods the library answers (`info`); none without it. */
 function rustMethods(): Promise<ReadonlySet<string>> {
   methods ??= rustUnavailable()
     .then(async (why) => (why ? new Set<string>() : new Set<string>(((await rustCall('info', {})).meta.methods as string[] | undefined) ?? [])))
-    .catch(() => new Set<string>());
+    .catch(() => new Set<string>())
+    .then((m) => (methodsKnown = m));
   return methods;
 }
+
+/** Whether the library has `method`, as far as it has answered (asked when the canvas starts). */
+export const rustHas = (method: string): boolean => methodsKnown.has(method);
 
 /** The names of pictures Rust draws itself (no file): `rust-text:<n>` / `rust-pdf:<n>`. */
 const RUST_TEXT = 'rust-text:';
@@ -1783,9 +1798,11 @@ async function setCanvasScene(
     return true;
   }
 
-  const send = async (held: ReadonlySet<number>) => {
+  const send = async (held: ReadonlySet<number> | null) => {
     const keys = strokes.map(itemKey);
-    const fresh = strokes.filter((_, i) => !held.has(keys[i]));
+    // Named by key alone: strokes in this scene already, or in Rust's copy of the note.
+    const known = (st: Stroke, i: number) => !!held && (held.has(keys[i]) || docStrokes.has(st));
+    const fresh = strokes.filter((st, i) => !known(st, i));
     const parts = fresh.map(pointsOf);
     total = parts.reduce((n, p) => n + p.n, 0);
     const vals = new Float64Array(total * 4);
@@ -1796,7 +1813,7 @@ async function setCanvasScene(
     });
     let f = 0;
     const heads = strokes.map((st, i) => {
-      if (held.has(keys[i])) return { k: keys[i] };
+      if (known(st, i)) return { k: keys[i] };
       const head: Record<string, unknown> = {};
       // Every field but the points (a packed stroke's `points` is a getter: not touched here).
       for (const k of Object.keys(st)) if (k !== 'points') head[k] = (st as unknown as Record<string, unknown>)[k];
@@ -1820,7 +1837,7 @@ async function setCanvasScene(
   try {
     let meta = await send(canvasHolds.get(pageId) ?? new Set());
     // The canvas lost strokes the page thought it held (an earlier call failed): all of them again.
-    if (meta.missing) meta = await send(new Set());
+    if (meta.missing) meta = await send(null);
     // Files the canvas does not hold (dropped with a closed note, or a send failed): sent now; the
     // scene shows them as they come.
     const missingImages = Array.isArray(meta.missingImages) ? new Set(meta.missingImages as number[]) : new Set<number>();
@@ -2271,6 +2288,32 @@ export function mirrorLaser(x: number, y: number, on: boolean): void {
     }
     laserBusy = true;
     rustCall('mirrorLaser', m).catch(() => undefined).finally(go);
+  };
+  go();
+}
+
+/**
+ * The ink being drawn, to the cast's viewers (NativeInk.cast): one call in flight, what came
+ * meanwhile in the next one, in order (of a shape drawn again and again only the newest).
+ */
+type InkAt = { ox: number; oy: number; k: number };
+let inkBusy = false;
+let inkNext: { ink: string[]; at: InkAt }[] = [];
+export function mirrorInk(m: string, { ox, oy, k }: InkAt): void {
+  const last = inkNext[inkNext.length - 1];
+  if (last && last.at.ox === ox && last.at.oy === oy && last.at.k === k) {
+    if (m[0] === 'd' && last.ink[last.ink.length - 1][0] === 'd') last.ink.pop();
+    last.ink.push(m);
+  } else inkNext.push({ ink: [m], at: { ox, oy, k } });
+  if (inkBusy) return;
+  inkBusy = true;
+  const go = () => {
+    const next = inkNext.shift();
+    if (!next) {
+      inkBusy = false;
+      return;
+    }
+    rustCall('mirrorInk', { ink: next.ink, ...next.at }).catch(() => undefined).finally(go);
   };
   go();
 }

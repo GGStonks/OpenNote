@@ -1,8 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import {
-  Bookmark, CheckCircle2, Circle, ClipboardCopy, ClipboardPaste, CopyPlus,
-  GripVertical, Palette, Plus, Scissors, Trash2, X, ChevronDown, Check,
-} from 'lucide-react';
+import { CloseButton } from './CloseButton';
+import { BTN_SECONDARY } from './look';
+import { Bookmark, CheckCircle2, Circle, ClipboardCopy, ClipboardPaste, CopyPlus, GripVertical, Palette, Plus, Scissors, Trash2, ChevronDown, Check } from 'lucide-react';
 import { NoteDocument, NotePage } from '../types';
 import { SetupPatch, hasOwnSetup } from '../editor/pageSetup';
 import { SheetBox, SurfaceLayout, sheetView } from '../editor/sheets';
@@ -80,7 +79,7 @@ const LiveThumb: React.FC<{ surface: NotePage; box: SheetBox; root: Element | nu
   );
 };
 
-const BAR_BTN = 'flex-1 min-w-0 h-10 flex items-center justify-center rounded-xl transition active:scale-90 disabled:opacity-30 disabled:active:scale-100 hover:bg-black/5 dark:hover:bg-white/10';
+const BAR_BTN = 'flex-1 min-w-0 h-11 flex items-center justify-center rounded-full transition active:scale-90 disabled:opacity-30 disabled:active:scale-100 hover:bg-black/5 dark:hover:bg-white/10';
 
 export const PageManager: React.FC<PageManagerProps> = (p) => {
   const { doc, layout, selected, setSelected } = p;
@@ -231,25 +230,25 @@ export const PageManager: React.FC<PageManagerProps> = (p) => {
   const dragLabel = drag ? (drag.ids.size > 1 ? `${drag.ids.size} pages` : `Page ${pages.findIndex((pg) => drag.ids.has(pg.id)) + 1}`) : '';
 
   const containerClasses = isMobile
-    ? 'fixed bottom-0 left-0 right-0 max-h-[72vh] glass-panel rounded-t-3xl shadow-2xl z-50 flex flex-col pop-enter border-t border-gray-200/80 dark:border-white/10 text-gray-900 dark:text-gray-100'
-    : 'h-[calc(100%-24px)] my-3 ml-3 w-64 glass-panel rounded-3xl flex flex-col select-none text-gray-900 dark:text-gray-100';
+    ? 'fixed bottom-0 left-0 right-0 max-h-[72vh] glass-panel rounded-t-[34px] shadow-2xl z-50 flex flex-col pop-enter overflow-hidden text-gray-900 dark:text-gray-100'
+    : 'h-[calc(100%-24px)] my-3 ml-3 w-64 glass-panel rounded-[28px] overflow-hidden flex flex-col select-none text-gray-900 dark:text-gray-100';
 
   return (
     <aside data-cutout-clear className={containerClasses} data-no-pan>
       {/* Mobile top pill drag handle */}
       {isMobile && (
-        <div className="w-12 h-1.5 bg-gray-300 dark:bg-white/20 rounded-full mx-auto mt-2.5 mb-1" />
+        <div className="w-9 h-[5px] bg-gray-300 dark:bg-white/25 rounded-full mx-auto mt-2 flex-shrink-0" />
       )}
 
       {/* Header */}
-      <div className="flex items-center gap-1.5 px-3 py-2.5 border-b border-gray-200/60 dark:border-white/10">
-        <div className="font-semibold text-sm truncate flex-1">
-          {count > 1 ? `${count} Selected` : `${pages.length} Page${pages.length === 1 ? '' : 's'}`}
+      <div className="flex-shrink-0 flex items-center gap-0.5 pl-4 pr-2 h-14">
+        <div className="font-semibold text-[17px] truncate flex-1">
+          {count > 1 ? `${count} selected` : `${pages.length} page${pages.length === 1 ? '' : 's'}`}
         </div>
         {selectMode && (
           <button
             onClick={() => setSelected(count === pages.length ? new Set() : new Set(pages.map((pg) => pg.id)))}
-            className="text-xs font-semibold text-blue-600 dark:text-blue-400 px-2 py-1 rounded-lg hover:bg-black/5 dark:hover:bg-white/5"
+            className="h-11 px-2 text-[15px] text-blue-600 dark:text-blue-400 active:opacity-60"
           >
             {count === pages.length ? 'None' : 'All'}
           </button>
@@ -259,32 +258,23 @@ export const PageManager: React.FC<PageManagerProps> = (p) => {
             if (selectMode && count > 1) setSelected(new Set([pages[p.currentPage]?.id].filter(Boolean) as string[]));
             setSelectMode(!selectMode);
           }}
-          className={`text-xs font-semibold px-2.5 py-1 rounded-xl transition ${
-            selectMode ? 'bg-blue-600 text-white shadow-sm' : 'text-blue-600 dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-900/20'
-          }`}
+          className={`h-11 px-2 text-[15px] text-blue-600 dark:text-blue-400 active:opacity-60 ${selectMode ? 'font-semibold' : ''}`}
         >
           {selectMode ? 'Done' : 'Select'}
         </button>
         <button
           onClick={() => setOnlyMarked(!onlyMarked)}
-          className={`p-1.5 rounded-xl transition ${
-            onlyMarked ? 'bg-red-500 text-white shadow-sm' : 'text-gray-400 hover:text-gray-600 dark:hover:text-gray-200'
-          }`}
+          aria-pressed={onlyMarked}
+          className={`w-9 h-11 flex items-center justify-center active:opacity-60 ${onlyMarked ? 'text-red-600 dark:text-red-400' : 'text-gray-500 dark:text-gray-400'}`}
           title={onlyMarked ? 'Show all pages' : 'Show bookmarked pages only'}
         >
-          <Bookmark className="w-4 h-4" strokeWidth={1.75} fill={onlyMarked ? 'currentColor' : 'none'} />
+          <Bookmark className="w-5 h-5" strokeWidth={1.75} fill={onlyMarked ? 'currentColor' : 'none'} />
         </button>
-        <button
-          onClick={p.onClose}
-          className="p-1.5 text-gray-400 hover:text-gray-600 dark:hover:text-gray-200 rounded-xl transition"
-          title="Close"
-        >
-          <X className="w-4 h-4" strokeWidth={1.75} />
-        </button>
+        <CloseButton onClick={p.onClose} />
       </div>
 
       {onlyMarked && !pages.some((pg) => pg.bookmarked) && (
-        <div className="px-4 py-8 text-xs text-gray-400 text-center leading-snug">
+        <div className="px-4 py-8 text-[13px] text-gray-500 dark:text-gray-400 text-center leading-snug">
           No bookmarked pages in this note.
         </div>
       )}
@@ -324,9 +314,9 @@ export const PageManager: React.FC<PageManagerProps> = (p) => {
                 onClick={(e) => !suppressClick.current && onTap(e, i)}
               >
                 <div
-                  className={`relative rounded-xl overflow-hidden shadow-sm cursor-pointer transition-all hover:scale-[1.02] ${
+                  className={`relative rounded-lg overflow-hidden shadow-sm cursor-pointer transition-shadow ${
                     isSel
-                      ? 'ring-[3px] ring-blue-500 shadow-md shadow-blue-500/20'
+                      ? 'ring-[3px] ring-blue-500'
                       : isCur
                       ? 'ring-2 ring-blue-400 dark:ring-blue-600'
                       : 'ring-1 ring-black/10 dark:ring-white/10'
@@ -344,7 +334,7 @@ export const PageManager: React.FC<PageManagerProps> = (p) => {
                     </span>
                   )}
                   <span
-                    className="absolute left-0 top-0 p-1.5 text-gray-500 bg-white/80 dark:bg-black/50 backdrop-blur rounded-br-xl cursor-grab active:cursor-grabbing"
+                    className="absolute left-0 top-0 p-1.5 text-[#636366] bg-white/90 rounded-br-xl cursor-grab active:cursor-grabbing"
                     style={{ touchAction: 'none' }}
                     title="Drag to reorder page"
                     onPointerDown={(e) => beginDrag(e, pg.id, true)}
@@ -356,7 +346,7 @@ export const PageManager: React.FC<PageManagerProps> = (p) => {
                     <GripVertical className="w-4 h-4" strokeWidth={1.75} />
                   </span>
                 </div>
-                <div className={`text-[11px] mt-1.5 tabular-nums ${isCur ? 'font-bold text-blue-600 dark:text-blue-400' : 'text-gray-500 dark:text-gray-400'}`}>
+                <div className={`text-[11px] mt-1.5 tabular-nums ${isCur ? 'font-semibold text-blue-600 dark:text-blue-400' : 'text-gray-500 dark:text-gray-400'}`}>
                   {i + 1}
                   {setup.orientation === 'landscape' || setup.size !== 'letter' ? (
                     <span className="font-normal opacity-70"> · {setup.size.toUpperCase()}{setup.orientation === 'landscape' ? ' ↔' : ''}</span>
@@ -371,7 +361,7 @@ export const PageManager: React.FC<PageManagerProps> = (p) => {
         {/* Add page button */}
         <button
           onClick={p.onAddPage}
-          className={`flex items-center justify-center gap-2 py-3 rounded-2xl border-2 border-dashed border-gray-300 dark:border-white/10 text-gray-500 hover:text-blue-600 hover:border-blue-500/50 text-xs font-semibold active:scale-98 transition ${
+          className={`${BTN_SECONDARY} !text-blue-600 dark:!text-blue-400 ${
             isMobile ? 'col-span-2' : 'w-full'
           }`}
         >
@@ -381,20 +371,18 @@ export const PageManager: React.FC<PageManagerProps> = (p) => {
 
       {/* Paper Inspector Drawer inside Page Manager */}
       {paperOpen && count > 0 && (
-        <div className="max-h-[50%] overflow-y-auto border-t border-gray-200/60 dark:border-white/10 bg-white/95 dark:bg-ui-panel/95 backdrop-blur-xl p-3 no-scrollbar pop-enter">
+        <div className="max-h-[50%] overflow-y-auto border-t border-gray-200/60 dark:border-white/10 bg-ui-panel p-3 no-scrollbar pop-enter">
           <div className="flex items-center mb-2">
-            <div className="text-xs font-semibold flex-1">
+            <div className="text-[15px] font-semibold flex-1">
               Paper of {count > 1 ? `${count} pages` : `page ${pages.findIndex((pg) => selected.has(pg.id)) + 1}`}
             </div>
-            <button onClick={() => setPaperOpen(false)} className="p-1 text-gray-400 hover:text-gray-600 rounded-lg">
-              <X className="w-4 h-4" strokeWidth={1.75} />
-            </button>
+            <CloseButton onClick={() => setPaperOpen(false)} />
           </div>
           <PaperPicker value={paperValue} onChange={(patch) => p.onSetup(selected, patch)} />
           <button
             disabled={!anyOwn}
             onClick={() => p.onSetup(selected, 'reset')}
-            className="mt-3 w-full text-xs font-semibold py-2 rounded-xl border border-gray-200 dark:border-white/10 hover:bg-black/5 dark:hover:bg-white/5 disabled:opacity-40 transition"
+            className={`${BTN_SECONDARY} mt-3 w-full`}
           >
             Reset to the note's paper
           </button>
@@ -403,8 +391,8 @@ export const PageManager: React.FC<PageManagerProps> = (p) => {
 
       {/* Bottom Actions Bar */}
       <div className="flex items-center justify-between px-2 py-2 border-t border-gray-200/60 dark:border-white/10 pb-[calc(8px+var(--sa-bottom))]">
-        <button disabled={!count} onClick={() => setPaperOpen(!paperOpen)} className={`${BAR_BTN} ${paperOpen ? 'bg-blue-600 text-white shadow-sm' : ''}`} title="Paper of selected pages">
-          <Palette className="w-4 h-4" strokeWidth={1.75} />
+        <button disabled={!count} onClick={() => setPaperOpen(!paperOpen)} className={`${BAR_BTN} ${paperOpen ? 'glass-chosen' : ''}`} title="Paper of selected pages">
+          <Palette className="w-5 h-5" strokeWidth={1.75} />
         </button>
         <button
           disabled={!count}
@@ -412,22 +400,22 @@ export const PageManager: React.FC<PageManagerProps> = (p) => {
           className={BAR_BTN}
           title={count && pages.filter((pg) => selected.has(pg.id)).every((pg) => pg.bookmarked) ? 'Remove bookmark' : 'Bookmark'}
         >
-          <Bookmark className="w-4 h-4" strokeWidth={1.75} fill={count && pages.filter((pg) => selected.has(pg.id)).every((pg) => pg.bookmarked) ? 'currentColor' : 'none'} />
+          <Bookmark className="w-5 h-5" strokeWidth={1.75} fill={count && pages.filter((pg) => selected.has(pg.id)).every((pg) => pg.bookmarked) ? 'currentColor' : 'none'} />
         </button>
         <button disabled={!count} onClick={() => p.onDuplicate(selected)} className={BAR_BTN} title="Duplicate">
-          <CopyPlus className="w-4 h-4" strokeWidth={1.75} />
+          <CopyPlus className="w-5 h-5" strokeWidth={1.75} />
         </button>
         <button disabled={!count} onClick={() => p.onCopy(selected)} className={BAR_BTN} title="Copy pages">
-          <ClipboardCopy className="w-4 h-4" strokeWidth={1.75} />
+          <ClipboardCopy className="w-5 h-5" strokeWidth={1.75} />
         </button>
         <button disabled={!count} onClick={() => p.onCut(selected)} className={BAR_BTN} title="Cut pages">
-          <Scissors className="w-4 h-4" strokeWidth={1.75} />
+          <Scissors className="w-5 h-5" strokeWidth={1.75} />
         </button>
         <button disabled={!p.canPaste} onClick={p.onPaste} className={BAR_BTN} title="Paste pages after selection">
-          <ClipboardPaste className="w-4 h-4" strokeWidth={1.75} />
+          <ClipboardPaste className="w-5 h-5" strokeWidth={1.75} />
         </button>
-        <button disabled={!count} onClick={() => p.onDelete(selected)} className={`${BAR_BTN} text-red-500 hover:bg-red-50 dark:hover:bg-red-900/20`} title="Delete pages">
-          <Trash2 className="w-4 h-4" strokeWidth={1.75} />
+        <button disabled={!count} onClick={() => p.onDelete(selected)} className={`${BAR_BTN} text-red-600 dark:text-red-400`} title="Delete pages">
+          <Trash2 className="w-5 h-5" strokeWidth={1.75} />
         </button>
       </div>
 

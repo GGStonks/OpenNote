@@ -64,6 +64,10 @@ export function platformKind(): PlatformKind {
   return 'web';
 }
 
+export function isAndroid(): boolean {
+  return platformKind() === 'capacitor' && Capacitor.getPlatform() === 'android';
+}
+
 /** Whether the native Rust GPU canvas (CanvasHost) is mounted beneath the WebView. */
 export function hasNativeCanvas(): boolean {
   if (typeof window === 'undefined') return false;
@@ -237,7 +241,7 @@ let printingFailed = false;
 export function canMakePdf(): boolean {
   if (bench().__opennoteBenchPrint) return true;
   if (platformKind() === 'ios') return !printingFailed;
-  return platformKind() === 'capacitor' && Capacitor.getPlatform() === 'android';
+  return isAndroid();
 }
 /** The page printer gave something unusable: PDF goes through the print dialog for the rest of the session. */
 export function pdfPrintingFailed(): void {
@@ -298,7 +302,7 @@ export async function printDocument(name: string): Promise<void> {
     if (res?.error) throw new Error(String(res.error));
     return;
   }
-  if (kind === 'capacitor' && Capacitor.getPlatform() === 'android') {
+  if (isAndroid()) {
     const { registerPlugin } = await import('@capacitor/core');
     await registerPlugin<PrintPlugin>('OpenNotePrint').print({ name });
     return;
@@ -355,7 +359,7 @@ export type ExportMode = 'save' | 'share';
  */
 export function exportOffersBoth(): boolean {
   const kind = platformKind();
-  return kind === 'ios' || (kind === 'capacitor' && Capacitor.getPlatform() === 'android');
+  return kind === 'ios' || isAndroid();
 }
 
 interface SavePlugin {

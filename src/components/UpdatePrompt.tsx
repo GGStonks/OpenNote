@@ -1,5 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Download, Loader2, X, AlertCircle } from 'lucide-react';
+import { CloseButton } from './CloseButton';
+import { BTN_PRIMARY, BTN_SECONDARY } from './look';
+import { Download, Loader2, AlertCircle } from 'lucide-react';
 import { AppRelease, UpdateProgress, canUpdate, cleanupUpdates, confirmOtaBoot, downloadUpdate, findUpdate, installUpdate } from '../services/updater';
 import { platformKind } from '../platform';
 import { useBack } from '../services/backStack';
@@ -84,28 +86,23 @@ export const UpdatePrompt: React.FC<{ enabled: boolean; autoOta?: boolean }> = (
     const mb = phase.rel.asset.size ? ` (${(phase.rel.asset.size / 1048576).toFixed(1)} MB)` : '';
     return (
       <div data-no-pan data-viewport-hole className="fixed inset-0 z-[900] bg-black/40 flex items-center justify-center p-4" onClick={() => setPhase({ kind: 'idle' })}>
-        <div className="bg-white dark:bg-ui-raised rounded-2xl shadow-2xl w-full max-w-sm p-5" onClick={(e) => e.stopPropagation()}>
-          <div className="flex items-center gap-3 mb-2">
-            <div className="w-10 h-10 rounded-xl bg-blue-100 dark:bg-blue-900/40 text-blue-600 flex items-center justify-center flex-shrink-0">
-              <Download className="w-5 h-5" />
-            </div>
-            <div className="min-w-0">
-              <div className="font-semibold text-gray-900 dark:text-gray-100">OpenNote {phase.rel.version} is available</div>
-              <div className="text-xs text-gray-500 dark:text-gray-400">You have {__APP_VERSION__}</div>
-            </div>
+        <div className="glass-panel rounded-[34px] w-full max-w-[340px] p-4 pop-enter" onClick={(e) => e.stopPropagation()}>
+          <div className="px-2 pt-2 mb-1.5">
+            <div className="font-semibold text-[17px] leading-snug text-gray-900 dark:text-gray-100">OpenNote {phase.rel.version} is available</div>
+            <div className="text-[13px] text-gray-500 dark:text-gray-400">You have {__APP_VERSION__}</div>
           </div>
-          <p className="text-sm text-gray-600 dark:text-gray-300 mb-4">
+          <p className="px-2 text-[15px] leading-snug text-gray-600 dark:text-gray-300 mb-4">
             {phase.rel.mode === 'ota'
               ? `Download verified web update${mb} in the background? It installs inside OpenNote without reinstalling the app.`
               : ios
                 ? `Download the update${mb} in the background? When it is ready, open it in the app you install OpenNote with.`
                 : `Download and install the update${mb}? It downloads in the background while you keep working.`}
           </p>
-          <div className="flex justify-end gap-2">
-            <button onClick={() => setPhase({ kind: 'idle' })} className="px-4 py-2 rounded-xl text-sm font-semibold text-gray-600 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-white/10">
+          <div className="flex gap-2">
+            <button onClick={() => setPhase({ kind: 'idle' })} className={`${BTN_SECONDARY} flex-1`}>
               Later
             </button>
-            <button onClick={() => void start(phase.rel)} className="px-4 py-2 rounded-xl text-sm font-semibold bg-blue-600 text-white active:scale-95 transition">
+            <button onClick={() => void start(phase.rel)} className={`${BTN_PRIMARY} flex-1`}>
               Update
             </button>
           </div>
@@ -116,7 +113,7 @@ export const UpdatePrompt: React.FC<{ enabled: boolean; autoOta?: boolean }> = (
 
   // Downloading / ready / failed: a small card in a corner; the app stays usable.
   return (
-    <div className="fixed z-[900] right-3 bottom-3 w-72 max-w-[calc(100vw-1.5rem)] bg-white dark:bg-ui-raised rounded-2xl shadow-2xl ring-1 ring-black/5 dark:ring-white/10 p-3 text-sm" style={{ marginBottom: 'var(--sa-bottom)' }}>
+    <div className="fixed z-[900] right-3 bottom-3 w-72 max-w-[calc(100vw-1.5rem)] glass-panel rounded-[24px] p-4 text-[15px]" style={{ marginBottom: 'var(--sa-bottom)' }}>
       <div className="flex items-start gap-2">
         {phase.kind === 'error' ? <AlertCircle className="w-4 h-4 mt-0.5 text-red-500 flex-shrink-0" /> : phase.kind === 'downloading' ? <Loader2 className="w-4 h-4 mt-0.5 animate-spin text-blue-600 flex-shrink-0" /> : <Download className="w-4 h-4 mt-0.5 text-blue-600 flex-shrink-0" />}
         <div className="flex-1 min-w-0">
@@ -141,22 +138,18 @@ export const UpdatePrompt: React.FC<{ enabled: boolean; autoOta?: boolean }> = (
           {phase.kind === 'ready' && phase.note && <div className="text-xs text-gray-500 dark:text-gray-400 mt-1">{phase.note}</div>}
           {phase.kind === 'error' && <div className="text-xs text-gray-500 dark:text-gray-400 mt-1 break-words">{phase.message}</div>}
           {phase.kind === 'ready' && (
-            <button onClick={() => void install(phase.rel, phase.path)} className="mt-2 px-3 py-1.5 rounded-lg text-xs font-semibold bg-blue-600 text-white">
+            <button onClick={() => void install(phase.rel, phase.path)} className={`${BTN_PRIMARY} mt-3`}>
               {phase.rel.mode === 'ota' ? 'Restart' : ios ? 'Open' : 'Install'}
             </button>
           )}
         </div>
         {phase.kind !== 'downloading' && (
-          <button
+          <CloseButton
             onClick={() => {
               setPhase({ kind: 'idle' });
               void cleanupUpdates();
             }}
-            className="p-1 text-gray-400 hover:text-gray-600 rounded-lg"
-            title="Close"
-          >
-            <X className="w-4 h-4" />
-          </button>
+          />
         )}
       </div>
     </div>

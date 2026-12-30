@@ -30,6 +30,17 @@ export class GestureBus {
   /** Pointer type of the stroke in progress ('pen': fingers touching the glass meanwhile are a palm). */
   inkingWith = '';
   private cancelHandlers = new Set<() => void>();
+  private tapHandlers = new Set<(clientX: number, clientY: number) => void>();
+
+  /** Told where one finger tapped the note, before the canvas hears that it lifted. */
+  onTap(fn: (clientX: number, clientY: number) => void): () => void {
+    this.tapHandlers.add(fn);
+    return () => this.tapHandlers.delete(fn);
+  }
+
+  tapped(clientX: number, clientY: number): void {
+    this.tapHandlers.forEach((fn) => fn(clientX, clientY));
+  }
   private dragCancelHandlers = new Set<() => void>();
 
   onCancel(fn: () => void): () => void {

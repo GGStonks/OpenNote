@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Eye, EyeOff, Lock, X } from 'lucide-react';
+import { Eye, EyeOff } from 'lucide-react';
+import { BTN_DESTRUCTIVE, BTN_PRIMARY, BTN_SECONDARY } from './look';
 
 export interface DialogOptions {
   kind: 'alert' | 'confirm' | 'prompt';
@@ -145,38 +146,28 @@ export const DialogContainer: React.FC = () => {
     }
   };
 
+  const field = 'w-full h-12 px-4 rounded-[14px] bg-[rgba(118,118,128,0.12)] dark:bg-[rgba(118,118,128,0.24)] text-[17px] placeholder:text-gray-500 dark:placeholder:text-gray-400 focus:outline-none focus:ring-2 focus:ring-blue-500 select-text';
   return (
     <div
       data-viewport-hole
-      className="fixed inset-0 z-[10000] bg-black/40 backdrop-blur-sm flex items-center justify-center p-4 select-none"
+      className="fixed inset-0 z-[10000] bg-black/40 flex items-center justify-center p-4 select-none"
       onClick={() => dialog.close()}
       data-no-pan
     >
       <div
-        className="glass-pill rounded-3xl w-full max-w-sm p-6 pop-enter flex flex-col gap-4 text-gray-900 dark:text-gray-100 shadow-2xl"
+        role={active.kind === 'prompt' ? 'dialog' : 'alertdialog'}
+        aria-modal="true"
+        aria-label={active.title ?? active.message}
+        className="glass-panel rounded-[34px] w-full max-w-[340px] p-4 pop-enter flex flex-col gap-4 text-gray-900 dark:text-gray-100"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="flex items-start justify-between gap-2">
-          {active.title && (
-            <h3 className="font-semibold text-base sm:text-lg tracking-tight leading-snug flex items-center gap-2">
-              {active.password && <Lock className="w-5 h-5 text-blue-500 flex-shrink-0" strokeWidth={1.75} />}
-              {active.title}
-            </h3>
-          )}
-          <button
-            onClick={() => dialog.close()}
-            className="p-1 text-gray-400 hover:text-gray-600 dark:hover:text-gray-200 rounded-full transition ml-auto"
-          >
-            <X className="w-5 h-5" strokeWidth={1.75} />
-          </button>
+        <div className="px-2 pt-2">
+          {active.title && <h3 className="font-semibold text-[17px] leading-snug mb-1.5">{active.title}</h3>}
+          <p className="text-[15px] text-gray-600 dark:text-gray-300 leading-snug whitespace-pre-wrap break-words">{active.message}</p>
         </div>
 
-        <p className="text-sm text-gray-600 dark:text-gray-300 leading-relaxed whitespace-pre-wrap">
-          {active.message}
-        </p>
-
         {active.kind === 'prompt' && (
-          <form onSubmit={handleSubmit} className="flex flex-col gap-3">
+          <form onSubmit={handleSubmit} className="flex flex-col gap-4">
             <div className="relative">
               <input
                 ref={inputRef}
@@ -184,30 +175,25 @@ export const DialogContainer: React.FC = () => {
                 value={inputVal}
                 onChange={(e) => setInputVal(e.target.value)}
                 placeholder={active.placeholder}
-                className="w-full px-3.5 py-2.5 rounded-xl border border-gray-300 dark:border-gray-700 bg-white dark:bg-ui-raised text-gray-900 dark:text-gray-100 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500/40 focus:border-blue-500 select-text pr-10"
+                aria-label={active.title ?? active.message}
+                className={`${field} ${active.password ? 'pr-12' : ''}`}
               />
               {active.password && (
                 <button
                   type="button"
                   onClick={() => setShowPassword(!showPassword)}
-                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-600 dark:hover:text-gray-200"
+                  aria-label={showPassword ? 'Hide password' : 'Show password'}
+                  className="absolute right-0.5 top-0.5 w-11 h-11 flex items-center justify-center text-gray-500 dark:text-gray-400"
                 >
-                  {showPassword ? <EyeOff className="w-4 h-4" strokeWidth={1.75} /> : <Eye className="w-4 h-4" strokeWidth={1.75} />}
+                  {showPassword ? <EyeOff className="w-5 h-5" strokeWidth={1.75} /> : <Eye className="w-5 h-5" strokeWidth={1.75} />}
                 </button>
               )}
             </div>
-            <div className="flex items-center justify-end gap-2 mt-2">
-              <button
-                type="button"
-                onClick={() => dialog.close()}
-                className="px-4 py-2 rounded-xl text-sm font-semibold text-gray-600 dark:text-gray-300 hover:bg-black/5 dark:hover:bg-white/10 active:scale-95 transition"
-              >
+            <div className="flex gap-2">
+              <button type="button" onClick={() => dialog.close()} className={`${BTN_SECONDARY} flex-1`}>
                 {active.cancelText ?? 'Cancel'}
               </button>
-              <button
-                type="submit"
-                className="px-4 py-2 rounded-xl text-sm font-semibold text-white bg-blue-600 hover:bg-blue-700 active:scale-95 shadow-md shadow-blue-600/25 transition"
-              >
+              <button type="submit" className={`${BTN_PRIMARY} flex-1`}>
                 {active.confirmText ?? 'OK'}
               </button>
             </div>
@@ -215,41 +201,20 @@ export const DialogContainer: React.FC = () => {
         )}
 
         {active.kind === 'confirm' && (
-          <div className="flex items-center justify-end gap-2 mt-2">
-            <button
-              onClick={() => {
-                active.resolve(false);
-              }}
-              className="px-4 py-2 rounded-xl text-sm font-semibold text-gray-600 dark:text-gray-300 hover:bg-black/5 dark:hover:bg-white/10 active:scale-95 transition"
-            >
+          <div className="flex gap-2">
+            <button onClick={() => active.resolve(false)} className={`${BTN_SECONDARY} flex-1`}>
               {active.cancelText ?? 'Cancel'}
             </button>
-            <button
-              onClick={() => {
-                active.resolve(true);
-              }}
-              className={`px-4 py-2 rounded-xl text-sm font-semibold text-white active:scale-95 transition shadow-md ${
-                active.destructive
-                  ? 'bg-red-600 hover:bg-red-700 shadow-red-600/25'
-                  : 'bg-blue-600 hover:bg-blue-700 shadow-blue-600/25'
-              }`}
-            >
+            <button onClick={() => active.resolve(true)} className={`${active.destructive ? BTN_DESTRUCTIVE : BTN_PRIMARY} flex-1`}>
               {active.confirmText ?? 'Confirm'}
             </button>
           </div>
         )}
 
         {active.kind === 'alert' && (
-          <div className="flex items-center justify-end gap-2 mt-2">
-            <button
-              onClick={() => {
-                active.resolve(undefined);
-              }}
-              className="px-5 py-2 rounded-xl text-sm font-semibold text-white bg-blue-600 hover:bg-blue-700 active:scale-95 shadow-md shadow-blue-600/25 transition"
-            >
-              {active.confirmText ?? 'OK'}
-            </button>
-          </div>
+          <button onClick={() => active.resolve(undefined)} className={BTN_PRIMARY}>
+            {active.confirmText ?? 'OK'}
+          </button>
         )}
       </div>
     </div>

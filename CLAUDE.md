@@ -53,7 +53,10 @@ switch and the "Rust check" that compared both); TypeScript computes them only w
 is missing (the browser) or a call fails. Each preparation is `rust-geometry` in the crash report. `npm run bench:ui -- --only rustcore` (alone:
 a stand-in iOS shell answering with the real library, binary; `BENCH_RUST_VIA=base64` the fallback), `crates/native/tests/jni/run.sh` (the JNI
 entry point from a JVM). On 2026-11-12 the headless emulator (`on20x9`, swiftshader or guest GPU)
-crashed as this build started (qemu itself, exit 139): the Android side is checked from the JVM.
+crashed as this build started (qemu itself, exit 139): the Android side is checked from the JVM. On
+2026-12-30 it ran the app and its native canvas (`-no-window -gpu swiftshader_indirect
+-no-snapshot-save`): touches with `input touchscreen|stylus swipe`; its first use of the live canvas
+stalls the UI thread ~1.5 s (shader compilation in software), which no device does.
 
 ## Native live ink
 
@@ -711,6 +714,13 @@ show the iPad's compositing cost).
   `--only inkcolors` (handwriting simulated from the layout with drifted spacing).
 - The selection frame is an SVG rectangle of constant screen width with the handles on its edge (a CSS
   border scaled with the zoom was thick and pixel-snapped in page space, the handles off its middle).
+- The look is shared: `src/components/look.ts` (scrim, sheet, grouped rows, the three buttons,
+  chosen tiles), `Segmented.tsx`, `Switch.tsx`, `CloseButton.tsx`, theme.ts and tailwind.config.js.
+  New panels are built from these. Darkened white paper is used only for notes whose ink reads on it
+  (CanvasPage `readsOnDark`: near-black ink was invisible). `--only look --shots <dir> [--dark]
+  [--device tablet|phone]` photographs every screen.
+- `BENCH_ROOT=<worktree>` serves another checkout's `dist` and library with this bench: the
+  baseline (a release's worktree) and the change measured alike.
 - `--only tapshots [--steps 0,4,7]`: a held selection (GPU ink) against the page's ink at several zooms;
   each GPU drag / pinch logs `gl-geometry` (canvas, buffer, scale) to the crash report.
 - Android's web view gives the scroll view real 8 px scrollbars (the styled `::-webkit-scrollbar` in
@@ -764,6 +774,15 @@ show the iPad's compositing cost).
   page's route): the shells' drawing is still to be seen on the devices.
 - After a zoom the content is placed exactly: positions from getBoundingClientRect, and the scroll
   rounding absorbed by a sub-pixel CSS `translate` on the content (only under 1 px).
+- The hold is counted in `HOLD_TICK_MS` steps, a stuck page's time left out: moves waiting behind a
+  slow moment made a fast erase look like a pen held still, and it was snapped to a line.
+- The page's eraser sweeps between samples (`eraseTo`), as Rust's eraser.rs does: a fast eraser's,
+  or a slow device's, samples lie further apart than it is wide. Rust answers such a gesture
+  stroke by stroke, trying only the places near each (document_service `erase_one`): trying every
+  place on every stroke took 887 ms, over `HISTORY_WAIT_MS`; now 21.
+- Android phones without a stylus: `stylusOnly` is off until a pen is first seen (settings.ts
+  `penUsed`, localStorage `opennote_finger_ink`: 'auto', or 'set' once chosen), then on. With it on
+  from the start a finger could neither write, erase nor select there.
 - Hold to snap: the pen must be held still `PEN_HOLD_MS` (1 s; the Draw tool `SHAPE_HOLD_MS`, 0.45 s)
   and its snapped shape keeps the handwriting's median drawn width (`snapWidth`): resting the pen
   half a second at the end of a fraction bar snapped it to a thinner line that jumped. `--only penhold`.
@@ -855,28 +874,40 @@ show the iPad's compositing cost).
   drawn as one SVG path. 3.0.1 sent `127.0.0.1` with a decorative pattern that was no QR code.
   The browser's request is read before the viewer page is sent (crates/remote `server.rs`): it
   was only peeked, and a socket closed with bytes unread sends a reset ("The connection was
-  reset" in Firefox, 3.0.1-3.0.5). The viewer (`viewer.html`) draws what the canvas holds: on
-  connect and then every `CAST_SYNC` when it changed, a snapshot of the placements meeting the
-  device's screen and half a screen around it (paper with its pattern, ink capsules, fills,
-  pictures by key; `canvas::cast`, `canvas_service::cast_document`), placed with the canvas's
-  own surface transform (camera packets, sent when it moves), filling the window's width or the
-  device's whole screen (the HUD's button). Pictures (PDF pages, text, formulas, images) go by key:
+  reset" in Firefox, 3.0.1-3.0.5). The viewer (`viewer.html`) draws what the canvas holds: the
+  placements meeting the device's screen and half a screen around it (paper with its pattern, ink
+  capsules, fills, pictures by key; `canvas::cast`, `canvas_service::cast_note`), placed with the
+  canvas's own surface transform (camera packets, sent when it moves), filling the window's width (it
+  follows the pen where the window is shorter than the device's screen) or the device's whole screen
+  (the HUD's button). Each viewer's connection keeps the pages it was sent and gets only the bytes
+  that changed, in pieces (crates/remote `note.rs`, compared every `NOTE_EVERY`): a stroke is 20 KB,
+  where the whole view again was 514 KB until 3.2.4. Pictures (PDF pages, text, formulas, images) go by key:
   the viewer fetches `/pic/<key>` with the PIN (`Library::for_viewer`). Until 3.2.2 they were left
   out, a cast stopped and started again at the same place never sent its camera (a blank PC:
   LAST_CAMERA kept the old one), the live stroke was near black whatever the pen, and a locked device
   ended it: now the camera is seeded at `mirror_start`, the live stroke carries its colour and width,
-  the PIN is one per app run, the device stays awake while casting (`keepAwake`), `mirrorWake`
+  the PIN is one per app run (6 digits from the system's randomness; an address with `WRONG_PINS`
+  wrong ones is refused for `REFUSED_FOR`), the device stays awake while casting (`keepAwake`), `mirrorWake`
   listens again when the app returns, and the viewer reconnects. `--native --only nativepdf` and
-  `nativeblocks` compare the cast with the canvas, twice with a stop between (`castMatches`). Clean presentation (the cast popover) hides the
+  `nativeblocks` compare the cast with the canvas, twice with a stop between (`castMatches`).
+  Ink being written is cast as the device draws it, not as raw pen samples: the shells' Rust line
+  (`LiveHandle`), and for all else (highlighter, Smart pen, finger, lasso) the very messages
+  `NativeInk` sends the shells (`NativeInk.cast` → rustCore `mirrorInk` → `mirror_ink`). A new kind of
+  live drawing goes through `NativeInk` and is then cast too. A lifted line stays on the PC until
+  the note sent holds its stroke (`StrokeEnd` waits for it): cleared at the lift, every stroke
+  vanished for ~105 ms until 3.2.4. `Alive` every 2 s lets the viewer tell a dead connection from a
+  quiet one. `--native --only castlive [--shots <dir>]` (~1 min: no frame without the stroke after a
+  lift, KB a stroke, the other tools live, erase and undo, a page grown piece by piece the same as
+  drawn whole, wrong PIN, ended cast). Clean presentation (the cast popover) hides the
   viewer's HUD only (`CAMERA_FLAG_CLEAN` on camera packets, `mirrorClean`); the device keeps its
   UI (3.0.9 hid the tablet's zoom pill instead). The viewer plays the camera back `PLAYOUT_MS` late,
   interpolated by the device's timestamps (Wi-Fi delivers in bursts), and shows each page from a
   bitmap drawn a slice at a time (`SLICE` capsules, ~5 ms a frame, the old bitmap up until then;
-  exact again once the camera rests; pages unchanged in a new snapshot keep theirs, by a hash of
-  their bytes). 3.0.6 drew every capsule as vectors per packet (a few fps on a large window); a
+  exact again once the camera rests; ink added to a page is painted onto its bitmap). 3.0.6 drew every capsule as vectors per packet (a few fps on a large window); a
   worker's OffscreenCanvas took seconds a page (no GPU there). `--native --only nativecanvas`
   opens the cast in a browser: paper and ink shown, a stroke written while casting reaching it,
   and a 1920x1080 viewer's frames while the camera moves at 120 Hz (60 fps, gaps <= 17 ms).
+  Its "unlimited" check on the GPU asks 144 fps, which this PC's browser does not always offer.
 - Launch screens follow the UI theme: the app sends it at start and on change (`setLaunchTheme`,
   platform.ts) to `OpenNoteLaunchPlugin` (Android: SharedPreferences, `setSplashScreenTheme` with
   the `Launch.<Theme>` styles from Android 13, the app's night mode on Android 12, window and WebView
@@ -1003,6 +1034,16 @@ show the iPad's compositing cost).
   live whole each frame (SmoothLiveStroke `paintDashes`; the shells get them as a drawing, `d`
   messages: no lead). Precision-eraser pieces carry their place in the pattern (`dashOffset`).
   `--only svgcompare` / `glcompare` include pen dashes and dots.
+- Shapes are picked up by a tap, whatever the tool (CanvasPage `tapShape`): the Draw tool's own tap
+  (it would have drawn nothing), or one finger's (`GestureBus.onTap`, from useViewport: no palm, no
+  finger stopping a glide, none within `PALM_AFTER_PEN_MS` of the pen). With "Finger ink" on, a
+  finger's tap on a shape's line takes the tap from the pen's dot. A line, an arrow, a point, a
+  circle and an ellipse then show their own handles alone, without the selection's frame
+  (`handlesOnly`): a line its two ends; a circle its centre (moves it) and four points, each making
+  it larger or smaller, always a circle; an ellipse both ends of each axis. A closed curve's
+  closing point is the filled handle (`closesAt`). shapeEdit.ts and crates/shapes edit.rs change
+  together (`bench:rustref -- bench/rust-ref/selection.json --module selection`, `cargo test -p
+  shapes`). `--only shapetap [--shots <dir>]`; `doccheck` handles applied.
 - Selected alone, a handwritten stroke (pen, highlighter, open) has a handle at each end of its
   drawn line (shapeEdit.ts role 'end'): dragging one moves that end, the stroke turned and scaled
   about the other end (its width kept), snapping to other shapes as shape handles do. `--only

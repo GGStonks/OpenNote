@@ -22,12 +22,14 @@
 import { execFileSync, spawn } from 'node:child_process';
 import { readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
+import { createServer as createHttpServer } from 'node:http';
 import { createServer } from 'node:net';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
+/** BENCH_ROOT: another checkout (built) measured with this bench, to compare a change with a release. */
+const ROOT = process.env.BENCH_ROOT ?? join(dirname(fileURLToPath(import.meta.url)), '..');
 const arg = (name, def) => {
   const i = process.argv.indexOf(`--${name}`);
   return i > 0 ? process.argv[i + 1] : def;
@@ -185,7 +187,9 @@ if (process.env.BENCH_VECTOR === 'off') await page.addInitScript(() => localStor
 if (process.env.BENCH_NO_GL) await page.addInitScript(() => localStorage.setItem('opennote_gl', 'off'));
 const url = `http://localhost:${PORT}/`;
 await page.goto(url);
-await page.evaluate(async (note) => {
+/** Puts the note in the app's storage; `packed`: its strokes as the app itself stores them (db.ts). */
+const seed = (packed = false) => page.evaluate(async ([note, packed]) => {
+  if (packed) for (const p of note.pages) p.strokes = p.strokes.map(({ points, ...s }) => ({ ...s, pts: new Float64Array(points.flatMap((q) => [q.x, q.y, q.pressure, q.t ?? NaN, q.alt ?? NaN, q.az ?? NaN])) }));
   const db = await new Promise((res, rej) => {
     const r = indexedDB.open('OpenNote_Database');
     r.onsuccess = () => res(r.result);
@@ -198,7 +202,8 @@ await page.evaluate(async (note) => {
     tx.onerror = () => rej(tx.error);
   });
   db.close();
-}, seedNote());
+}, [seedNote(), packed]);
+await seed();
 await page.reload();
 await page.getByText('Bench note').first().click();
 await page.waitForTimeout(2500);
@@ -241,6 +246,17 @@ async function profiled(label, run) {
   const total = [...self.values()].reduce((a, b) => a + b, 0);
   console.log(`  ${label} profile (self ms, of ${total.toFixed(0)}):`);
   [...self.entries()].sort((a, b) => b[1] - a[1]).slice(0, 18).forEach(([k, v]) => console.log(`    ${v.toFixed(0).padStart(7)}  ${k}`));
+  // --callers <name>: the stacks a function's time came from.
+  if (arg('callers')) {
+    const parent = new Map(profile.nodes.flatMap((n) => (n.children ?? []).map((c) => [c, n.id]))), stacks = new Map();
+    profile.samples.forEach((id, i) => {
+      const names = [];
+      for (let k = id; k !== undefined; k = parent.get(k)) names.push(byId.get(k).callFrame.functionName || '(anon)');
+      const at = names.lastIndexOf(arg('callers'));
+      if (at >= 0) { const key = names.slice(at, at + 9).join(' < '); stacks.set(key, (stacks.get(key) ?? 0) + (dt[i] ?? 0) / 1000); }
+    });
+    [...stacks].sort((a, b) => b[1] - a[1]).slice(0, 5).forEach(([k, v]) => console.log(`    ${v.toFixed(0).padStart(7)}  ${k}`));
+  }
   return out;
 }
 async function traced(label, run) {
@@ -611,6 +627,105 @@ if (ONLY.has('longpinch') && arg('shots')) {
   await page.screenshot({ path: join(arg('shots'), 'longpinch-after.png') });
   const log = await page.evaluate(() => JSON.parse(localStorage.getItem('opennote_crashlog_v1') || '{}').current?.crumbs.filter((c) => c.kind === 'pinch').slice(-1)[0]);
   console.log(`longpinch zoom ${await page.evaluate(() => document.body.innerText.match(/(\d+)%/)?.[1])}%  ${JSON.stringify(log)}`);
+}
+// --only look --shots <dir> [--dark] [--device tablet|phone]: the app's main screens on a tablet and on a phone, for reviewing
+// how they look: the library (folders, tags, notes), a note, each menu and popover, settings, dialogs.
+if (ONLY.has('look') && arg('shots')) {
+  page.setDefaultTimeout(5000);
+  const theme = process.argv.includes('--dark') ? 'dark' : 'light';
+  await page.evaluate(async ([note, theme]) => {
+    const st = JSON.parse(localStorage.getItem('opennote_settings_v2') || '{}');
+    localStorage.setItem('opennote_settings_v2', JSON.stringify({ ...st, theme }));
+    const db = await new Promise((res, rej) => { const r = indexedDB.open('OpenNote_Database'); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
+    const stores = ['notes', 'folders', 'tags'].filter((x) => db.objectStoreNames.contains(x));
+    await new Promise((res, rej) => {
+      const tx = db.transaction(stores, 'readwrite');
+      const names = ['Linear algebra', 'Thermodynamics, lecture 4', 'Signals and systems', 'Meeting with the lab', 'Reading list', 'Fluid mechanics'];
+      const { pages: [first, ...rest] } = note;
+      names.forEach((title, i) => tx.objectStore('notes').put({ ...note, pages: [{ ...first, strokes: first.strokes.slice(i * 40) }, ...rest], id: `doc_look_${i}`, title, updatedAt: note.updatedAt - i * 9e7, createdAt: note.createdAt - i * 9e7, ...(i % 3 === 1 ? { folderId: 'fold_0' } : {}), tagIds: i % 2 ? ['tag_0'] : ['tag_0', 'tag_1'] }));
+      if (stores.includes('folders')) ['University', 'Work', 'Personal'].forEach((name, i) => tx.objectStore('folders').put({ id: `fold_${i}`, name, createdAt: note.createdAt }));
+      if (stores.includes('tags')) [['exam', '#ef4444'], ['project', '#3b82f6']].forEach(([name, color], i) => tx.objectStore('tags').put({ id: `tag_${i}`, name, color }));
+      tx.oncomplete = res;
+      tx.onerror = () => rej(tx.error);
+    });
+    db.close();
+  }, [seedNote(), theme]);
+  await cdp.send('Emulation.setCPUThrottlingRate', { rate: 1 });
+  for (const [kind, width, height] of [['tablet', 1024, 1366], ['phone', 390, 844]].filter(([k]) => !arg('device') || arg('device') === k)) {
+    await page.setViewportSize({ width, height });
+    await page.reload();
+    await sleep(2500);
+    const shot = (name) => page.screenshot({ path: join(arg('shots'), `look-${kind}-${theme}-${name}.png`) });
+    const tap = async (title) => { const b = page.locator(`button[title^="${title}"]`).first(); if (!(await b.isVisible().catch(() => false))) return false; await b.click(); await sleep(350); return true; };
+    // Closed as the device's back closes it, down to what was open before.
+    const depth = () => page.evaluate(() => window.OpenNoteBackDepth());
+    const back = async (to) => { for (let i = 0; i < 4 && (await depth()) > to; i++) { await page.evaluate(() => window.OpenNoteBack()); await sleep(300); } };
+    const open = async (name, ...titles) => {
+      const was = await depth();
+      for (const t of titles) if (!(await tap(t))) return console.log(`look     ${kind} ${name}: no ${t}`);
+      await shot(name);
+      await back(was);
+    };
+    await shot('library');
+    await open('library-sort', 'Sort and filter');
+    await open('settings', 'Settings');
+    await page.reload();
+    await sleep(1500);
+    await page.getByText('Linear algebra').first().click();
+    await sleep(2500);
+    // The pages panel's state is remembered: closed, or on a phone it lies over the dock.
+    const closePages = async () => { const b = page.locator('aside button[title="Close"]:visible').first(); if (await b.count()) { await b.click(); await sleep(300); } };
+    const dock = async (name, title) => {
+      const b = page.locator(`[data-tool-dock] button[title^="${title}"]`).first();
+      const was = await depth();
+      for (let i = 0; i < 2; i++) { await b.click(); await sleep(350); }
+      await shot(name);
+      await back(was);
+    };
+    await closePages();
+    await shot('note');
+    await dock('pen', 'Pen');
+    await dock('smart', 'Smart pen');
+    await dock('highlighter', 'Highlighter');
+    await dock('eraser', 'Eraser');
+    await open('dock-more', 'More tools and toolbar options');
+    await open('menu', 'More actions');
+    const base = await depth();
+    await tap('More actions');
+    await page.getByText('Export…', { exact: true }).first().click();
+    await sleep(400);
+    await shot('export');
+    await back(base);
+    await closePages();
+    const text = page.locator('[data-tool-dock] button[title^="Text"]').first();
+    if (await text.count()) {
+      await text.click();
+      await mouse('mousePressed', width / 2, height / 2);
+      await mouse('mouseReleased', width / 2, height / 2, 0);
+      await sleep(400);
+      await page.keyboard.type('A line of text');
+      await shot('text');
+      await page.evaluate(() => document.activeElement?.blur());
+      await sleep(300);
+      await back(base);
+    }
+    if (kind === 'tablet') await open('cast', 'Cast to PC');
+    await page.keyboard.press('Control+k');
+    await sleep(350);
+    await shot('commands');
+    await back(base);
+    if (!(await page.locator('aside button[title="Close"]:visible').count())) {
+      const pages = page.locator('button[title^="Pages"]:visible, [data-page-pill]:visible').first();
+      if (await pages.count()) await pages.click();
+      await sleep(500);
+    }
+    await shot('pages');
+    await page.locator('aside canvas').first().click({ force: true });
+    await sleep(400);
+    if ((await page.locator('button[title^="Paper of selected pages"]').count()) && (await page.locator('button[title^="Paper of selected pages"]').isEnabled())) await tap('Paper of selected pages');
+    await shot('pages-paper');
+    await closePages();
+  }
 }
 // --only uishots --shots <dir>: the draw tool's options with the custom colour open (no sideways
 // scrolling), the highlighter's, a new text box (handles, format bar, typeface list), the export
@@ -1369,7 +1484,7 @@ if (ONLY.has('pdfexport') && arg('shots')) {
   const t0 = Date.now();
   const exportBtn = page.locator('button[title="Export"]').first();
   if (await exportBtn.isVisible()) await exportBtn.click();
-  else { await page.locator('button[title="More actions"]').first().click(); await sleep(300); await page.locator('[data-ui-panel] button', { hasText: 'Export Note' }).first().click(); }
+  else { await page.locator('button[title="More actions"]').first().click(); await sleep(300); await page.locator('[data-ui-panel] button', { hasText: 'Export…' }).first().click(); }
   await sleep(600);
   if (process.env.BENCH_EXPORT === 'printpdf') await page.getByText('Print…', { exact: true }).first().click();
   else await page.getByText('PDF', { exact: true }).first().click();
@@ -2901,6 +3016,173 @@ if (ONLY.has('nativeedit')) {
   shell.stdin.end();
 }
 
+// --native --only nativecost [--cpu 8] [--profile] [--part pen,...]: what each thing a user does in an
+// open note costs the page's main thread in the apps (the stand-in shell with the real library: its
+// canvas, camera and live pen line), on a slow device. For each: the main thread's time, the part of
+// it that is script, and the longest frame gap. Opening, a pen writing (recorded strokes at their
+// real pace, 240 Hz samples), its lifts, a highlighter, a lasso round a block, dragging it, undo and
+// redo, a scroll through the note, a pinch, and a second at rest.
+if (ONLY.has('nativecost')) {
+  buildShell();
+  const vp = page.viewportSize(), dpr = Number(arg('dpr', 2));
+  const shell = spawn(join(ROOT, 'target/release/opennote_native_cli'), ['--serve', String(vp.width * dpr), String(vp.height * dpr), '--tick', '60'], { stdio: ['pipe', 'pipe', 'inherit'] });
+  let buf = Buffer.alloc(0);
+  const waiting = [];
+  shell.stdout.on('data', (d) => {
+    buf = Buffer.concat([buf, d]);
+    while (buf.length >= 4 && buf.length >= 4 + buf.readUInt32LE(0)) {
+      const n = buf.readUInt32LE(0);
+      waiting.shift()(buf.subarray(4, 4 + n));
+      buf = buf.subarray(4 + n);
+    }
+  });
+  const calls = new Map();
+  const rust = (method, req) => new Promise((res) => {
+    const c = calls.get(method) ?? [0, 0];
+    calls.set(method, [c[0] + 1, c[1] + req.length]);
+    waiting.push(res);
+    const m = Buffer.from(method), a = Buffer.alloc(4), b = Buffer.alloc(4);
+    a.writeUInt32LE(m.length);
+    b.writeUInt32LE(req.length);
+    shell.stdin.write(Buffer.concat([a, m, b, req]));
+  });
+  const framed = (obj) => { const m = Buffer.from(JSON.stringify(obj)), h = Buffer.alloc(4); h.writeUInt32LE(m.length); return Buffer.concat([h, m]); };
+  const call = async (method, obj = {}) => { const r = await rust(method, framed(obj)); return JSON.parse(r.subarray(4, 4 + r.readUInt32LE(0)).toString()); };
+  // The app and its library from one real server, and bodies sent as blobs: what Playwright sees of
+  // a request's bytes costs the page's main thread, seconds for a whole note (21 MB: 36 ms without).
+  const front = createHttpServer(async (req, res) => {
+    const body = [];
+    for await (const d of req) body.push(d);
+    if (req.url.includes('/__rust/')) {
+      res.writeHead(200, { 'content-type': 'application/octet-stream' });
+      return void res.end(await rust(req.url.split('/__rust/')[1], Buffer.concat(body)));
+    }
+    const r = await fetch(`http://localhost:${PORT}${req.url}`);
+    res.writeHead(r.status, { 'content-type': r.headers.get('content-type') ?? 'application/octet-stream' });
+    res.end(Buffer.from(await r.arrayBuffer()));
+  });
+  await new Promise((done) => { front.listen(0, 'localhost', done); });
+  await page.goto(`http://localhost:${front.address().port}/`);
+  await page.waitForTimeout(1000);
+  await seed(true);
+  // The shell's side of `r`: a live session of this touch's samples from then on.
+  let touch = [], live = null;
+  await page.exposeFunction('__shellInk', (m) => {
+    const f = m.split(',');
+    live = { penStyle: f[24], width: Number(f[25]) };
+    void rust('liveShell', framed({ op: 'new', params: [...f.slice(11, 24), ...f.slice(1, 5)].map(Number), samples: touch }));
+  });
+  await page.addInitScript(() => {
+    window.OpenNoteNative = { platform: 'ios', version: 'bench', nativeCanvas: true, nativeViewport: true };
+    window.webkit = { messageHandlers: { opennote: { postMessage: async (m) => (m.cmd === 'pendingFiles' ? { files: [] } : {}) } } };
+    window.OpenNoteInk.rustInk = true;
+    const send = window.fetch;
+    window.fetch = (u, o) => send(u, o?.body && String(u).includes('/__rust/') ? { ...o, body: new Blob([o.body]) } : o);
+    window.OpenNoteInk.post = (m) => { if (m[0] === 'r') void window.__shellInk(m); };
+  });
+  await cdp.send('Performance.enable');
+  const metrics = async () => Object.fromEntries((await cdp.send('Performance.getMetrics')).metrics.map((m) => [m.name, m.value]));
+  const cost = async (label, run, per = 1) => {
+    if (arg('part') && !arg('part').split(',').includes(label.split(' ')[0])) return void await run();
+    await page.evaluate(() => { const g = (window.__gaps = []); let last = performance.now(); const f = (t) => { g.push(t - last); last = t; if (window.__gaps === g) requestAnimationFrame(f); }; requestAnimationFrame(f); });
+    calls.clear();
+    const m0 = await metrics(), t0 = Date.now();
+    await traced(label, () => profiled(label, run));
+    const m1 = await metrics(), wall = Date.now() - t0;
+    const gaps = await page.evaluate(() => { const g = window.__gaps.slice(1); window.__gaps = null; return g.sort((a, b) => a - b); });
+    const ms = (k) => ((m1[k] - m0[k]) * 1000) / per;
+    const sent = [...calls].filter(([k]) => k !== 'viewportPoll' && k !== 'canvasStats').sort((a, b) => b[1][1] - a[1][1]).slice(0, 5).map(([k, [n, b]]) => `${k} ${n}x ${(b / 1024).toFixed(0)}K`).join(', ');
+    console.log(`nativecost ${label.padEnd(12)} main ${ms('TaskDuration').toFixed(0).padStart(5)} ms${per > 1 ? ' each' : ` of ${wall}`} (script ${ms('ScriptDuration').toFixed(0)}, style ${ms('RecalcStyleDuration').toFixed(0)}, layout ${ms('LayoutDuration').toFixed(0)}), frames p95 ${(gaps[Math.floor(gaps.length * 0.95)] ?? 0).toFixed(0)} max ${(gaps.at(-1) ?? 0).toFixed(0)} ms; ${sent}`);
+  };
+  await cdp.send('Emulation.setCPUThrottlingRate', { rate: 1 });
+  await page.reload();
+  await page.evaluate(() => { localStorage.removeItem('opennote_note_views_v1'); localStorage.removeItem('opennote_tools_v2'); });
+  await page.reload();
+  await page.getByText('Bench note').first().waitFor();
+  await sleep(1500);
+  await cdp.send('Emulation.setCPUThrottlingRate', { rate: CPU });
+  // From the tap to the canvas drawing the note's ink, as the shell's own thread sees it.
+  let inkAt = 0;
+  await cost('open', async () => {
+    const t0 = Date.now();
+    await page.getByText('Bench note').first().click();
+    while (Date.now() - t0 < 6000) {
+      if (!inkAt && (await call('canvasStats')).capsules > 0) inkAt = Date.now() - t0;
+      await sleep(10);
+    }
+  });
+  await cdp.send('HeapProfiler.collectGarbage');
+  console.log(`nativecost open: ink in the canvas after ${inkAt} ms; the page's memory ${((await metrics()).JSHeapUsedSize / 1048576).toFixed(0)} MB of objects`);
+  await page.evaluate((c) => window.__opennoteCamera(c), await call('viewportCamera', { keep: true }));
+  // The shell's pushes of the camera, as the apps'.
+  let pumping = true;
+  const pump = (async () => { while (pumping) { const c = await call('viewportPoll'); if (c) await page.evaluate((r) => window.__opennoteCamera(r), c); await sleep(16); } })();
+  await sleep(1000);
+  await cost('rest', () => sleep(1000));
+  // One stroke through `pts` ([ms, x, y, force]): the shell's samples, a web event a frame.
+  const stroke = async (pts) => {
+    const t0 = await page.evaluate(() => performance.now()), wall = Date.now(), end = pts.at(-1);
+    const flat = (l) => l.flatMap(([ms, x, y, f]) => [+x.toFixed(3), +y.toFixed(3), f, (t0 + ms) / 1000, 1.2, 0.5]);
+    const send = (phase, l) => {
+      const samples = l.map(([ms, x, y, f]) => [+x.toFixed(3), +y.toFixed(3), f, (t0 + ms) / 1000]);
+      if (!phase) { touch = []; live = null; }
+      touch.push(...samples);
+      if (live) void rust('liveShell', framed({ op: phase === 2 ? 'end' : 'add', samples, ...live }));
+      return page.evaluate(([p, d, n]) => window.__opennotePencil(p, n, d, []), [phase, flat(l), (t0 + l.at(-1)[0]) / 1000]);
+    };
+    await send(0, [pts[0]]);
+    await mouse('mousePressed', pts[0][1], pts[0][2], pts[0][3]);
+    let i = 1;
+    while (i < pts.length) {
+      await sleep(12);
+      const now = Date.now() - wall, from = i;
+      while (i < pts.length && pts[i][0] <= now) i++;
+      if (i === from) continue;
+      await send(1, pts.slice(from, i));
+      void mouse('mouseMoved', pts[i - 1][1], pts[i - 1][2], pts[i - 1][3]);
+    }
+    await send(2, [[end[0] + 4, end[1], end[2], 0]]);
+    await mouse('mouseReleased', end[1], end[2], 0);
+  };
+  // Recorded strokes of ordinary writing, laid along a line; 12 of them.
+  const words = recorded.filter((s) => { const T = s.samples.at(-1)[2] - s.samples[0][2]; return T > 150 && T < 700; }).slice(0, 12);
+  const placed = words.map((s, k) => { const [x0, y0, t] = s.samples[0]; return s.samples.map((q) => [q[2] - t, 120 + (k % 6) * 100 + (q[0] - x0) * 0.6, 420 + Math.floor(k / 6) * 90 + (q[1] - y0) * 0.6, q[3] || 0.4]); });
+  await cost('pen', async () => { for (const p of placed) { await stroke(p); await sleep(120); } await sleep(1500); }, placed.length);
+  const line = (x0, y0, x1, y1, T) => Array.from({ length: T / 4 + 1 }, (_, i) => { const u = (4 * i) / T; return [4 * i, x0 + (x1 - x0) * u, y0 + (y1 - y0) * u, 0.5]; });
+  await page.click('[title^="Highlighter"]');
+  await sleep(500);
+  await cost('highlighter', async () => { for (let k = 0; k < 4; k++) { await stroke(line(150, 300 + 60 * k, 600, 306 + 60 * k, 400)); await sleep(200); } await sleep(1000); }, 4);
+  await page.click('[title^="Lasso"]');
+  await sleep(500);
+  const loop = Array.from({ length: 250 }, (_, i) => { const a = (i / 249) * Math.PI * 2; return [i * 4, 410 + Math.cos(a) * 280, 480 + Math.sin(a) * 150, 0.5]; });
+  await cost('lasso', async () => { await stroke(loop); await sleep(1200); });
+  await cost('drag', async () => { await stroke(Array.from({ length: 251 }, (_, i) => [i * 4, 410 + 120 * Math.sin(i / 40), 480 + i, 0.5])); await sleep(1200); });
+  await page.keyboard.press('Escape');
+  await sleep(500);
+  await cost('undo', async () => { for (let k = 0; k < 4; k++) { await page.keyboard.press('Control+z'); await sleep(350); } await sleep(700); }, 4);
+  await cost('redo', async () => { for (let k = 0; k < 4; k++) { await page.keyboard.press('Control+Shift+z'); await sleep(350); } await sleep(700); }, 4);
+  const move = (phase, ...f) => call('viewportTouch', { touches: f.map(([x, y], i) => [i + 1, phase, x, y]) });
+  await cost('scroll', async () => {
+    for (let k = 0; k < 5; k++) {
+      await move(0, [400, 950]);
+      for (let i = 1; i <= 20; i++) { await move(1, [400, 950 - 35 * i]); await sleep(8); }
+      await move(2, [400, 250]);
+      await sleep(500);
+    }
+    await sleep(1500);
+  });
+  await cost('pinch', async () => {
+    await move(0, [360, 600], [460, 600]);
+    for (let i = 1; i <= 60; i++) { await move(1, [360 - 2.5 * i, 600], [460 + 2.5 * i, 600]); await sleep(8); }
+    for (let i = 60; i >= 0; i--) { await move(1, [360 - 2.5 * i, 600], [460 + 2.5 * i, 600]); await sleep(8); }
+    await move(2, [360, 600], [460, 600]);
+    await sleep(1500);
+  });
+  pumping = false;
+  await pump;
+  shell.kill();
+  front.close();
+}
 // --native --only shellerase. docs/native-editor.md S3 step 9: an eraser gesture the page hands to
 // Rust whole (`E`, src/ink/nativeInk.ts; crates/native eraser.rs), the stand-in shell feeding it the
 // pen's samples as ONInkView / InkOverlay do. The same gestures by the page and by Rust: the same
@@ -3303,7 +3585,7 @@ if (ONLY.has('doccheck')) {
   await sleep(400);
   // The precision eraser too (S2 step 3): each eraser gesture redone by Rust and compared.
   await page.click('[title^="Eraser"]');
-  await page.getByText('Precision (Pixel)').click();
+  await page.getByText('Precision', { exact: true }).click();
   await page.keyboard.press('Escape');
   await page.mouse.move(cx - 150, cy + 120);
   await page.mouse.down();
@@ -5381,6 +5663,306 @@ if (ONLY.has('rustlive') && process.argv.includes('--native')) {
 // pen) and as they do now (`viewportPen`: the camera pinned, its camera given to the page before
 // the pen's samples). Checked with the pin: the camera stands still for the whole stroke, a finger
 // landing meanwhile is not taken, and the saved stroke is straight and lies where the pen was.
+// --native --only castlive [--strokes N] [--shots <dir>]: what a PC watching the cast sees while the
+// pen writes stroke after stroke (the shell's samples, the line from Rust's live session as the apps
+// run it: `liveShell`). For each stroke: how long after the pen passed its middle the PC shows ink
+// there, and how long that ink was gone again afterwards (3.2.4: 105 ms each, until the page's
+// picture had been drawn again); then what the cast sent for it (3.2.4: 514 KB, now under 40). Then
+// a highlighter, a Draw tool curve and a finger-like (web events) pen stroke, seen while the pen is
+// down and never gone after; an erase and an undo; the cast against the canvas's own picture; a
+// wide window following the pen; a wrong PIN.
+if (ONLY.has('castlive') && process.argv.includes('--native')) {
+  buildShell();
+  const vp = page.viewportSize(), dpr = Number(arg('dpr', 2));
+  const shell = spawn(join(ROOT, 'target/release/opennote_native_cli'), ['--serve', String(vp.width * dpr), String(vp.height * dpr), '--tick', '120'], { stdio: ['pipe', 'pipe', 'inherit'] });
+  let buf = Buffer.alloc(0);
+  const waiting = [];
+  shell.stdout.on('data', (d) => {
+    buf = Buffer.concat([buf, d]);
+    while (buf.length >= 4 && buf.length >= 4 + buf.readUInt32LE(0)) {
+      const n = buf.readUInt32LE(0);
+      waiting.shift()(buf.subarray(4, 4 + n));
+      buf = buf.subarray(4 + n);
+    }
+  });
+  const rust = (method, req) => new Promise((res) => {
+    waiting.push(res);
+    const m = Buffer.from(method), a = Buffer.alloc(4), b = Buffer.alloc(4);
+    a.writeUInt32LE(m.length);
+    b.writeUInt32LE(req.length);
+    shell.stdin.write(Buffer.concat([a, m, b, req]));
+  });
+  const meta = (reply) => JSON.parse(reply.subarray(4, 4 + reply.readUInt32LE(0)).toString());
+  const framed = (obj) => { const m = Buffer.from(JSON.stringify(obj)), h = Buffer.alloc(4); h.writeUInt32LE(m.length); return Buffer.concat([h, m]); };
+  await page.route('**/__rust/*', async (route) => route.fulfill({
+    status: 200, contentType: 'application/octet-stream',
+    body: await rust(route.request().url().split('/__rust/')[1], route.request().postDataBuffer() ?? Buffer.alloc(0)),
+  }));
+  // The shell's side of `r`: a live session of this touch's samples from then on.
+  let touch = [], live = null;
+  await page.exposeFunction('__shellInk', (m) => {
+    if (m[0] !== 'r') return;
+    const f = m.split(',');
+    live = { penStyle: f[24], width: Number(f[25]) };
+    void rust('liveShell', framed({ op: 'new', params: [...f.slice(11, 24), ...f.slice(1, 5)].map(Number), samples: touch }));
+  });
+  await page.addInitScript(() => {
+    window.OpenNoteNative = { platform: 'ios', version: 'bench', nativeCanvas: true };
+    window.webkit = { messageHandlers: { opennote: { postMessage: async (m) => (m.cmd === 'pendingFiles' ? { files: [] } : {}) } } };
+    const post = window.OpenNoteInk.post.bind(window.OpenNoteInk);
+    window.OpenNoteInk.rustInk = true;
+    window.OpenNoteInk.post = (m) => { post(m); void window.__shellInk(m); };
+  });
+  await reopen();
+  await cdp.send('Emulation.setCPUThrottlingRate', { rate: 1 });
+  await sleep(2500);
+  // Started as a user does: the page then sends the ink it draws itself.
+  await page.click('[title^="Cast"]');
+  await page.getByRole('button', { name: 'Start', exact: true }).click();
+  await sleep(600);
+  if (arg('shots')) await page.screenshot({ path: join(arg('shots'), 'castlive-popover.png') });
+  const ms = meta(await rust('mirrorStatus', framed({})));
+  await page.keyboard.press('Escape');
+  await page.mouse.click(400, 600);
+  await page.keyboard.press('Control+z');
+  await sleep(300);
+  const vctx = await browser.newContext({ viewport: vp, deviceScaleFactor: 1 });
+  // Kept after each frame, so that a frame's pixels can be read at any time.
+  await vctx.addInitScript(() => {
+    const get = HTMLCanvasElement.prototype.getContext;
+    HTMLCanvasElement.prototype.getContext = function (kind, o) { return get.call(this, kind, kind === 'webgl2' ? { ...o, preserveDrawingBuffer: true } : o); };
+  });
+  const viewer = await vctx.newPage();
+  const errors = [];
+  viewer.on('pageerror', (e) => errors.push(e.message));
+  let bytes = 0;
+  viewer.on('websocket', (ws) => ws.on('framereceived', (f) => { bytes += f.payload.length; }));
+  await viewer.goto(`http://127.0.0.1:${ms.port}/?pin=${ms.pin}`, { timeout: 5000 });
+  await viewer.click('#btn-fit');
+  await sleep(2500);
+  const N = Number(arg('strokes', 14)), T = 160, REST = 90;
+  const at = (i, m) => [768 + 32 * (m / T), 150 + i * 60 + 9 * Math.sin((m / T) * Math.PI * 2 + 0.5)];
+  const probes = Array.from({ length: N }, (_, i) => at(i, T / 2));
+  await viewer.evaluate((probes) => {
+    const gl = document.getElementById('view').getContext('webgl2'), lc = document.getElementById('live').getContext('2d');
+    const px = new Uint8Array(7 * 7 * 4);
+    const dark = ([x, y]) => {
+      gl.readPixels(Math.round(x) - 3, gl.canvas.height - Math.round(y) - 3, 7, 7, gl.RGBA, gl.UNSIGNED_BYTE, px);
+      for (let i = 0; i < px.length; i += 4) if (px[i] + px[i + 1] + px[i + 2] < 330) return true;
+      const l = lc.getImageData(Math.round(x) - 3, Math.round(y) - 3, 7, 7).data;
+      for (let i = 3; i < l.length; i += 4) if (l[i] > 128) return true;
+      return false;
+    };
+    window.__seen = probes.map(() => []);
+    window.__frames = 0;
+    const tick = () => {
+      requestAnimationFrame(tick);
+      window.__frames++;
+      const t = performance.timeOrigin + performance.now();
+      probes.forEach((p, i) => { const s = window.__seen[i], on = dark(p); if (!s.length || s[s.length - 1][1] !== on) s.push([t, on]); });
+    };
+    requestAnimationFrame(tick);
+  }, probes);
+  await sleep(500);
+  const before = await viewer.evaluate(() => window.__seen.map((s) => s[s.length - 1][1]));
+  bytes = 0;
+  const passed = [];
+  // One pen stroke of the shell's own samples through `at(ms)`; `half` is called as the pen passes its middle.
+  const shellStroke = async (at, half) => {
+    const t0 = await page.evaluate(() => performance.now()), wall = Date.now();
+    const sample = (m) => { const [x, y] = at(m); return [+x.toFixed(3), +y.toFixed(3), 0.35, +((t0 + m) / 1000).toFixed(5)]; };
+    const flat = (list) => list.flatMap((q) => [...q, 1.2, 0.5]);
+    touch = [sample(0)];
+    live = null;
+    await page.evaluate(([d, now]) => window.__opennotePencil(0, now, d, []), [flat(touch), t0 / 1000]);
+    await mouse('mousePressed', ...at(0), 0.35);
+    let last = 0;
+    for (;;) {
+      await sleep(4);
+      const now = Math.min(T, 4 * Math.floor((Date.now() - wall) / 4));
+      if (now <= last) continue;
+      const batch = [];
+      for (let m = last + 4; m <= now; m += 4) batch.push(sample(m));
+      const passes = last < T / 2 && now >= T / 2;
+      last = now;
+      touch.push(...batch);
+      if (live) void rust('liveShell', framed({ op: 'add', samples: batch }));
+      await page.evaluate(([d, n]) => window.__opennotePencil(1, n, d, []), [flat(batch), (t0 + now) / 1000]);
+      void mouse('mouseMoved', ...at(now), 0.35);
+      if (passes) half?.();
+      if (now >= T) break;
+    }
+    return async () => {
+      const end = [...at(T), 0, (t0 + T + 4) / 1000];
+      if (live) void rust('liveShell', framed({ op: 'end', samples: [end], ...live }));
+      await page.evaluate(([d, n]) => window.__opennotePencil(2, n, d, []), [[...end, 1.2, 0.5], end[3]]);
+      await mouse('mouseReleased', ...at(T), 0);
+    };
+  };
+  for (let i = 0; i < N; i++) {
+    const lift = await shellStroke((m) => at(i, m), () => { passed[i] = Date.now(); });
+    await lift();
+    await sleep(REST);
+  }
+  const sentWriting = bytes;
+  await sleep(1000);
+  const left = await viewer.evaluate(() => document.getElementById('live').style.visibility !== 'hidden');
+  await sleep(1000);
+  if (arg('shots')) {
+    await viewer.screenshot({ path: join(arg('shots'), 'castlive-pc.png') });
+    await page.screenshot({ path: join(arg('shots'), 'castlive-device.png') });
+  }
+  const { seen, frames } = await viewer.evaluate(() => ({ seen: window.__seen, frames: window.__frames }));
+  const rows = seen.map((s, i) => {
+    const on = s.find(([t, v]) => v && t > passed[i] - 300);
+    if (before[i] || !on) return { lag: NaN, gone: NaN };
+    let gone = 0;
+    for (let j = s.indexOf(on) + 1; j < s.length; j++) if (!s[j][1]) gone += (s[j + 1]?.[0] ?? performance.timeOrigin + performance.now()) - s[j][0];
+    return { lag: on[0] - passed[i], gone };
+  });
+  const ok = rows.every((r) => r.gone === 0 && r.lag < 120) && !errors.length;
+  const lags = rows.map((r) => r.lag).sort((a, b) => a - b);
+  console.log(`castlive lag ms per stroke: ${rows.map((r) => r.lag.toFixed(0)).join(' ')} (median ${lags[Math.floor(N / 2)].toFixed(0)})`);
+  console.log(`castlive ink gone again, ms per stroke: ${rows.map((r) => r.gone.toFixed(0)).join(' ')}`);
+  console.log(`castlive sent: ${(sentWriting / N / 1024).toFixed(0)} KB a stroke; viewer frames ${frames}${errors.length ? `; errors ${errors[0]}` : ''}  ${ok ? 'ok' : 'FAIL'}`);
+  if (!ok) process.exitCode = 1;
+  const say = (what, good, more = '') => {
+    console.log(`castlive ${what}: ${good ? 'ok' : 'FAIL'}${more ? ` (${more})` : ''}`);
+    if (!good) process.exitCode = 1;
+  };
+  if (sentWriting / N > 40 * 1024) say('bytes a stroke', false);
+  say('live lines let go once the note holds them', !left);
+  // How far the PC's picture is from white paper round a point (0-255), its note and its live layer.
+  const inkAt = (v, x, y) => v.evaluate(([x, y]) => {
+    const gl = document.getElementById('view').getContext('webgl2'), lc = document.getElementById('live').getContext('2d');
+    const px = new Uint8Array(7 * 7 * 4);
+    gl.readPixels(Math.round(x) - 3, gl.canvas.height - Math.round(y) - 3, 7, 7, gl.RGBA, gl.UNSIGNED_BYTE, px);
+    const l = lc.getImageData(Math.round(x) - 3, Math.round(y) - 3, 7, 7).data;
+    let note = 0, over = 0;
+    for (let i = 0; i < px.length; i += 4) note = Math.max(note, 255 - Math.min(px[i], px[i + 1], px[i + 2]));
+    for (let i = 3; i < l.length; i += 4) over = Math.max(over, l[i]);
+    return { note, over };
+  }, [x, y]);
+  // A highlighter of the shell's samples is the canvas's own (crates/native highlight.rs): there while
+  // the pen is down, and from the lift on in every frame the same (never gone, never twice).
+  await page.click('[title^="Highlighter"]');
+  await sleep(250);
+  {
+    const path = (m) => [200 + 200 * (m / T), 985 + 4 * Math.sin(m / 30)];
+    const [px, py] = path(T / 2).map((q) => Math.round(q * dpr));
+    const blue = async () => { const r = await rust('canvasSnapshot', framed({})); return r[4 + r.readUInt32LE(0) + 4 * (py * vp.width * dpr + px) + 2]; };
+    const none = await blue();
+    const lift = await shellStroke(path);
+    await sleep(60);
+    const down = await blue(), canvasOfPage = await page.evaluate(() => [...document.querySelectorAll('canvas')].reduce((n, c) => n + c.width * c.height, 0));
+    const lifted = lift();
+    const after = [];
+    for (let i = 0; i < 40; i++) { after.push(await blue()); await sleep(5); }
+    await lifted;
+    const range = [Math.min(...after), Math.max(...after)];
+    say('highlighter by the canvas', none - down > 30 && range[0] >= down - 1 && range[1] <= down + 1 && canvasOfPage === 0, `blue ${none} before, ${down} pen down, ${range.join('-')} over ${after.length} frames from the lift; the page's canvases ${canvasOfPage} px`);
+    const over = await inkAt(viewer, 300, 985 + 4 * Math.sin(T / 60));
+    say('highlighter by the canvas, on the PC', over.note >= 40 && over.over === 0, `${over.note} in the note, ${over.over} left over it`);
+  }
+  let y = 1010;
+  for (const [name, title] of [['highlighter', 'Highlighter'], ['draw tool', 'Smart pen'], ['pen without shell samples', 'Pen']]) {
+    await page.click(`[title^="${title}"]`);
+    await sleep(250);
+    const start = await inkAt(viewer, 300, y);
+    await page.evaluate(() => { window.OpenNoteInk.rustInk = false; });
+    await mouse('mousePressed', 200, y);
+    for (let i = 1; i <= 25; i++) {
+      await mouse('mouseMoved', 200 + i * 8, y + 5 * Math.sin(i / 4));
+      await sleep(8);
+    }
+    await sleep(120);
+    const down = await inkAt(viewer, 300, y + 5 * Math.sin(12.5 / 4));
+    await mouse('mouseReleased', 400, y + 5 * Math.sin(25 / 4));
+    let gone = 0;
+    for (let i = 0; i < 25; i++) {
+      const q = await inkAt(viewer, 300, y + 5 * Math.sin(12.5 / 4));
+      if (q.note < 40 && q.over < 40) gone++;
+      await sleep(16);
+    }
+    await sleep(600);
+    const after = await inkAt(viewer, 300, y + 5 * Math.sin(12.5 / 4));
+    say(name, start.note < 40 && down.over >= 40 && !gone && after.note >= 40 && after.over === 0, `before ${start.note}, pen down ${down.over}, frames gone ${gone}, after ${after.note} with ${after.over} left over it`);
+    y += 24;
+  }
+  // Erased whole: gone from the PC; undone: back.
+  await page.click('[title^="Eraser"]');
+  await sleep(250);
+  const [ex, ey] = probes[2];
+  await mouse('mousePressed', ex - 14, ey - 14);
+  for (let i = 1; i <= 8; i++) { await mouse('mouseMoved', ex - 14 + 3.5 * i, ey - 14 + 3.5 * i); await sleep(10); }
+  await mouse('mouseReleased', ex + 14, ey + 14);
+  await sleep(900);
+  const erased = await inkAt(viewer, ex, ey);
+  await page.keyboard.press('Control+z');
+  await sleep(900);
+  const back = await inkAt(viewer, ex, ey);
+  say('erase and undo', erased.note < 90 && back.note > 180, `${erased.note}, then ${back.note}`);
+  if (arg('shots')) await viewer.screenshot({ path: join(arg('shots'), 'castlive-tools.png') });
+  // The page's picture grown stroke by stroke is the one drawn whole.
+  const grown = await viewer.screenshot();
+  await viewer.reload();
+  await viewer.click('#btn-fit');
+  await sleep(2500);
+  const drawn = await viewer.screenshot();
+  const off = await viewer.evaluate(async (two) => {
+    const [a, b] = await Promise.all(two.map(async (d) => {
+      const im = new Image();
+      im.src = `data:image/png;base64,${d}`;
+      await im.decode();
+      const c = document.createElement('canvas');
+      c.width = im.width;
+      c.height = im.height;
+      const g = c.getContext('2d');
+      g.drawImage(im, 0, 0);
+      return g.getImageData(0, 80, c.width, c.height - 80).data; // below the controls
+    }));
+    let n = 0;
+    for (let i = 0; i < a.length; i++) if (Math.abs(a[i] - b[i]) > 48) n++;
+    return n;
+  }, [grown, drawn].map((x) => x.toString('base64')));
+  say('picture grown as drawn whole', off < 60, `${off} channels differ`);
+  await viewer.close();
+  if (!(await castMatches('castlive', rust, framed, meta, vp.width * dpr, vp.height * dpr))) process.exitCode = 1;
+  // A wide window, filled: a stroke at the foot of the device's screen comes into it.
+  const ms2 = meta(await rust('mirrorStart', framed({ port: 38600 + (process.pid % 300) })));
+  const wide = await vctx.newPage();
+  await wide.setViewportSize({ width: 1280, height: 720 });
+  await wide.goto(`http://127.0.0.1:${ms2.port}/?pin=${ms2.pin}`, { timeout: 5000 });
+  await sleep(2000);
+  await page.click('[title^="Pen"]');
+  await mouse('mousePressed', 200, 1090);
+  for (let i = 1; i <= 60; i++) { await mouse('mouseMoved', 200 + i * 4, 1090 + (i % 2)); await sleep(12); }
+  await sleep(500);
+  const inView = await wide.evaluate(() => {
+    const c = document.getElementById('live'), d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data;
+    let n = 0;
+    for (let i = 3; i < d.length; i += 4) if (d[i] > 128) n++;
+    return n;
+  });
+  if (arg('shots')) await wide.screenshot({ path: join(arg('shots'), 'castlive-wide.png') });
+  await mouse('mouseReleased', 440, 1090);
+  say('a wide window follows the pen', inView > 500, `${inView} px of the stroke in view`);
+  await wide.goto(`http://127.0.0.1:${ms2.port}/?pin=111111`, { timeout: 5000 });
+  await sleep(600);
+  const asked = await wide.evaluate(() => [document.getElementById('pin-modal').style.display, document.getElementById('pin-text').textContent]);
+  if (arg('shots')) await wide.screenshot({ path: join(arg('shots'), 'castlive-pin.png') });
+  await wide.fill('#pin-input', String(ms2.pin));
+  await wide.keyboard.press('Enter');
+  await sleep(1200);
+  const inAgain = await wide.evaluate(() => document.getElementById('status-label').textContent);
+  say('a wrong PIN is asked again', asked[0] === 'flex' && /not the PIN/.test(asked[1]) && inAgain === 'Live', inAgain);
+  // The device goes: the PC says so.
+  await rust('mirrorStop', framed({}));
+  await sleep(700);
+  const gone = await wide.evaluate(() => document.getElementById('status-label').textContent);
+  say('a cast that ended', gone !== 'Live', gone);
+  shell.stdin.end();
+}
 if (ONLY.has('penpin') && process.argv.includes('--native')) {
   const root = join(dirname(fileURLToPath(import.meta.url)), '..');
   buildShell();
@@ -5707,7 +6289,7 @@ if (ONLY.has('inkerase') && process.argv.includes('--native')) {
     const p1 = await shot(`${name}-written`);
     const written = darkIn(p1, b) - darkIn(p0, b), out1 = changedOutside(p0, p1, b, reach);
     verdict(`${name} written`, written > 300 && out1 < 40, `${at}: ${written} ink pixels where written, ${out1} changed elsewhere`);
-    await eraserMode('Whole Stroke');
+    await eraserMode('Whole stroke');
     await drag(across(b));
     await settle();
     const p2 = await shot(`${name}-erased`);
@@ -5717,7 +6299,7 @@ if (ONLY.has('inkerase') && process.argv.includes('--native')) {
     await drag(zigzag(b));
     await settle();
     const p3 = await shot();
-    await eraserMode('Precision (Pixel)');
+    await eraserMode('Precision');
     await drag(down(b));
     await settle();
     const p4 = await shot(`${name}-cut`);
@@ -5730,7 +6312,7 @@ if (ONLY.has('inkerase') && process.argv.includes('--native')) {
     verdict(`${name} precision erase`, darkIn(p3, b) > 300 && mid < 4 && sides[0] > 0.9 * before[0] && sides[1] > 0.9 * before[1] && out4 < 40,
       `${darkIn(p3, b)} ink pixels written, the cut's middle ${mid} left, sides kept ${sides[0]}/${before[0]} and ${sides[1]}/${before[1]}, ${out4} changed elsewhere`);
     // Clean up the halves so the next camera finds paper.
-    await eraserMode('Whole Stroke');
+    await eraserMode('Whole stroke');
     await drag(across(b));
     await settle();
   }
@@ -5745,7 +6327,7 @@ if (ONLY.has('inkerase') && process.argv.includes('--native')) {
       const top = [b[0], b[1], b[2], (b[1] + b[3]) / 2 - 4], bottom = [b[0], (b[1] + b[3]) / 2 + 4, b[2], b[3]];
       await tool('Pen');
       await drag(zigzag(top), 2);
-      await eraserMode('Whole Stroke');
+      await eraserMode('Whole stroke');
       await drag(across(top), 2);
       await tool('Pen');
       await drag(zigzag(bottom), 2);
@@ -6233,7 +6815,7 @@ if (ONLY.has('back')) {
   ok = (await step('… menu', (r, s) => r && !s.popups && s.editor)) && ok;
   const exp = pp.locator('button[title="Export"]');
   if (await exp.count()) await exp.first().click();
-  else { await pp.locator('button[title="More actions"]').first().click(); await sleep(200); await pp.locator('[data-ui-panel] button', { hasText: 'Export Note' }).first().click(); }
+  else { await pp.locator('button[title="More actions"]').first().click(); await sleep(200); await pp.locator('[data-ui-panel] button', { hasText: 'Export…' }).first().click(); }
   await sleep(400);
   ok = (await step('export dialog', (r, s) => r && !s.dialogs && s.editor)) && ok;
   await pp.locator('button[title="Pages"]:visible').first().click();
@@ -6414,6 +6996,108 @@ if (ONLY.has('endhandles')) {
     const d = (p, q) => Math.hypot(p[0] - q[0], p[1] - q[1]).toFixed(2);
     console.log(`endhandles after the drag: first end moved ${after[0] ? d(after[0], ends[0]) : '?'} px, last end ${after[1] ? d(after[1], to) : '?'} px from where it was dropped`);
   }
+}
+// --only shapetap [--shots <dir>]: shapes drawn with the Draw tool, tapped with it (the pen) or with a
+// finger (which only taps: "Only the pencil draws") while the pen tool is chosen, show their handles:
+// a line its two ends, a circle its centre and four points, a closed curve the point where it closes.
+// Each dragged: the line's other end stays, the circle stays a circle about its centre, the closing
+// point follows; a tap beside every shape lets go, and no tap draws anything.
+if (ONLY.has('shapetap')) {
+  await reopen();
+  await cdp.send('Emulation.setCPUThrottlingRate', { rate: 1 });
+  const tool = async (t) => { await page.locator(`button[title^="${t}"]`).first().click(); await sleep(250); };
+  const mode = async (label) => {
+    const b = page.locator(`button[title="${label}"]`).first();
+    for (let i = 0; i < 3 && !(await b.isVisible().catch(() => false)); i++) await tool('Smart pen');
+    await b.click();
+    await sleep(150);
+    for (let i = 0; i < 3 && (await b.isVisible().catch(() => false)); i++) await tool('Smart pen');
+  };
+  const draw = async (pts) => {
+    await mouse('mousePressed', ...pts[0], 0.5);
+    for (const q of pts.slice(1)) { await mouse('mouseMoved', ...q, 0.5); await sleep(8); }
+    await mouse('mouseReleased', ...pts[pts.length - 1], 0);
+    await sleep(500);
+  };
+  const line = (a, b, n = 20) => Array.from({ length: n + 1 }, (_, i) => [a[0] + ((b[0] - a[0]) * i) / n, a[1] + ((b[1] - a[1]) * i) / n]);
+  const handles = () => page.evaluate(() => [...document.querySelectorAll('[data-shape-handle]')].map((e) => {
+    const r = e.getBoundingClientRect();
+    return { role: e.dataset.shapeHandle, x: r.left + r.width / 2, y: r.top + r.height / 2, closes: !!e.querySelector('[title="Where the shape closes"]') };
+  }));
+  const frame = () => page.evaluate(() => document.querySelectorAll('[data-resize], [data-selection-rotate]').length);
+  const count = async () => { await sleep(1200); return page.evaluate(async () => {
+    const db = await new Promise((res, rej) => { const r = indexedDB.open('OpenNote_Database'); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
+    const all = await new Promise((res) => { const q = db.transaction('notes').objectStore('notes').getAll(); q.onsuccess = () => res(q.result); });
+    db.close();
+    return Math.max(...all.map((n) => n.pages.reduce((k, p) => k + (p.strokes?.length ?? 0), 0)));
+  }); };
+  const penTap = async (x, y) => { await mouse('mousePressed', x, y, 0.5); await sleep(40); await mouse('mouseReleased', x, y, 0); await sleep(500); };
+  const fingerTap = async (x, y) => {
+    await sleep(700); // the pen has just written: the hand's touches tap nothing yet
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x, y, id: 1, radiusX: 12, radiusY: 12 }] });
+    await sleep(40);
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+    await sleep(500);
+  };
+  const dragTo = async (h, to) => {
+    await page.mouse.move(h.x, h.y);
+    await page.mouse.down();
+    for (const q of line([h.x, h.y], to, 10)) { await page.mouse.move(...q); await sleep(16); }
+    await page.mouse.up();
+    await sleep(500);
+    return handles();
+  };
+  const far = (a, b) => Math.hypot(a.x - (b.x ?? b[0]), a.y - (b.y ?? b[1]));
+  const say = (what, ok) => { console.log(`shapetap ${what}  ${ok ? 'ok' : 'FAIL'}`); if (!ok) process.exitCode = 1; };
+  const shotDir = arg('shots', '');
+  const shot = (n) => (shotDir ? page.screenshot({ path: `${shotDir}/shapetap-${n}.png` }) : null);
+  await mode('Line');
+  await draw(line([180, 330], [430, 405]));
+  await mode('Ellipse');
+  await draw(line([330, 560], [410, 640]));
+  await mode('Curve');
+  await draw(Array.from({ length: 61 }, (_, i) => [600 + (70 + 14 * Math.cos((i / 60) * Math.PI * 4)) * Math.cos((i / 60) * Math.PI * 2), 520 + 80 * Math.sin((i / 60) * Math.PI * 2)]));
+  const drawn = await count();
+  for (const [who, tap] of [['pen', penTap], ['finger', fingerTap]]) {
+    if (who === 'finger') await tool('Pen');
+    await tap(305, 367.5);
+    let h = await handles();
+    await shot(`${who}-line`);
+    say(`${who} on a line: ${h.map((x) => x.role).join(' ')}, frame parts ${await frame()}`, h.length === 2 && (await frame()) === 0);
+    if (h.length === 2) {
+      const to = who === 'pen' ? [470, 450] : [430, 405];
+      const a = await dragTo(h[1], to);
+      say(`${who} line's end dragged: ${far(a[1], to).toFixed(1)} px from the drop, the other end moved ${far(a[0], h[0]).toFixed(1)}`, a.length === 2 && far(a[1], to) < 8 && far(a[0], h[0]) < 0.6);
+    }
+    await tap(120, 800);
+    say(`${who} beside: ${(await handles()).length} handles`, !(await handles()).length);
+    // The circle: its right point, drag it out and off its own axis; then its top one back.
+    const r0 = who === 'pen' ? 80 : 110;
+    await tap(330 + r0 * Math.SQRT1_2, 560 + r0 * Math.SQRT1_2);
+    h = await handles();
+    await shot(`${who}-circle`);
+    say(`${who} on a circle: ${h.map((x) => x.role).join(' ')}, frame parts ${await frame()}`, h.length === 5 && h[0].role === 'center' && (await frame()) === 0);
+    if (h.length === 5) {
+      const r1 = who === 'pen' ? 110 : 95, at = [330 + r1 * Math.cos(0.4), 560 - r1 * Math.sin(0.4)];
+      const a = await dragTo(h[who === 'pen' ? 1 : 3], at);
+      const rs = a.slice(1).map((q) => far(q, a[0]));
+      say(`${who} circle's point dragged: radii ${rs.map((r) => r.toFixed(1)).join(' ')} for ${r1}, centre moved ${far(a[0], h[0]).toFixed(1)}`, a.length === 5 && rs.every((r) => Math.abs(r - r1) < 6 && Math.abs(r - rs[0]) < 0.6) && far(a[0], h[0]) < 0.6);
+    }
+    await tap(120, 800);
+    await tap(600, 440);
+    h = await handles();
+    await shot(`${who}-closed`);
+    const c = h.find((x) => x.closes);
+    say(`${who} on a closed curve: ${h.length} handles, the closing point ${c ? `at ${Math.round(c.x)},${Math.round(c.y)}` : 'missing'}`, !!c);
+    if (c) {
+      const to = [c.x + (who === 'pen' ? 40 : -40), c.y];
+      const a = (await dragTo(c, to)).find((x) => x.closes);
+      say(`${who} closing point dragged: ${a ? far(a, to).toFixed(1) : '?'} px from the drop`, !!a && far(a, to) < 8);
+    }
+    await tap(120, 800);
+  }
+  const left = await count();
+  say(`strokes ${drawn} -> ${left}`, left === drawn);
 }
 // --only toolhold [--shots <dir>]: draw & hold with each tool. A rough square with the pen and a
 // rough equilateral triangle with the highlighter, held still 1.2 s, must become the regular shape
@@ -6756,7 +7440,7 @@ if (ONLY.has('selsvg')) {
   await sleep(300);
   const exportBtn = page.locator('button[title="Export"]').first();
   if (await exportBtn.isVisible()) await exportBtn.click();
-  else { await page.locator('button[title="More actions"]').first().click(); await sleep(300); await page.locator('[data-ui-panel] button', { hasText: 'Export Note' }).first().click(); }
+  else { await page.locator('button[title="More actions"]').first().click(); await sleep(300); await page.locator('[data-ui-panel] button', { hasText: 'Export…' }).first().click(); }
   await sleep(500);
   await page.getByText('Vector SVG', { exact: true }).first().click();
   for (let i = 0; i < 80 && !saved; i++) await sleep(250);

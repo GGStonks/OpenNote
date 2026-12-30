@@ -69,6 +69,11 @@ fn curve_handle_indices(n: usize, closed: bool) -> Vec<usize> {
     out
 }
 
+/// The points at the four quarters of a circle or ellipse of `n` points: the ends of its axes.
+fn quarters(n: usize) -> [usize; 4] {
+    [0, 1, 2, 3].map(|k| ((k * n) as f64 / 4.0).round() as usize % n)
+}
+
 pub fn shape_handles(s: &Stroke) -> Option<Vec<ShapeHandle>> {
     let is_shape = s.is_shape.unwrap_or(false);
     let closed = s.closed.unwrap_or(false);
@@ -101,7 +106,7 @@ pub fn shape_handles(s: &Stroke) -> Option<Vec<ShapeHandle>> {
         return None;
     }
 
-    if !is_shape || s.tool != "pen" || s.points.is_empty() {
+    if !is_shape || (s.tool != "pen" && s.tool != "highlighter") || s.points.is_empty() {
         return None;
     }
 
@@ -150,42 +155,14 @@ pub fn shape_handles(s: &Stroke) -> Option<Vec<ShapeHandle>> {
                 None
             }
         }
-        Some(ShapeKind::Circle) => {
-            let c = centroid_points(pts);
-            Some(vec![
-                h(c, HandleRole::Center, -1),
-                h(
-                    XY {
-                        x: pts[0].x,
-                        y: pts[0].y,
-                    },
-                    HandleRole::AxisA,
-                    0,
-                ),
-            ])
-        }
-        Some(ShapeKind::Ellipse) => {
-            let c = centroid_points(pts);
-            let b_idx = (pts.len() as f64 / 4.0).round() as usize;
-            Some(vec![
-                h(c, HandleRole::Center, -1),
-                h(
-                    XY {
-                        x: pts[0].x,
-                        y: pts[0].y,
-                    },
-                    HandleRole::AxisA,
-                    0,
-                ),
-                h(
-                    XY {
-                        x: pts[b_idx].x,
-                        y: pts[b_idx].y,
-                    },
-                    HandleRole::AxisB,
-                    b_idx as isize,
-                ),
-            ])
+        Some(ShapeKind::Circle) | Some(ShapeKind::Ellipse) => {
+            let mut out = vec![h(centroid_points(pts), HandleRole::Center, -1)];
+            for (k, i) in quarters(pts.len()).into_iter().enumerate() {
+                let second = k % 2 == 1 && s.shape_kind == Some(ShapeKind::Ellipse);
+                let role = if second { HandleRole::AxisB } else { HandleRole::AxisA };
+                out.push(h(XY { x: pts[i].x, y: pts[i].y }, role, i as isize));
+            }
+            Some(out)
         }
         Some(ShapeKind::Curve) => {
             let is_closed = closed && pts.len() > 2;
@@ -474,25 +451,24 @@ pub fn drag_handle(orig: &Stroke, handle: &ShapeHandle, to: XY) -> Stroke {
                         az: p.az,
                     })
                     .collect()
-            } else if handle.role == HandleRole::AxisA {
-                let na = XY {
-                    x: to.x - c.x,
-                    y: to.y - c.y,
-                };
-                let ra = na.x.js_hypot(na.y);
-                if ra < 2.0 {
+            } else if kind == Some(ShapeKind::Circle) {
+                // Through the pointer, its points where they were around it.
+                let r = (to.x - c.x).js_hypot(to.y - c.y);
+                let r0 = a.x.js_hypot(a.y);
+                let r0 = if r0 > 0.0 { r0 } else { 1.0 };
+                if r < 2.0 {
                     pts.clone()
                 } else {
-                    ellipse_points(
-                        c,
-                        na,
-                        if kind == Some(ShapeKind::Circle) {
-                            ra
-                        } else {
-                            rb
-                        },
-                        n,
-                    )
+                    ellipse_points(c, XY { x: a.x * r / r0, y: a.y * r / r0 }, r, n)
+                }
+            } else if handle.role == HandleRole::AxisA {
+                // The first axis' other end turns and stretches it from its side.
+                let side = if handle.index == 0 { 1.0 } else { -1.0 };
+                let na = XY { x: (to.x - c.x) * side, y: (to.y - c.y) * side };
+                if na.x.js_hypot(na.y) < 2.0 {
+                    pts.clone()
+                } else {
+                    ellipse_points(c, na, rb, n)
                 }
             } else {
                 let ra = a.x.js_hypot(a.y).max(1e-4);

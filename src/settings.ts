@@ -1,4 +1,4 @@
-import { platformKind } from './platform';
+import { isAndroid, platformKind } from './platform';
 import { PenStyle, EraserMode } from './types';
 import { UiTheme } from './theme';
 
@@ -74,7 +74,45 @@ export function defaultSettings(): AppSettings {
   };
 }
 
+/**
+ * "Only the pencil draws" on an Android device where no stylus was ever used: its owner writes with
+ * a finger or a passive stylus (a finger to the system), so no tool did anything: no writing,
+ * erasing or selecting. Until a stylus touches the screen the fingers draw there ('auto'); the
+ * first one puts the setting back (penUsed). 'set': the user chose, or a stylus was seen.
+ */
+const FINGER_KEY = 'opennote_finger_ink';
+const fingerInk = (): string | null => {
+  try {
+    return localStorage.getItem(FINGER_KEY);
+  } catch {
+    return 'set';
+  }
+};
+const setFingerInk = (v: 'auto' | 'set'): void => {
+  try {
+    localStorage.setItem(FINGER_KEY, v);
+  } catch {
+    /* storage unavailable */
+  }
+};
+
+/** A stylus touched the screen: whether "only the pencil draws" goes back on. */
+export function penUsed(): boolean {
+  if (!isAndroid()) return false;
+  const was = fingerInk();
+  if (was !== 'set') setFingerInk('set');
+  return was === 'auto';
+}
+
 export function loadSettings(): AppSettings {
+  const s = storedSettings();
+  if (!isAndroid()) return s;
+  // Off already: the user's own choice, as it is on by default.
+  if (!fingerInk()) setFingerInk(s.stylusOnly ? 'auto' : 'set');
+  return fingerInk() === 'auto' ? { ...s, stylusOnly: false } : s;
+}
+
+function storedSettings(): AppSettings {
   const defaults = defaultSettings();
   try {
     const raw = localStorage.getItem(KEY);
@@ -99,6 +137,7 @@ export function loadSettings(): AppSettings {
 }
 
 export function saveSettings(s: AppSettings): void {
+  if (s.stylusOnly && fingerInk() === 'auto') setFingerInk('set');
   try {
     localStorage.setItem(KEY, JSON.stringify(s));
   } catch {

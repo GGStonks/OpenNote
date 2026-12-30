@@ -1,5 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Switch } from './Switch';
+import { Segmented } from './Segmented';
+import { tile } from './look';
 import { PageOrientation, PageSize, PaperColor, PaperStyle } from '../types';
 import { PAGE_SIZES, PAPER_COLOR_OPTIONS, PAPER_STYLE_OPTIONS, SetupPatch } from '../editor/pageSetup';
 import { PAPER_COLORS, paperBackground, paperHex } from './CanvasPage';
@@ -19,13 +21,10 @@ export interface PaperValues {
 }
 
 const Label: React.FC<{ children: React.ReactNode }> = ({ children }) => (
-  <div className="text-[13px] font-semibold text-gray-500 dark:text-gray-400 mb-2 mt-2.5 first:mt-0.5">{children}</div>
+  <div className="text-[13px] font-semibold text-gray-500 dark:text-gray-400 mb-2 mt-4 first:mt-0.5">{children}</div>
 );
 
-const chip = (on: boolean) =>
-  `rounded-xl text-xs font-medium border transition active:scale-95 ${
-    on ? 'border-blue-500 bg-blue-50 text-blue-700 dark:bg-blue-900/30 dark:text-blue-300' : 'border-gray-200 dark:border-gray-600 text-gray-700 dark:text-gray-300'
-  }`;
+const chip = (on: boolean) => `${tile(on)} text-xs font-medium`;
 
 const PAPER_PRESETS = PAPER_COLOR_OPTIONS.map((o) => PAPER_COLORS[o.id]);
 /** Pattern colours offered besides any colour: blue (as ruled lines), grey, black, red, green, purple. */
@@ -78,7 +77,7 @@ export const PaperPicker: React.FC<{
         <>
           <div className="flex items-center justify-between">
             <Label>Pattern colour</Label>
-            <button onClick={() => setColour({ patternColor: null })} className={chip(!pattern) + ' px-2 py-0.5 mt-0.5'}>
+            <button onClick={() => setColour({ patternColor: null })} className={chip(!pattern) + ' px-3 min-h-[32px]'}>
               Default
             </button>
           </div>
@@ -86,29 +85,21 @@ export const PaperPicker: React.FC<{
         </>
       )}
       <Label>Orientation</Label>
-      <div className="grid grid-cols-2 gap-1.5">
-        {(['portrait', 'landscape'] as PageOrientation[]).map((o) => (
-          <button key={o} onClick={() => onChange({ orientation: o })} className={chip(value.orientation === o) + ' min-w-0 px-1 py-2 flex flex-col items-center justify-center gap-1'}>
-            {/* Both shapes in the same 20 px box, so they line up; the label stacked below fits a narrow panel. */}
-            <span className="w-5 h-5 flex-shrink-0 flex items-center justify-center">
-              <span className={`block border-2 border-current rounded-[3px] ${o === 'portrait' ? 'w-3.5 h-[18px]' : 'w-[18px] h-3.5'}`} />
-            </span>
-            <span className="text-[11px] leading-tight max-w-full truncate">{o === 'portrait' ? 'Portrait' : 'Landscape'}</span>
-          </button>
-        ))}
-      </div>
+      <Segmented
+        label="Orientation"
+        value={value.orientation}
+        options={(['portrait', 'landscape'] as PageOrientation[]).map((o) => [o, o === 'portrait' ? 'Portrait' : 'Landscape'] as const)}
+        onChange={(o) => onChange({ orientation: o })}
+      />
       <Label>Size</Label>
-      <div className="grid grid-cols-3 gap-1.5">
-        {(Object.keys(PAGE_SIZES) as PageSize[]).map((id) => (
-          <button key={id} onClick={() => onChange({ size: id })} className={chip(value.size === id) + ' px-2 py-2'}>
-            {PAGE_SIZES[id].label}
-          </button>
-        ))}
-      </div>
+      <Segmented label="Size" value={value.size} options={(Object.keys(PAGE_SIZES) as PageSize[]).map((id) => [id, PAGE_SIZES[id].label] as const)} onChange={(id) => onChange({ size: id })} />
       {onToggleAdaptDarkPaper && (
         <div className="pt-2.5 mt-2.5 border-t border-gray-200/60 dark:border-white/10 flex items-center justify-between">
-          <span className="text-xs font-medium text-gray-700 dark:text-gray-300">Auto-adapt paper to dark mode</span>
-          <Switch label="Auto-adapt paper to dark mode" checked={adaptDarkPaper ?? true} onChange={onToggleAdaptDarkPaper} />
+          <span className="min-w-0 pr-3">
+            <span className="block text-[15px] text-gray-900 dark:text-gray-100">Darken white paper in dark mode</span>
+            <span className="block text-[13px] leading-snug text-gray-500 dark:text-gray-400">Notes written in dark ink stay white.</span>
+          </span>
+          <Switch label="Darken white paper in dark mode" checked={adaptDarkPaper ?? true} onChange={onToggleAdaptDarkPaper} />
         </div>
       )}
     </div>

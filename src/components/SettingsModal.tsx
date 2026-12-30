@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { canUpdate, nativeAppVersion, otaSupported } from '../services/updater';
-import { Check, Loader2, Wifi, AlertCircle, Download, Upload, FolderDown, Share2 } from 'lucide-react';
+import { Check, X, Loader2, Wifi, AlertCircle, Download, Upload, FolderDown, Share2 } from 'lucide-react';
 import { THEMES, THEME_IDS, applyTheme } from '../theme';
 import { penRecorder } from '../ink/penRecorder';
 import { shellErases } from '../ink/nativeInk';
@@ -28,24 +28,24 @@ interface SettingsModalProps {
 }
 
 const FIELD = 'w-full h-11 px-3 bg-ui-raised border border-transparent rounded-xl font-mono text-[13px] focus:ring-2 focus:ring-blue-500 focus:outline-none text-gray-800 dark:text-gray-200 select-text';
-const LABEL = 'text-[13px] font-medium text-gray-700 dark:text-gray-300 block mb-1.5';
+const LABEL = 'text-[15px] text-gray-900 dark:text-gray-100 block mb-1.5';
 const NOTE = 'text-[13px] leading-snug text-gray-500 dark:text-gray-400';
-const TITLE = 'text-[15px] leading-snug text-gray-900 dark:text-gray-100';
-const BUTTON = 'flex items-center gap-2 h-10 px-3.5 rounded-xl bg-ui-raised text-sm font-medium text-gray-800 dark:text-gray-100 active:bg-ui-high disabled:opacity-50';
+const TITLE = 'text-[17px] leading-snug text-gray-900 dark:text-gray-100';
+const BUTTON = 'flex items-center gap-2 h-11 px-4 rounded-full bg-ui-raised text-[15px] font-medium text-gray-900 dark:text-gray-100 active:bg-ui-high disabled:opacity-50';
 
 /** A titled group of settings: rows in one panel, a line between them. */
 const Group: React.FC<{ title: string; note?: React.ReactNode; children: React.ReactNode }> = ({ title, note, children }) => (
   <section>
-    <h4 className="px-1 mb-2 text-[15px] font-semibold text-gray-900 dark:text-gray-100">{title}</h4>
-    <div className="rounded-2xl bg-ui-panel divide-y divide-gray-200/70 dark:divide-white/10">{children}</div>
-    {note && <p className={`${NOTE} px-1 mt-2`}>{note}</p>}
+    <h4 className="px-5 mb-2 text-[17px] font-semibold text-gray-900 dark:text-gray-100">{title}</h4>
+    <div className="rounded-[26px] bg-ui-panel divide-y divide-gray-200/70 dark:divide-white/10 overflow-hidden">{children}</div>
+    {note && <p className={`${NOTE} px-5 mt-2`}>{note}</p>}
   </section>
 );
 
-const Row: React.FC<{ children: React.ReactNode }> = ({ children }) => <div className="px-4 py-3">{children}</div>;
+const Row: React.FC<{ children: React.ReactNode }> = ({ children }) => <div className="px-5 py-3.5">{children}</div>;
 
 const Toggle: React.FC<{ checked: boolean; onChange: (v: boolean) => void; title: string; sub?: string }> = ({ checked, onChange, title, sub }) => (
-  <label className="flex items-center justify-between gap-4 px-4 py-3 cursor-pointer">
+  <label className="flex items-center justify-between gap-4 px-5 py-3 min-h-[52px] cursor-pointer">
     <span className="min-w-0">
       <span className={`${TITLE} block`}>{title}</span>
       {sub && <span className={`${NOTE} block mt-0.5`}>{sub}</span>}
@@ -125,11 +125,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose: c
   };
 
   return (
-    <div className="fixed inset-0 bg-black/50 backdrop-blur-sm z-[60] flex items-end sm:items-center justify-center sm:p-4 overscroll-contain" data-no-pan data-viewport-hole>
-      <div role="dialog" aria-modal="true" aria-label="Settings" className="bg-ui-app rounded-t-3xl sm:rounded-3xl w-full sm:max-w-xl shadow-2xl dark:ring-1 dark:ring-white/10 overflow-hidden max-h-[calc(100dvh-16px)] flex flex-col">
-        <div className="flex-shrink-0 px-2 h-14 flex items-center justify-between border-b border-gray-200/80 dark:border-white/10">
-          <button onClick={onClose} className="h-10 px-3 text-[15px] text-gray-600 dark:text-gray-300 rounded-xl">
-            Cancel
+    <div className="fixed inset-0 bg-black/40 z-[60] flex items-end sm:items-center justify-center sm:p-4 overscroll-contain" data-no-pan data-viewport-hole>
+      <div role="dialog" aria-modal="true" aria-label="Settings" className="bg-ui-app rounded-t-[34px] sm:rounded-[34px] w-full sm:max-w-xl shadow-2xl dark:ring-1 dark:ring-white/10 overflow-hidden max-h-[calc(100dvh-16px)] flex flex-col">
+        <div className="flex-shrink-0 px-4 h-[68px] flex items-center justify-between">
+          <button onClick={onClose} title="Cancel" aria-label="Cancel" className="w-11 h-11 rounded-full flex items-center justify-center desk-button text-gray-900 dark:text-gray-100">
+            <X className="w-5 h-5" strokeWidth={2} />
           </button>
           <h3 className="font-semibold text-[17px] text-gray-900 dark:text-gray-100">Settings</h3>
           <button
@@ -137,9 +137,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose: c
               onSave(draft);
               close();
             }}
-            className="h-10 px-3 text-[15px] font-semibold text-blue-600 dark:text-blue-400 rounded-xl"
+            title="Save"
+            aria-label="Save"
+            className="w-11 h-11 rounded-full flex items-center justify-center bg-blue-600 hover:bg-blue-700 text-white active:scale-95 transition"
           >
-            Save
+            <Check className="w-5 h-5" strokeWidth={2.25} />
           </button>
         </div>
 
@@ -315,7 +317,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose: c
                 <button onClick={() => penRecorder.clear()} className={`${BUTTON} text-red-600 dark:text-red-400`}>Clear</button>
               </div>
             )}
-            {recMsg && <p className={`text-[13px] px-4 py-3 break-all ${recMsg.ok ? 'text-gray-500' : 'text-red-600'}`}>{recMsg.msg}</p>}
+            {recMsg && <p className={`text-[13px] px-4 py-3 break-all ${recMsg.ok ? 'text-gray-500 dark:text-gray-400' : 'text-red-600 dark:text-red-400'}`}>{recMsg.msg}</p>}
             <Row>
               <div className={TITLE}>Crash report</div>
               <p className={`${NOTE} mt-0.5`}>
@@ -352,7 +354,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose: c
                 </button>
                 {crash && <button onClick={() => crashLog.clear()} className={`${BUTTON} text-red-600 dark:text-red-400`}>Clear</button>}
               </div>
-              {crashMsg && <p className={`text-[13px] mt-2 break-all ${crashMsg.ok ? 'text-gray-500' : 'text-red-600'}`}>{crashMsg.msg}</p>}
+              {crashMsg && <p className={`text-[13px] mt-2 break-all ${crashMsg.ok ? 'text-gray-500 dark:text-gray-400' : 'text-red-600 dark:text-red-400'}`}>{crashMsg.msg}</p>}
             </Row>
             {canvasState && (
               <Row>

@@ -86,7 +86,7 @@ export const FpsOverlay: React.FC = React.memo(() => {
     >
       <span className={`w-2 h-2 rounded-full ${statusDot}`} />
       <span>{fps.toFixed(0)} FPS</span>
-      <span className="text-[9px] text-white/60">({ms.toFixed(1)} ms)</span>
+      <span className="text-[11px] text-white/60">({ms.toFixed(1)} ms)</span>
     </div>
   );
 });

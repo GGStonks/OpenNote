@@ -1,4 +1,5 @@
 import React from 'react';
+import { tile } from './look';
 import type { LineStyle } from '../types';
 
 /** The line styles, in the pickers' order (drawn by strokeRenderer.ts `dashPattern`). */
@@ -31,7 +32,7 @@ export const LineStylePicker: React.FC<{ value: LineStyle; onChange: (ls: LineSt
         onClick={() => onChange(l.id)}
         title={l.label}
         aria-label={l.label}
-        className={`h-11 rounded-xl border flex items-center justify-center ${value === l.id ? 'border-blue-500 bg-blue-50 text-blue-700 dark:bg-blue-900/30 dark:text-blue-300' : 'border-gray-200 dark:border-gray-600 text-gray-700 dark:text-gray-300'}`}
+        className={`h-11 flex items-center justify-center ${tile(value === l.id)}`}
       >
         <LineStyleIcon style={l.id} />
       </button>

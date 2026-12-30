@@ -1,8 +1,10 @@
 import { splitIntoPages } from '../editor/sheets';
 import { zLayers } from '../editor/zorder';
 import React, { useEffect, useRef, useState } from 'react';
+import { CloseButton } from './CloseButton';
+import { GROUP, SCRIM, SHEET } from './look';
 import { Switch } from './Switch';
-import { X, FileText, FileCode, Printer, Download, Save, Check, FolderDown, Share2, Sparkles, Loader2 } from 'lucide-react';
+import { FileText, FileCode, Printer, Download, Save, Check, FolderDown, Share, Sparkles, Loader2 } from 'lucide-react';
 import { NoteDocument } from '../types';
 import { AppSettings } from '../settings';
 import { convertNoteToLatex, PdfLatexProgress } from '../services/pdfToLatex';
@@ -179,35 +181,35 @@ async function buildSvg(doc: NoteDocument): Promise<string> {
 const FormatCard: React.FC<{ icon: React.ReactNode; title: string; sub: string; busy: boolean; onExport: (mode?: ExportMode) => void; children?: React.ReactNode }> = ({ icon, title, sub, busy, onExport, children }) => {
   const head = (
     <>
-      <div className="p-2.5 rounded-xl mr-3 flex-shrink-0 bg-ui-raised text-gray-600 dark:text-gray-300">{icon}</div>
-      <div className="min-w-0">
-        <div className="font-semibold text-sm text-gray-900 dark:text-gray-100">{title}</div>
-        <div className="text-xs text-gray-500">{sub}</div>
-      </div>
+      <span className="w-7 flex-shrink-0 flex justify-center text-blue-600 dark:text-blue-400">{icon}</span>
+      <span className="min-w-0 flex-1">
+        <span className="block text-[17px] leading-snug text-gray-900 dark:text-gray-100">{title}</span>
+        <span className="block text-[13px] leading-snug text-gray-500 dark:text-gray-400">{sub}</span>
+      </span>
     </>
   );
-  const option = children && <div className="px-3 pb-3 pl-[4.25rem]">{children}</div>;
+  const option = children && <div className="pr-5 pb-3 pl-[3.75rem]">{children}</div>;
   if (!exportOffersBoth()) {
     return (
-      <div className="rounded-2xl border border-gray-200 dark:border-gray-700 hover:border-blue-500 transition">
-        <button disabled={busy} onClick={() => onExport()} className={`w-full flex items-center p-3 text-left disabled:opacity-50 ${children ? 'pb-2' : ''}`}>{head}</button>
+      <div>
+        <button disabled={busy} onClick={() => onExport()} className="w-full flex items-center gap-3 px-4 py-3 min-h-[60px] text-left active:bg-black/5 dark:active:bg-white/10 transition-colors disabled:opacity-40">{head}</button>
         {option}
       </div>
     );
   }
-  const action = 'flex-1 flex items-center justify-center gap-2 h-10 rounded-xl text-sm font-semibold transition disabled:opacity-50';
+  const action = 'w-11 h-11 -my-1 rounded-full flex-shrink-0 flex items-center justify-center text-blue-600 dark:text-blue-400 bg-[rgba(120,120,128,0.12)] dark:bg-[rgba(120,120,128,0.24)] active:scale-95 transition disabled:opacity-40';
   return (
-    <div className="rounded-2xl border border-gray-200 dark:border-gray-700">
-      <div className="flex items-center p-3 pb-2">{head}</div>
-      {option}
-      <div className="flex gap-2 px-3 pb-3">
-        <button disabled={busy} onClick={() => onExport('save')} className={`${action} bg-gray-100 text-gray-800 active:bg-gray-200 dark:bg-ui-raised dark:text-gray-100`}>
-          <FolderDown className="w-4 h-4" /> Save to…
+    <div>
+      <div className="flex items-center gap-3 px-4 py-3 min-h-[60px]">
+        {head}
+        <button disabled={busy} onClick={() => onExport('save')} title="Save to…" aria-label={`Save to…: ${title}`} className={action}>
+          <FolderDown className="w-5 h-5" strokeWidth={1.75} />
         </button>
-        <button disabled={busy} onClick={() => onExport('share')} className={`${action} bg-blue-600 text-white active:bg-blue-700`}>
-          <Share2 className="w-4 h-4" /> Share
+        <button disabled={busy} onClick={() => onExport('share')} title="Share" aria-label={`Share: ${title}`} className={action}>
+          <Share className="w-5 h-5" strokeWidth={1.75} />
         </button>
       </div>
+      {option}
     </div>
   );
 };
@@ -277,15 +279,14 @@ export const SelectionExportModal: React.FC<{
     }
   };
   return (
-    <div className="fixed inset-0 bg-black/50 backdrop-blur-sm z-50 flex items-end sm:items-center justify-center sm:p-4 overscroll-contain" data-no-pan data-viewport-hole>
-      <div className="bg-white dark:bg-ui-panel rounded-t-3xl sm:rounded-3xl w-full sm:max-w-md shadow-2xl border border-gray-200 dark:border-gray-800 overflow-hidden pb-[var(--sa-bottom)] max-h-[calc(100dvh-16px)] flex flex-col">
-        <div className="px-5 py-3.5 border-b border-gray-100 dark:border-gray-800 flex items-center justify-between">
-          <h3 className="font-bold text-base text-gray-900 dark:text-gray-100">Export the selection</h3>
-          <button onClick={onClose} className="p-1.5 text-gray-400 hover:text-gray-600 rounded-full" title="Close">
-            <X className="w-5 h-5" />
-          </button>
+    <div className={SCRIM} data-no-pan data-viewport-hole>
+      <div role="dialog" aria-modal="true" aria-label="Export the selection" className={`${SHEET} sm:max-w-md`}>
+        <div className="flex-shrink-0 pl-6 pr-4 h-[68px] flex items-center justify-between gap-3">
+          <h3 className="font-semibold text-[20px] truncate">Export the selection</h3>
+          <CloseButton onClick={onClose} />
         </div>
-        <div className="p-5 space-y-2.5 flex-1 min-h-0 overflow-y-auto">
+        <div className="px-4 pb-[calc(1.25rem_+_var(--sa-bottom))] flex-1 min-h-0 overflow-y-auto">
+          <div className={GROUP}>
           <FormatCard
             icon={<Download className="w-5 h-5" />}
             title="Vector SVG"
@@ -293,6 +294,7 @@ export const SelectionExportModal: React.FC<{
             busy={busy}
             onExport={(m) => void run(m)}
           />
+          </div>
         </div>
       </div>
     </div>
@@ -349,34 +351,33 @@ export const ExportModal: React.FC<ExportModalProps> = ({ isOpen, onClose, docum
   };
 
   return (
-    <div className="fixed inset-0 bg-black/50 backdrop-blur-sm z-50 flex items-end sm:items-center justify-center sm:p-4 overscroll-contain" data-no-pan data-viewport-hole>
-      <div className="bg-white dark:bg-ui-panel rounded-t-3xl sm:rounded-3xl w-full sm:max-w-md shadow-2xl border border-gray-200 dark:border-gray-800 overflow-hidden pb-[var(--sa-bottom)] max-h-[calc(100dvh-16px)] flex flex-col">
-        <div className="px-5 py-3.5 border-b border-gray-100 dark:border-gray-800 flex items-center justify-between">
-          <h3 className="font-bold text-base text-gray-900 dark:text-gray-100">Export “{doc.title}”</h3>
-          <button onClick={onClose} className="p-1.5 text-gray-400 hover:text-gray-600 rounded-full">
-            <X className="w-5 h-5" />
-          </button>
+    <div className={SCRIM} data-no-pan data-viewport-hole>
+      <div role="dialog" aria-modal="true" aria-label="Export" className={`${SHEET} sm:max-w-md`}>
+        <div className="flex-shrink-0 pl-6 pr-4 h-[68px] flex items-center justify-between gap-3">
+          <h3 className="font-semibold text-[20px] truncate">Export “{doc.title}”</h3>
+          <CloseButton onClick={onClose} />
         </div>
-        <div className="p-5 space-y-2.5 flex-1 min-h-0 overflow-y-auto">
+        <div className="px-4 pb-[calc(1.25rem_+_var(--sa-bottom))] space-y-4 flex-1 min-h-0 overflow-y-auto">
           <SavedNote saved={saved} />
+          <div className={GROUP}>
           <Format
             icon={<FileText className="w-5 h-5" />}
             title="PDF"
-            sub={canMakePdf() ? 'Vector PDF, every page at its own size and orientation' : 'Vector PDF through the system print dialog (Save as PDF / Save to Files)'}
+            sub={canMakePdf() ? 'Vectors, every page at its own size' : 'Vectors, through the system print dialog'}
             onExport={onPdf}
           />
-          <Format icon={<Download className="w-5 h-5" />} title="Vector SVG" sub="All pages, ink, TikZ diagrams and math" onExport={(m) => run(`${b}.svg`, () => buildSvg(doc), 'image/svg+xml', m)} />
-          <Format icon={<FileCode className="w-5 h-5" />} title="LaTeX (.tex)" sub="Compilable document: math, text, TikZ" onExport={(m) => run(`${b}.tex`, buildLatex(doc, includeInk), 'application/x-tex', m)}>
+          <Format icon={<Download className="w-5 h-5" />} title="Vector SVG" sub="All pages in one drawing" onExport={(m) => run(`${b}.svg`, () => buildSvg(doc), 'image/svg+xml', m)} />
+          <Format icon={<FileCode className="w-5 h-5" />} title="LaTeX (.tex)" sub="Math, text and TikZ, ready to compile" onExport={(m) => run(`${b}.tex`, buildLatex(doc, includeInk), 'application/x-tex', m)}>
             <label className="flex items-center justify-between gap-3 py-1 text-[13px] text-gray-600 dark:text-gray-400 cursor-pointer">
-              Include remaining handwriting as TikZ drawings
+              Include handwriting as TikZ
               <Switch checked={includeInk} onChange={setIncludeInk} />
             </label>
           </Format>
           {settings && (
             <Format
               icon={<Sparkles className="w-5 h-5" />}
-              title="Whole Note / PDF → LaTeX via Qwen4 (.tex)"
-              sub="Reads every page (PDFs, handwriting, text, math) with Qwen4 into one .tex document"
+              title="Whole note to LaTeX (.tex)"
+              sub="Qwen4 reads every page: handwriting, PDFs, text and math"
               onExport={exportQwenLatex}
             >
               {qwenProgress && (
@@ -399,17 +400,18 @@ export const ExportModal: React.FC<ExportModalProps> = ({ isOpen, onClose, docum
               )}
             </Format>
           )}
-          <Format icon={<FileText className="w-5 h-5" />} title="Markdown (.md)" sub="Obsidian / GitHub compatible ($$ math, latex code blocks)" onExport={(m) => run(`${b}.md`, buildMarkdown(doc), 'text/markdown', m)} />
-          <Format icon={<Save className="w-5 h-5" />} title="OpenNote file (.opennote)" sub="Full-fidelity note (ink with pressure, blocks) for backup or another device" onExport={(m) => run(`${b}.opennote`, async () => JSON.stringify({ ...doc, files: await filesForBackup([doc]) }), 'application/json', m)} />
+          <Format icon={<FileText className="w-5 h-5" />} title="Markdown (.md)" sub="For Obsidian or GitHub, math between $$" onExport={(m) => run(`${b}.md`, buildMarkdown(doc), 'text/markdown', m)} />
+          <Format icon={<Save className="w-5 h-5" />} title="OpenNote file (.opennote)" sub="The whole note, for a backup or another device" onExport={(m) => run(`${b}.opennote`, async () => JSON.stringify({ ...doc, files: await filesForBackup([doc]) }), 'application/json', m)} />
           {canMakePdf() && (
-            <button disabled={busy} onClick={onPrint} className="w-full flex items-center p-3 rounded-2xl border border-gray-200 dark:border-gray-700 hover:border-blue-500 transition text-left disabled:opacity-50">
-              <div className="p-2.5 rounded-xl mr-3 bg-gray-100 text-gray-600 dark:bg-gray-800"><Printer className="w-5 h-5" /></div>
-              <div>
-                <div className="font-semibold text-sm text-gray-900 dark:text-gray-100">Print…</div>
-                <div className="text-xs text-gray-500">System print dialog (one paper size for all pages)</div>
-              </div>
+            <button disabled={busy} onClick={onPrint} className="w-full flex items-center gap-3 px-4 py-3 min-h-[60px] text-left active:bg-black/5 dark:active:bg-white/10 transition-colors disabled:opacity-40">
+              <span className="w-7 flex-shrink-0 flex justify-center text-blue-600 dark:text-blue-400"><Printer className="w-5 h-5" /></span>
+              <span className="min-w-0 flex-1">
+                <span className="block text-[17px] leading-snug">Print…</span>
+                <span className="block text-[13px] leading-snug text-gray-500 dark:text-gray-400">One paper size for all pages</span>
+              </span>
             </button>
           )}
+          </div>
         </div>
       </div>
     </div>

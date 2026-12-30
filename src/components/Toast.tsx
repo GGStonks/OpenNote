@@ -76,27 +76,22 @@ export const ToastContainer: React.FC = () => {
           <div
             key={t.id}
             onClick={() => toast.dismiss(t.id)}
-            className={`pointer-events-auto flex items-center gap-3 px-4 py-3 rounded-2xl cursor-pointer select-none pop-enter shadow-xl border text-sm font-medium transition-all active:scale-95 ${
-              isError
-                ? 'bg-red-600/90 text-white border-red-500/50 backdrop-blur-xl'
-                : isSuccess
-                ? 'bg-emerald-600/90 text-white border-emerald-500/50 backdrop-blur-xl'
-                : isWarning
-                ? 'bg-amber-600/90 text-white border-amber-500/50 backdrop-blur-xl'
-                : 'glass-pill text-gray-900 dark:text-gray-100'
-            }`}
+            role={isError ? 'alert' : 'status'}
+            className="pointer-events-auto glass-panel flex items-center gap-2.5 pl-4 pr-1.5 min-h-[48px] rounded-[24px] cursor-pointer select-none pop-enter text-[15px] text-gray-900 dark:text-gray-100"
           >
-            {isError && <AlertCircle className="w-5 h-5 flex-shrink-0" strokeWidth={1.75} />}
-            {isSuccess && <CheckCircle2 className="w-5 h-5 flex-shrink-0" strokeWidth={1.75} />}
-            {isWarning && <AlertTriangle className="w-5 h-5 flex-shrink-0" strokeWidth={1.75} />}
+            {isError && <AlertCircle className="w-5 h-5 flex-shrink-0 text-red-600 dark:text-red-400" strokeWidth={1.75} />}
+            {isSuccess && <CheckCircle2 className="w-5 h-5 flex-shrink-0 text-green-600 dark:text-green-400" strokeWidth={1.75} />}
+            {isWarning && <AlertTriangle className="w-5 h-5 flex-shrink-0 text-amber-600 dark:text-amber-400" strokeWidth={1.75} />}
             {!isError && !isSuccess && !isWarning && <Info className="w-5 h-5 flex-shrink-0 text-blue-500" strokeWidth={1.75} />}
-            <span className="truncate max-w-[320px] sm:max-w-md whitespace-pre-wrap">{t.msg}</span>
+            <span className="min-w-0 max-w-[320px] sm:max-w-md py-3 leading-snug whitespace-pre-wrap break-words">{t.msg}</span>
             <button
               onClick={(e) => {
                 e.stopPropagation();
                 toast.dismiss(t.id);
               }}
-              className="p-1 rounded-lg opacity-60 hover:opacity-100 transition-opacity ml-1"
+              title="Dismiss"
+              aria-label="Dismiss"
+              className="w-9 h-11 flex-shrink-0 flex items-center justify-center text-gray-500 dark:text-gray-400"
             >
               <X className="w-4 h-4" strokeWidth={1.75} />
             </button>

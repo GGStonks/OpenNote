@@ -109,18 +109,17 @@ pub fn cast_camera() -> Option<[f64; 3]> {
     (cam[0] > 0.0).then_some(cam)
 }
 
-/// Placements a cast snapshot carries at most (those meeting the device's screen and half a
+/// Placements a cast carries at most (those meeting the device's screen and half a
 /// screen around it): bounded by the screen, never by the note's length.
 const CAST_PAGES: usize = 24;
 
-/// A placement a cast snapshot carries: where it sits on the surface, its paper, its scene, its id.
-type CastPick = ([f64; 2], Option<canvas::Paper>, Option<Arc<Scene>>, String);
+/// A placement a cast carries: where it sits on the surface, its own part of it, its paper, its
+/// scene, its id.
+type CastPick = ([f64; 2], Option<[f64; 4]>, Option<canvas::Paper>, Option<Arc<Scene>>, String);
 
-/// The cast viewers' snapshot (canvas::cast): the pages near the view, their paper and ink. With
-/// `last`, None when nothing changed since the snapshot `last` names (the pages, their scenes,
-/// the screen), and `last` set to this one.
-pub fn cast_document(last: Option<&mut u64>) -> Option<Vec<u8>> {
-    use std::hash::{Hash, Hasher};
+/// The note as the cast's viewers are to show it (canvas::cast): the pages near the view, their
+/// paper and ink. None before the canvas shows one.
+pub fn cast_note() -> Option<opennote_remote::Note> {
     let (device, view_px, [k, x, y]) = *lock(&CAST_SCREEN);
     if k.is_nan() || k <= 0.0 {
         return None;
@@ -155,48 +154,23 @@ pub fn cast_document(last: Option<&mut u64>) -> Option<Vec<u8>> {
                         return None;
                     }
                 }
-                Some((at, pl.paper, p.scenes.get(&pl.page).map(|h| h.scene.clone()), pl.page.clone()))
+                Some((at, pl.bx, pl.paper, p.scenes.get(&pl.page).map(|h| h.scene.clone()), pl.page.clone()))
             })
             .take(CAST_PAGES)
             .collect();
         Some((frame.clear, picked))
     })?;
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    for v in [device[0], device[1], view_px] {
-        v.to_bits().hash(&mut h);
-    }
-    clear.map(|c| [c.r, c.g, c.b, c.a].map(f32::to_bits)).hash(&mut h);
-    for (at, paper, scene, id) in &picked {
-        id.hash(&mut h);
-        at.map(f64::to_bits).hash(&mut h);
-        paper.is_some().hash(&mut h);
-        if let Some(pp) = paper {
-            pp.style.hash(&mut h);
-            pp.dark.hash(&mut h);
-            pp.width.to_bits().hash(&mut h);
-            pp.height.to_bits().hash(&mut h);
-            pp.origin.map(f32::to_bits).hash(&mut h);
-            pp.base.map(f32::to_bits).hash(&mut h);
-            pp.pattern.map(|p| p.map(f32::to_bits)).hash(&mut h);
-        }
-        scene.as_ref().map(|s| Arc::as_ptr(s) as usize).hash(&mut h);
-    }
-    let key = h.finish();
-    if let Some(l) = last {
-        if *l == key {
-            return None;
-        }
-        *l = key;
-    }
-    let pages: Vec<canvas::cast::CastPage> = picked
-        .iter()
-        .map(|(at, paper, scene, _)| canvas::cast::CastPage {
-            at: *at,
-            paper: paper.as_ref(),
-            scene: scene.as_deref(),
+    let pages = picked
+        .into_iter()
+        .map(|(at, part, paper, scene, id)| opennote_remote::NotePage {
+            id,
+            place: canvas::cast::place(at, part, paper.as_ref()),
+            // The scene's address: `ink` keeps the scene, so no other gets it meanwhile.
+            version: scene.as_ref().map_or(0, |s| Arc::as_ptr(s) as u64),
+            ink: Arc::new(move || scene.as_deref().map(canvas::cast::ink).unwrap_or_default()),
         })
         .collect();
-    Some(canvas::cast::encode(device, view_px, clear, &pages))
+    Some(opennote_remote::Note { head: canvas::cast::head(device, view_px, clear), pages })
 }
 
 /// The pictures' files the page sent (`canvasImage`), shared by every host made: a host made
@@ -470,6 +444,14 @@ pub(crate) fn set_overlay_spec(
     (attached(), caps, ops)
 }
 
+/// The overlay as a scene of its own (surface px); None: nothing over the notes.
+pub(crate) fn set_overlay(scene: Option<Scene>) {
+    with_page(|p| {
+        p.overlay = scene.map(Arc::new);
+        p.overlay_changed = true;
+    });
+}
+
 /// Clears any GPU selection glow / drag scene.
 pub(crate) fn clear_selection() {
     with_page(|p| {
@@ -546,7 +528,16 @@ pub(crate) fn set_selection_strokes(
 
 /// The scene of page `id` (None: it goes). Returns at once.
 pub fn put_scene(id: &str, scene: Option<Scene>) {
+    put_scene_with(id, scene, None);
+}
+
+/// `put_scene`, and with it the overlay from then on (Some): both on the same frame.
+fn put_scene_with(id: &str, scene: Option<Scene>, overlay: Option<Option<Scene>>) {
     with_page(|p| {
+        if let Some(o) = overlay {
+            p.overlay = o.map(Arc::new);
+            p.overlay_changed = true;
+        }
         let old = match scene {
             Some(s) => {
                 let bytes = held_bytes(&s);
@@ -1391,6 +1382,7 @@ thread_local! {
 fn draw_locked(present_ms: f64) -> bool {
     // An eraser the shell feeds: the ink as it has it by now, on this frame.
     crate::eraser::frame();
+    crate::highlight::frame();
     // The camera first (its own lock): advanced to the frame's time whether or not a host draws.
     let t_cam = clock_ms();
     let placed = crate::viewport_service::draw_tick(present_ms);
@@ -1842,8 +1834,9 @@ pub fn canvas_scene(meta: &str) -> Result<(String, Vec<u8>), String> {
 /// meta `{ page, strokes: [{ k, n?, s? }] }` in z-order, `k` each stroke object's key, `s` its
 /// style and `n` its point count, sent only for a stroke the canvas does not have yet (else its
 /// key `k` alone); data the points of those, f64 x, y, pressure, t (t NaN: none), n per stroke
-/// in order. A key the canvas does not hold is answered `missing` (nothing changes; the page
-/// sends them all). No strokes: the page's scene goes, unless `keep` (a sheet without ink: known
+/// in order. A key the canvas does not hold is looked up in Rust's copy of the note
+/// (document_service.rs), which has the open note's strokes already: a note's ink crosses the
+/// bridge once. One neither has is answered `missing` (nothing changes; the page sends them all). No strokes: the page's scene goes, unless `keep` (a sheet without ink: known
 /// empty, nothing to ask for). The reply's `dropped`: scenes that went for memory meanwhile
 /// (ADR-007; the page sends them again when they come near).
 pub fn canvas_scene_bin(meta: &str, data: &[u8]) -> Result<(String, Vec<u8>), String> {
@@ -1938,49 +1931,89 @@ pub fn canvas_scene_bin(meta: &str, data: &[u8]) -> Result<(String, Vec<u8>), St
         map.get(&k).map(|&i| &held[i].1)
     };
     let mut resolved: Vec<Option<StrokeOps>> = Vec::with_capacity(r.strokes.len());
-    let mut missing: Vec<u64> = Vec::new();
+    let mut unknown: HashSet<u64> = HashSet::new();
     for h in &r.strokes {
-        if h.s.is_some() {
-            resolved.push(None);
-        } else if let Some(op) = lookup(h.k) {
-            resolved.push(Some(op.clone()));
-        } else {
-            missing.push(h.k);
+        let op = if h.s.is_some() { None } else { lookup(h.k).cloned() };
+        if h.s.is_none() && op.is_none() {
+            unknown.insert(h.k);
         }
+        resolved.push(op);
     }
+    let copy = document_service::strokes_by_key(&unknown);
+    let missing: Vec<u64> = unknown.into_iter().filter(|k| !copy.contains_key(k)).collect();
     if !missing.is_empty() {
         return Ok((
             json!({ "ok": false, "missing": missing }).to_string(),
             Vec::new(),
         ));
     }
-    // The new strokes' ops, built on the bridge's thread, no lock held.
-    let mut at = 0;
-    let mut built = 0;
-    let mut ops_vec: Vec<(u64, StrokeOps)> = Vec::with_capacity(r.strokes.len());
-    for (h, cached) in r.strokes.into_iter().zip(resolved) {
-        let o = match h.s {
-            Some(mut st) => {
-                st.points = vals[at * 4..(at + h.n) * 4]
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|c| model::Point {
-                        x: c[0],
-                        y: c[1],
-                        pressure: c[2],
-                        t: if c[3].is_nan() { None } else { Some(c[3]) },
-                        ..Default::default()
-                    })
-                    .collect();
-                at += h.n;
-                built += 1;
-                Arc::new(renderer::builder::build_stroke_ops(&st))
-            }
-            None => cached.expect("missing checked above"),
-        };
-        ops_vec.push((h.k, o));
+    // The new strokes' ops, built on the bridge's thread and others beside it, no lock held.
+    enum From<'a> {
+        Held(StrokeOps),
+        Sent(&'a Stroke, &'a [f64]),
+        Copy(document_service::DocStroke),
     }
+    let mut at = 0;
+    let from: Vec<(u64, From)> = r
+        .strokes
+        .iter()
+        .zip(resolved)
+        .map(|(h, cached)| {
+            let f = match (&h.s, cached) {
+                (Some(st), _) => {
+                    let pts = &vals[at * 4..(at + h.n) * 4];
+                    at += h.n;
+                    From::Sent(st, pts)
+                }
+                (None, Some(ops)) => From::Held(ops),
+                (None, None) => From::Copy(copy[&h.k].clone()),
+            };
+            (h.k, f)
+        })
+        .collect();
+    let built = from.iter().filter(|(_, f)| !matches!(f, From::Held(_))).count();
+    // Highlighters come: one drawn over the notes until now (highlight.rs) gives way to them.
+    let highlighters: Vec<[f64; 2]> = if crate::highlight::waiting() {
+        from.iter()
+            .filter_map(|(_, f)| match f {
+                From::Sent(st, pts) if st.tool == "highlighter" => pts.first_chunk().copied(),
+                From::Copy(s) if s.meta().tool == "highlighter" => s.first(),
+                _ => None,
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let ops_vec: Vec<(u64, StrokeOps)> = crate::par::map(
+        &from,
+        |(_, f)| match f {
+            From::Held(_) => 0,
+            From::Sent(_, pts) => pts.len() / 4,
+            From::Copy(s) => s.len(),
+        },
+        |(k, f)| {
+            let ops = match f {
+                From::Held(ops) => ops.clone(),
+                From::Sent(st, pts) => {
+                    let points = pts
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|c| model::Point {
+                            x: c[0],
+                            y: c[1],
+                            pressure: c[2],
+                            t: if c[3].is_nan() { None } else { Some(c[3]) },
+                            ..Default::default()
+                        })
+                        .collect();
+                    Arc::new(renderer::builder::build_stroke_ops(&Stroke { points, ..(*st).clone() }))
+                }
+                From::Copy(s) => Arc::new(renderer::builder::build_stroke_ops(&s.stroke())),
+            };
+            (*k, ops)
+        },
+    );
     let strokes = ops_vec.len();
     let pictured = r.z.is_some();
     let put = lock(&SCENE_PUT);
@@ -1994,7 +2027,8 @@ pub fn canvas_scene_bin(meta: &str, data: &[u8]) -> Result<(String, Vec<u8>), St
     lock(&SCENE_OPS)
         .get_or_insert_with(Default::default)
         .insert(r.page.clone(), page);
-    put_scene(&r.page, Some(scene));
+    let overlay = crate::highlight::landed(&highlighters).then(crate::highlight::shown);
+    put_scene_with(&r.page, Some(scene), overlay);
     drop(put);
     // A scene with pictures may leave files no scene shows any more: a PDF page drawn again at
     // another zoom replaces the earlier drawing (docs/native-editor.md S1). They go now, not when

@@ -7,8 +7,8 @@ import { Folder, NoteDocument } from './types';
 export type SortKey = 'modified-desc' | 'modified-asc' | 'created-desc' | 'created-asc' | 'title-asc' | 'title-desc';
 
 export const SORT_OPTIONS: { id: SortKey; group: string; label: string }[] = [
-  { id: 'modified-desc', group: 'Last modified', label: 'Newest first' },
-  { id: 'modified-asc', group: 'Last modified', label: 'Oldest first' },
+  { id: 'modified-desc', group: 'Modified', label: 'Newest first' },
+  { id: 'modified-asc', group: 'Modified', label: 'Oldest first' },
   { id: 'created-desc', group: 'Created', label: 'Newest first' },
   { id: 'created-asc', group: 'Created', label: 'Oldest first' },
   { id: 'title-asc', group: 'Title', label: 'A → Z' },

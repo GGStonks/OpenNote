@@ -1,16 +1,13 @@
 //! Mirroring service for OpenNote (`crates/remote` integration in `crates/native`).
 
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use opennote_remote::{
-    CameraPayload, LaserPointerPayload, CAMERA_FLAG_CLEAN, MirrorBroadcaster, PointData, StrokeCommitPayload,
-    StrokeLiveAddPayload, ToolType, DEFAULT_PORT,
+    CameraPayload, DrawingPayload, LaserPointerPayload, MirrorBroadcaster, StrokeEndPayload, StrokeLivePayload,
+    CAMERA_FLAG_CLEAN, DEFAULT_PORT, DRAWING_ID,
 };
 
-/// How often a cast's viewers are sent what changed in the note near the view.
-const CAST_SYNC: Duration = Duration::from_millis(200);
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -187,12 +184,10 @@ pub fn mirror_start(meta: &str) -> Result<(String, Vec<u8>), String> {
         .map_err(|e| format!("failed to build tokio runtime: {e}"))?;
 
     let broadcaster = MirrorBroadcaster::new(&pin);
-    // A viewer that connects gets the note near the view at once; then, while any is connected,
-    // what changed (a stroke, other pages in view, a rotation) every `CAST_SYNC`.
-    broadcaster.set_snapshot_provider(Arc::new(|| crate::canvas_service::cast_document(None)));
+    // Each viewer is sent the note near the view, then what changes in it (crates/remote note.rs).
+    broadcaster.set_note_provider(Arc::new(crate::canvas_service::cast_note));
     broadcaster.set_picture_provider(Arc::new(|key, width| crate::canvas_service::library().for_viewer(key, width)));
     let b_clone = broadcaster.clone();
-    let b_sync = broadcaster.clone();
 
     // Bind listener with automatic port fallback if busy
     let bind_addr: SocketAddr = format!("0.0.0.0:{initial_port}")
@@ -212,23 +207,8 @@ pub fn mirror_start(meta: &str) -> Result<(String, Vec<u8>), String> {
         .name("opennote-mirror".into())
         .spawn(move || {
             rt.block_on(async move {
-                let sync = async move {
-                    let mut last = 0u64;
-                    let mut tick = tokio::time::interval(CAST_SYNC);
-                    loop {
-                        tick.tick().await;
-                        if b_sync.client_count() == 0 {
-                            last = 0;
-                            continue;
-                        }
-                        if let Some(doc) = crate::canvas_service::cast_document(Some(&mut last)) {
-                            b_sync.broadcast_document_sync(doc);
-                        }
-                    }
-                };
                 tokio::select! {
                     _ = b_clone.serve_listener(listener) => {}
-                    _ = sync => {}
                     _ = &mut shutdown_rx => {}
                 }
             });
@@ -257,6 +237,7 @@ pub fn mirror_start(meta: &str) -> Result<(String, Vec<u8>), String> {
         }
     }
 
+    *CAST.write().unwrap_or_else(|e| e.into_inner()) = Some(broadcaster.clone());
     *guard = Some(ActiveSession {
         broadcaster,
         url,
@@ -275,6 +256,7 @@ pub fn mirror_stop(_meta: &str) -> Result<(String, Vec<u8>), String> {
     if let Some(session) = guard.take() {
         let _ = session.shutdown_tx.send(());
     }
+    *CAST.write().unwrap_or_else(|e| e.into_inner()) = None;
     MIRROR_ACTIVE.store(false, std::sync::atomic::Ordering::Release);
     Ok((json!({ "active": false }).to_string(), Vec::new()))
 }
@@ -357,6 +339,20 @@ pub fn mirror_status(_meta: &str) -> Result<(String, Vec<u8>), String> {
     Ok((resp.to_string(), Vec::new()))
 }
 
+/// The cast to send to, apart from SESSION: that lock is held while the address and its QR code are
+/// looked up (`mirror_status`), and what the pen wrote meanwhile was not sent.
+static CAST: RwLock<Option<MirrorBroadcaster>> = RwLock::new(None);
+
+/// Runs `f` with the cast when a viewer watches it.
+fn watched(f: impl FnOnce(&MirrorBroadcaster)) {
+    if !active() {
+        return;
+    }
+    if let Some(b) = CAST.read().unwrap_or_else(|e| e.into_inner()).as_ref().filter(|b| b.receiver_count() > 0) {
+        f(b);
+    }
+}
+
 /// Whether a cast is on (the render thread then sends its camera each frame).
 pub fn active() -> bool {
     MIRROR_ACTIVE.load(std::sync::atomic::Ordering::Relaxed)
@@ -368,11 +364,8 @@ pub fn broadcast_camera(k: f64, x: f64, y: f64) {
     if !active() {
         return;
     }
-    let guard = match session_lock().try_lock() {
-        Ok(g) => g,
-        Err(_) => return,
-    };
-    let Some(s) = guard.as_ref() else { return };
+    let cast = CAST.read().unwrap_or_else(|e| e.into_inner());
+    let Some(b) = cast.as_ref() else { return };
     // Only a camera that moved (the canvas draws more often than it moves; at rest nothing goes).
     // A viewer connecting later is sent the last one (the broadcaster keeps it).
     {
@@ -382,7 +375,7 @@ pub fn broadcast_camera(k: f64, x: f64, y: f64) {
         }
         *last = [k, x, y];
     }
-    send_camera(&s.broadcaster, k, x, y);
+    send_camera(b, k, x, y);
 }
 
 /// The last camera sent to the viewers (scale, left, top; NaN before the first).
@@ -422,67 +415,151 @@ pub fn mirror_clean(meta: &str) -> Result<(String, Vec<u8>), String> {
     Ok(("{}".into(), Vec::new()))
 }
 
-/// Broadcast live pen point sample (`width` page px, `color_rgba` as the pen's).
-pub fn broadcast_live_point(stroke_id: u32, x: f32, y: f32, pressure: f32, t_ms: f32, width: f32, color_rgba: u32) {
-    let guard = match session_lock().try_lock() {
-        Ok(g) => g,
-        Err(_) => return,
-    };
-    let Some(s) = guard.as_ref() else { return };
-    if s.broadcaster.receiver_count() == 0 {
-        return;
-    }
-
-    s.broadcaster.broadcast_live_points(StrokeLiveAddPayload {
-        stroke_id,
-        tool_type: ToolType::Pen,
-        color_rgba,
-        base_width: width,
-        points: vec![PointData {
-            x,
-            y,
-            pressure,
-            t_ms,
-        }],
-    });
+/// A stroke's number for the viewers, and what they are told of it.
+pub struct CastStroke {
+    id: u32,
+    color_rgba: u32,
+    /// The settled points sent so far.
+    settled: u32,
+    lifted: bool,
 }
 
-/// Broadcast stroke commit.
-pub fn broadcast_stroke_commit(stroke_id: u32, page_id: &str, stroke_key: u64, bbox: [f32; 4]) {
-    let guard = match session_lock().try_lock() {
-        Ok(g) => g,
-        Err(_) => return,
-    };
-    let Some(s) = guard.as_ref() else { return };
-    if s.broadcaster.receiver_count() == 0 {
-        return;
+/// Strokes of the shells' own samples have numbers below this, the page's (`mirror_ink`) from here.
+const PAGE_IDS: u32 = 1 << 31;
+
+/// The shells' strokes whose pen has lifted, until the page says their ink is in the note.
+static LIFTED: Mutex<std::collections::VecDeque<u32>> = Mutex::new(std::collections::VecDeque::new());
+
+impl CastStroke {
+    pub fn new(color_rgba: u32) -> Self {
+        static STROKES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+        let id = STROKES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % (PAGE_IDS - 1) + 1;
+        CastStroke { id, color_rgba, settled: 0, lifted: false }
     }
 
-    s.broadcaster.broadcast_stroke_commit(StrokeCommitPayload {
-        stroke_id,
-        page_id: page_id.to_string(),
-        stroke_key,
-        bbox,
-    });
+    /// The line now (`live.rs` `update`: x, y, radius in view units, the first `fresh` settled since
+    /// the last time), `view` turning surface px into view units (left, top, scale).
+    pub fn line(&mut self, line: &[f64], fresh: usize, view: [f64; 3]) {
+        let base = self.settled;
+        self.settled += fresh as u32;
+        watched(|b| b.broadcast_live(live_line(self.id, self.color_rgba, false, base, fresh, line, view)));
+    }
+
+    /// The finished line, whole: shown until the note holds the stroke (`mirror_ink` "e").
+    pub fn finished(&mut self, line: &[f64], view: [f64; 3]) {
+        if !std::mem::replace(&mut self.lifted, true) && active() {
+            let mut waiting = LIFTED.lock().unwrap_or_else(|e| e.into_inner());
+            waiting.push_back(self.id);
+            // The page never said of these (no cast was on, or it went): the viewers let go of them.
+            while waiting.len() > 64 {
+                waiting.pop_front();
+            }
+        }
+        watched(|b| b.broadcast_live(live_line(self.id, self.color_rgba, true, 0, line.len() / 3, line, view)));
+    }
+
+    /// The note holds the stroke.
+    pub fn stored(&self) {
+        end(self.id, false);
+    }
+}
+
+impl Drop for CastStroke {
+    /// A stroke given up before its lift (cancelled, or snapped to a shape) goes at once.
+    fn drop(&mut self) {
+        if !self.lifted {
+            end(self.id, true);
+        }
+    }
+}
+
+fn live_line(stroke_id: u32, color_rgba: u32, lifted: bool, base: u32, fresh: usize, line: &[f64], [ox, oy, k]: [f64; 3]) -> StrokeLivePayload {
+    let points = line.chunks_exact(3).map(|p| [((p[0] - ox) / k) as f32, ((p[1] - oy) / k) as f32, (p[2] / k) as f32]).collect();
+    StrokeLivePayload { stroke_id, lifted, color_rgba, base, fresh: fresh as u32, points }
+}
+
+fn end(stroke_id: u32, dropped: bool) {
+    watched(|b| b.broadcast_end(StrokeEndPayload { stroke_id, dropped }));
+}
+
+/// What the page sent the shell's ink layer (src/ink/nativeInk.ts: `b`, `u`, `f`, `d`, `e`, `c`), for
+/// the viewers: finger strokes, highlighters, shapes and lassos, and the ends of every stroke. `ox`,
+/// `oy`, `k`: surface px to the messages' view units.
+pub fn mirror_ink(meta: &str) -> Result<(String, Vec<u8>), String> {
+    #[derive(Deserialize)]
+    struct Req {
+        ink: Vec<String>,
+        ox: f64,
+        oy: f64,
+        k: f64,
+    }
+    /// The page's stroke being written: its number, colour, settled points.
+    static WRITING: Mutex<(u32, u32, u32)> = Mutex::new((0, 0, 0));
+    let r: Req = serde_json::from_str(meta).map_err(|e| format!("mirrorInk: {e}"))?;
+    if r.k.is_nan() || r.k <= 0.0 {
+        return Err("mirrorInk: no scale".into());
+    }
+    let view = [r.ox, r.oy, r.k];
+    let mut writing = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+    for m in &r.ink {
+        let (kind, rest) = m.split_once(',').unwrap_or((m, ""));
+        let numbers = || rest.split(',').map(|v| v.parse::<f64>().unwrap_or(0.0)).collect::<Vec<f64>>();
+        match kind {
+            // b,r,g,b,a,variable,clip x4,id
+            "b" => {
+                let v = numbers();
+                if v.len() >= 10 {
+                    let c = u32::from_be_bytes([v[0] as u8, v[1] as u8, v[2] as u8, (v[3] * 255.0).round() as u8]);
+                    *writing = (PAGE_IDS + v[9] as u32, c, 0);
+                }
+            }
+            "u" => {
+                let v = numbers();
+                let (id, color, base) = *writing;
+                let fresh = v[0].max(0.0) as usize;
+                writing.2 += fresh as u32;
+                watched(|b| b.broadcast_live(live_line(id, color, false, base, fresh, &v[1..], view)));
+            }
+            "f" => {
+                let v = numbers();
+                if writing.0 == PAGE_IDS + v[0] as u32 {
+                    watched(|b| b.broadcast_live(live_line(writing.0, writing.1, true, 0, v.len() / 3, &v[1..], view)));
+                }
+            }
+            // d,clip x4,commands
+            "d" => {
+                let commands = rest.splitn(5, ',').nth(4).unwrap_or("").to_string();
+                let [ox, oy, k] = view.map(|v| v as f32);
+                watched(|b| b.broadcast_drawing(DrawingPayload { ox, oy, k, commands }));
+            }
+            // The note holds it: a stroke of the page's, of the shell's (`e,r`: the oldest lifted), or
+            // the drawing.
+            "e" if rest.is_empty() => end(DRAWING_ID, false),
+            "e" if rest == "r" => {
+                if let Some(id) = LIFTED.lock().unwrap_or_else(|e| e.into_inner()).pop_front() {
+                    end(id, false);
+                }
+            }
+            "e" => end(PAGE_IDS + numbers()[0] as u32, false),
+            // Given up: a shell's stroke whose pen had lifted, or what the page was drawing.
+            "c" if rest == "r" => {
+                if let Some(id) = LIFTED.lock().unwrap_or_else(|e| e.into_inner()).pop_back() {
+                    end(id, true);
+                }
+            }
+            "c" => {
+                end(DRAWING_ID, true);
+                end(writing.0, true);
+            }
+            _ => {}
+        }
+    }
+    Ok(("{}".into(), Vec::new()))
 }
 
 /// Broadcast laser pointer movement.
 pub fn broadcast_laser(x: f32, y: f32, intensity: f32, color_rgba: u32) {
-    let guard = match session_lock().try_lock() {
-        Ok(g) => g,
-        Err(_) => return,
-    };
-    let Some(s) = guard.as_ref() else { return };
-    if s.broadcaster.receiver_count() == 0 {
-        return;
-    }
-
-    s.broadcaster.broadcast_laser(LaserPointerPayload {
-        x,
-        y,
-        intensity,
-        color_rgba,
-    });
+    watched(|b| b.broadcast_laser(LaserPointerPayload { x, y, intensity, color_rgba }));
 }
 
 #[cfg(test)]

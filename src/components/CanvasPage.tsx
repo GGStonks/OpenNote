@@ -14,7 +14,7 @@ import { crashLog } from '../services/crashLog';
 import { SampleDensifier } from '../ink/densify';
 import { RecordedSample, penRecorder } from '../ink/penRecorder';
 import { PencilListener, PencilSample, nativePencil } from '../ink/nativePencil';
-import { InkTransform, LaserLook, NativeInk, ShellLine, nativeInkUnit, onShellErase, shellDrawsLaser, shellEraseBegin, shellErases, shellLaserBegin, shellLaserEnd } from '../ink/nativeInk';
+import { InkTransform, LaserLook, NativeInk, ShellLine, nativeInkUnit, onShellErase, shellComputesLine, shellDrawsLaser, shellEraseBegin, shellErases, shellLaserBegin, shellLaserEnd } from '../ink/nativeInk';
 import { loadSettings } from '../settings';
 import { record } from '../ink/inkRecorder';
 import { tileWork } from '../editor/tileWork';
@@ -25,15 +25,17 @@ import {
   SmartPenOptions, SmartPenState, SnapCache, beginSmartPen, findSnapKind, moveSmartPen, smartPenMeasure, smartPenShape, smartPenStroke, snapCacheFor,
 } from '../editor/smartPen';
 import { prewarmTools } from '../editor/prewarm';
-import { ShapeHandle, SnapAdjust, adjustSnappedShape, dragHandle, shapeHandles } from '../editor/shapeEdit';
+import { ShapeHandle, SnapAdjust, adjustSnappedShape, closesAt, dragHandle, handlesOnly, shapeHandles } from '../editor/shapeEdit';
 import { XY } from '../ink/spline';
 import { haptic } from '../platform';
-import { cameraFeed, canvasFellBack, canvasHealth, deskRgba, documentErase, documentEraseCheck, documentDraw, documentDrawCheck, documentHandle, documentInStep, documentNative, documentPen, documentSnap, documentSelect, documentSnapCheck, documentTransform, documentTransformCheck, documentStart, documentStop, fallBackFromNativeCanvas, forgetImage, imageKey, mirrorLaser, rustCanvasImageStatus, rustGetCanvasStats, rustSetCanvasFrame, rustSetCanvasOverlay, rustSetCanvasScene, rustSetCanvasSelection } from '../services/rustCore';
+import { cameraFeed, canvasFellBack, canvasHealth, deskRgba, documentErase, documentEraseCheck, documentDraw, documentDrawCheck, documentHandle, documentInStep, documentNative, documentPen, documentSnap, documentSelect, documentSnapCheck, documentTransform, documentTransformCheck, documentStart, documentStop, fallBackFromNativeCanvas, forgetImage, imageKey, mirrorLaser, rustCanvasImageStatus, rustGetCanvasStats, rustHas, rustSetCanvasFrame, rustSetCanvasOverlay, rustSetCanvasScene, rustSetCanvasSelection } from '../services/rustCore';
 import { useCanvasPageStream, useSheetWindow } from '../services/canvasPages';
 import { GestureBus } from '../editor/gestures';
 import {
   Selection, computeBounds, normDeg, resetRotation, shownDeg, selectInLasso, selectionRotation, singleBlockSelection, textHeight, transformSelection,
+  shapeAt,
 } from '../editor/selection';
+import { TAP_MAX_MS } from '../editor/viewportMath';
 import { HANDLE_DOT, ImageBlockView, LatexBlockView, RESIZE_HANDLES, TextBlockView, handleBox, layoutZoom } from './Blocks';
 import { checkboxAt, compactParas, paragraphsOf, parasOf } from '../editor/richText';
 import { SheetBox, SurfaceLayout, sheetIndexAt } from '../editor/sheets';
@@ -139,6 +141,37 @@ const rgbOf = (hex: string): [number, number, number] => {
   const n = parseInt(hex.slice(1, 7), 16) || 0;
   return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
 };
+
+/** `pts` with points at most `step` apart between them (crates/native eraser.rs `along`). */
+function along(pts: XY[], step: number): XY[] {
+  const out = [pts[0]];
+  for (let i = 1; i < pts.length; i++) {
+    const a = pts[i - 1], b = pts[i];
+    const m = Math.max(1, Math.ceil(Math.hypot(b.x - a.x, b.y - a.y) / step));
+    for (let k = 1; k <= m; k++) out.push({ x: a.x + ((b.x - a.x) * k) / m, y: a.y + ((b.y - a.y) * k) / m });
+  }
+  return out;
+}
+
+/** Ink too dark to read on darkened paper (the pen's own near-black, and anything about as dark). */
+const isDarkInk = (hex: string | undefined): boolean => {
+  if (!hex || !/^#[0-9a-f]{6}/i.test(hex)) return false;
+  const [r, g, b] = rgbOf(hex);
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b < 72;
+};
+
+/**
+ * Whether a note reads on white paper turned dark: most of its ink is light, or, while nothing is
+ * written, the pen is. Handwriting in the pen's near-black on it was all but invisible (1.1:1).
+ */
+export function readsOnDark(pages: NotePage[], pen: string): boolean {
+  let dark = 0, light = 0;
+  for (const p of pages) {
+    for (const s of p.strokes) isDarkInk(s.color) ? dark++ : light++;
+    for (const t of p.textBlocks ?? []) isDarkInk(t.color) ? dark++ : light++;
+  }
+  return dark + light ? light > dark : !isDarkInk(pen);
+}
 
 /** The paper's colour as #RRGGBB (named colours or any colour). */
 export function paperHex(c: PaperColor | undefined, adaptDark = false): string {
@@ -355,12 +388,19 @@ function smoothAt(zoom: number): boolean {
 }
 /** The selection box's frame (screen px): line width, corner radius, dash and gap. */
 const SEL_BORDER = 2;
+/** How far (CSS px) from a shape's line a finger's tap, and the Draw tool's, still picks it. */
+const FINGER_REACH = 16;
+const PEN_REACH = 6;
+/** The hand resting beside the pen taps nothing for this long after it. */
+const PALM_AFTER_PEN_MS = 600;
 const SEL_RADIUS = 5;
 const SEL_DASH = [6, 4];
 
 /** Hold-to-snap: how long the Draw tool / the pen must be held still at the end of a stroke (ms). */
 const SHAPE_HOLD_MS = 450;
 const PEN_HOLD_MS = 1000;
+/** The hold is counted in steps of this, so a stuck page does not count as a still pen. */
+const HOLD_TICK_MS = 100;
 
 /** A rotation within this many degrees of a multiple of 15° (0° included) snaps to it. */
 const ROTATE_SNAP = 3;
@@ -1968,9 +2008,11 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
   // Scrolling a long note: every stroke's geometry (the ink engine's model of the line) is built
   // the first time its page is painted, which on a slower tablet stalled scrolling into pages not
   // seen yet. After the note opens or changes, it is built in the background a few ms at a time,
-  // nearest to the view first, and paused while a pen, finger or gesture is down.
+  // nearest to the view first, and paused while a pen, finger or gesture is down. Not over the
+  // native canvas, whose lines are Rust's: it cost seconds of the main thread on a slow tablet, and
+  // made an object of every point of the note. The page builds the few strokes a tool needs then.
   useEffect(() => {
-    if (printMode) return;
+    if (printMode || isNative) return;
     const strokes = page.strokes;
     let order: Stroke[] | null = null;
     let i = 0;
@@ -2001,7 +2043,7 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
     return () => {
       if (timer) clearTimeout(timer);
     };
-  }, [printMode, page.strokes, scrollRoot]);
+  }, [printMode, isNative, page.strokes, scrollRoot]);
   // Shape tool: the page's snap targets are built ahead of the first shape, and again after edits.
   useEffect(() => {
     if (printMode || tools.tool !== 'shape') return;
@@ -2088,6 +2130,8 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
     recFrames: number[];
     /** Pen tool in the app: the shell draws the live stroke natively too (src/ink/nativeInk.ts). */
     ink: NativeInk | null;
+    /** Highlighter while casting: the page draws it itself, and its line goes to the cast's viewers. */
+    castInk: NativeInk | null;
     inkTf: InkTransform | null;
     /** The pen lifted before the shell's last samples arrived: finish when they do. */
     finishPending: { cancelled: boolean; pointerType: string; timer: ReturnType<typeof setTimeout> } | null;
@@ -2385,7 +2429,7 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
 
   const clearActive = useCallback(() => {
     if (drawing.current) retireInk(drawing.current);
-    drawing.current?.ink?.cancel();
+    (drawing.current?.ink ?? drawing.current?.castInk)?.cancel();
     drawing.current = null;
     gestures.inking = false;
     eraserPos.current = null;
@@ -2432,6 +2476,8 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
   /** The gesture's erase calls (their places, in order), its mode and size: Rust redoes it (documentEraseCheck). */
   const eraseLog = useRef<{ mode: string; r: number; at: { x: number; y: number }[][]; hits: number } | null>(null);
   const eraseAt = (x: number, y: number) => eraseAlong([{ x, y }]);
+  /** From one sample to the next: a fast eraser's, or a slow device's, lie further apart than it is wide, and nothing between them stays (crates/native eraser.rs `moved`). */
+  const eraseTo = (from: XY, to: XY) => eraseAlong(along([from, to], Math.max(1, toolsRef.current.eraserSize * 0.45)).slice(1));
   /** Erases at each of these points (one change of the page). */
   const eraseAlong = (at: { x: number; y: number }[]) => {
     const r = toolsRef.current.eraserSize;
@@ -2500,7 +2546,7 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
     editor.beginGesture();
     eraseMade.current = new Set();
     eraseLog.current = null;
-    eraseAlong(g.at);
+    eraseAlong(along(g.at, Math.max(1, toolsRef.current.eraserSize * 0.45)));
     endErase();
   };
   const shellEraseAnswer = useRef<Parameters<typeof onShellErase>[0]>(() => {});
@@ -2535,14 +2581,7 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
       eraseMade.current = new Set();
       eraseLog.current = null;
       const pts = d.snapped.closed ? [...d.snapped.points, d.snapped.points[0]] : d.snapped.points;
-      const step = Math.max(1, toolsRef.current.eraserSize * 0.5);
-      const at = [pts[0]];
-      for (let i = 1; i < pts.length; i++) {
-        const a = pts[i - 1], b = pts[i];
-        const m = Math.max(1, Math.ceil(Math.hypot(b.x - a.x, b.y - a.y) / step));
-        for (let k = 1; k <= m; k++) at.push({ x: a.x + ((b.x - a.x) * k) / m, y: a.y + ((b.y - a.y) * k) / m, pressure: 0.5 });
-      }
-      eraseAlong(at);
+      eraseAlong(along(pts, Math.max(1, toolsRef.current.eraserSize * 0.5)));
       requestRender();
     });
   };
@@ -2561,7 +2600,7 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
     const snaps = d && (d.tool === 'pen' || d.tool === 'highlighter' || d.tool === 'eraser' || d.tool === 'lasso');
     if (!d || (!snaps && !smartCurve) || !toolsRef.current.holdToSnap || d.snapped) return;
     if (d.holdTimer) clearTimeout(d.holdTimer);
-    d.holdTimer = setTimeout(() => {
+    const snap = () => {
       const cur = drawing.current;
       if (!cur || cur !== d || cur.points.length < 6) return;
       let source: Point[] = cur.points;
@@ -2584,7 +2623,20 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
         haptic('snap');
         requestRender();
       }
-    }, smartCurve ? SHAPE_HOLD_MS : PEN_HOLD_MS);
+    };
+    // Time the page was stuck is no stillness: the moves and the lift made meanwhile are still on
+    // their way (touches come one at a time, each once the last was answered). Counted whole, a fast
+    // erase over a slow moment (the first one after a start) was taken for a line held still.
+    let left = smartCurve ? SHAPE_HOLD_MS : PEN_HOLD_MS, at = performance.now();
+    const tick = () => {
+      const now = performance.now(), took = now - at;
+      at = now;
+      left -= Math.min(took, HOLD_TICK_MS * 1.2);
+      if (took > HOLD_TICK_MS * 1.5) left = Math.max(left, HOLD_TICK_MS * 2);
+      if (left <= 1) snap();
+      else d.holdTimer = setTimeout(tick, Math.min(left, HOLD_TICK_MS));
+    };
+    d.holdTimer = setTimeout(tick, Math.min(left, HOLD_TICK_MS));
   };
 
   const placeText = (pt: Point) => {
@@ -2715,8 +2767,34 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
     mirrorLaser(p.x, p.y, down);
   };
 
+  /** When the pen last touched the glass or left it: the hand's own light touches come around then. */
+  const penAt = useRef(-Infinity);
+  /**
+   * A tap on a shape selects it, whatever the tool: its handles appear (shapeEdit.ts). `inside`: a
+   * filled shape's inside counts as the shape.
+   */
+  const tapShape = (e: { clientX: number; clientY: number }, reach: number, inside: boolean): boolean => {
+    const pg = pageRef.current;
+    const hit = shapeAt(pg.strokes, pagePoint(e), reach / Math.max(0.3, zoomRef.current), inside);
+    if (!hit) return false;
+    const sel = { pageId: pg.id, strokeIds: [hit.id], latexIds: [], textIds: [], imageIds: [] };
+    const bounds = computeBounds(pg, sel);
+    if (bounds) setSelection({ ...sel, bounds });
+    return !!bounds;
+  };
+  const fingerTap = useRef<(x: number, y: number) => void>(() => {});
+  fingerTap.current = (clientX, clientY) => {
+    const t = toolsRef.current, inks = !t.stylusOnly && t.tool !== 'hand';
+    if (printMode || performance.now() - penAt.current < PALM_AFTER_PEN_MS || t.tool === 'laser') return;
+    // A drawing finger taps with its own tool: only a shape under it takes the tap from the inks.
+    if (inks && (t.tool === 'eraser' || t.tool === 'lasso' || t.tool === 'text' || (t.tool === 'shape' && t.shapeMode === 'point'))) return;
+    if (tapShape({ clientX, clientY }, FINGER_REACH, !inks) && inks) gestures.cancelStrokes();
+  };
+  useEffect(() => gestures.onTap((x, y) => fingerTap.current(x, y)), [gestures]);
+
   const onPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     const tool = tools.tool;
+    if (e.pointerType === 'pen') penAt.current = performance.now();
     if (e.pointerType === 'mouse' && e.button !== 0) return;
     // Any touch outside the selection lets it go at once: a finger, the pen, any tool (the frame,
     // its handles and the selection bar lie over this layer, so a touch reaching it is outside).
@@ -2740,7 +2818,7 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
         shellLaserBegin(canvasRect(), sizeRef.current, inkTransform(), LASER_LOOK, 1 / Math.max(0.3, zoomRef.current));
         return;
       }
-      laser.current = { pointerId: e.pointerId, down: true, trail: [], raf: 0, ink: NativeInk.available ? new NativeInk() : null, tf: null };
+      laser.current = { pointerId: e.pointerId, down: true, trail: [], raf: 0, ink: NativeInk.available ? new NativeInk('shell') : null, tf: null };
       laserAt(e, true);
       paintLaser();
       return;
@@ -2824,7 +2902,9 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
     }
     // In the apps the shell draws pen strokes (NativeInk): the live canvas is not needed for them
     // (the Draw tool still shows its measurements there).
-    if (!((tool === 'pen' || tool === 'lasso') && NativeInk.available)) claimLive();
+    // A highlighter over the native canvas: the canvas draws it from the shell's samples.
+    const rustHighlighter = tool === 'highlighter' && isNative && e.pointerType === 'pen' && NativeInk.available && rustHas('liveHighlighter') && shellComputesLine();
+    if (!((tool === 'pen' || tool === 'lasso') && NativeInk.available) && !rustHighlighter) claimLive();
     const start = eventTime(e.nativeEvent);
     const pt = toPoint(e, start, stylusAngles(e.nativeEvent));
     paperStyleRef.current = sheetAt(pt.y).paperStyle;
@@ -2855,7 +2935,8 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
       // Handwriting's and the lasso's: fast movements fill their wide gaps on a smooth curve (a
       // fast lasso was a polygon of straight pieces, a fast highlighter stroke jagged).
       dense: !isRectLasso && (tool === 'pen' || tool === 'highlighter' || tool === 'lasso' || (tool === 'shape' && toolsRef.current.shapeMode === 'curve')) ? new SampleDensifier() : null,
-      ink: (tool === 'pen' || tool === 'shape' || tool === 'lasso') && NativeInk.available ? new NativeInk() : null,
+      ink: (tool === 'pen' || tool === 'shape' || tool === 'lasso' || rustHighlighter) && NativeInk.available ? new NativeInk() : null,
+      castInk: tool === 'highlighter' && !rustHighlighter && NativeInk.cast && NativeInk.available ? new NativeInk('cast') : null,
       inkTf: null,
       realPressure: e.pointerType === 'pen' && e.pressure > 0 && e.pressure !== 0.5,
       native: null,
@@ -2944,6 +3025,12 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
       d.native = null;
       events.splice(0, events.length, ...webAfterNative(d));
     }
+    if (d.tool === 'highlighter' && d.ink && !d.nativeSeen) {
+      // The shell sent no samples for it: the page draws it, as without the shell.
+      d.ink = null;
+      d.castInk = NativeInk.cast ? new NativeInk('cast') : null;
+      claimLive();
+    }
     ingestSamples(d, retimeSamples(d, events), null);
     requestRender();
   };
@@ -3015,7 +3102,7 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
       }
       if (d.tool === 'eraser') {
         eraserPos.current = pt;
-        if (!d.snapped) eraseAt(pt.x, pt.y);
+        if (!d.snapped) eraseTo(last, pt);
       }
     }
     if (snapTick) haptic('snap');
@@ -3079,7 +3166,8 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
 
   /** Sends the live stroke or shape to the shell's native ink layer (iOS / Android app). */
   function syncInk(d: NonNullable<typeof drawing.current>) {
-    if (!d.ink) return;
+    const ink = d.ink ?? d.castInk;
+    if (!ink) return;
     d.inkTf ??= inkTransform();
     if (d.tool === 'lasso') {
       // The lasso on the shell's native layer (no screen-sized canvas in the web view), once a
@@ -3097,16 +3185,22 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
     if (d.smart || d.snapped) {
       // Shapes (Draw tool, or a pen stroke held still and snapped): the whole drawing, as the page draws it.
       const k = 1 / Math.max(0.3, zoomRef.current);
-      d.ink.drawing(record(d.inkTf, (ctx) => (d.smart ? paintSmart(ctx, d, k) : paintSnapped(ctx, d))), d.inkTf);
+      ink.drawing(record(d.inkTf, (ctx) => (d.smart ? paintSmart(ctx, d, k) : paintSnapped(ctx, d))), d.inkTf);
       return;
     }
     if (!d.model) return;
-    const style = liveStyle('pen');
-    const live = livePenStyle(style, false, d.realPressure);
+    const hl = d.tool === 'highlighter';
+    const style = liveStyle(hl ? 'highlighter' : 'pen');
+    const live = livePenStyle(style, hl, d.realPressure);
+    if (hl && !d.ink) {
+      ink.update(d.model, { color: live.color, width: live.width, variable: false, alpha: style.highlightAlpha ?? 0.35 }, d.inkTf);
+      return;
+    }
+    if (hl && !d.nativeSeen) return;
     if (live.dash) {
       // Dashes and dots: the shell draws the whole line as a drawing (the pattern runs from its start).
       const model = d.model;
-      d.ink.drawing(record(d.inkTf, (ctx) => model.drawDashes(ctx, live)), d.inkTf);
+      ink.drawing(record(d.inkTf, (ctx) => model.drawDashes(ctx, live)), d.inkTf);
       return;
     }
     // A stroke of the shell's own samples: the shell computes the line itself (`r`, Rust).
@@ -3116,10 +3210,10 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
       shell = {
         left: rect.left, top: rect.top, w: sizeRef.current.w, rw: rect.width, h: sizeRef.current.h, rh: rect.height,
         offset: nativePencil.clockOffset, start: d.start, variable: isVariableWidth(style),
-        penStyle: style.penStyle ?? 'fountain', penWidth: style.width,
+        penStyle: style.penStyle ?? 'fountain', penWidth: style.width, highlighter: hl,
       };
     }
-    d.ink.update(d.model, { color: live.color, width: live.width, variable: live.variable }, d.inkTf, shell);
+    ink.update(d.model, { color: live.color, width: live.width, variable: live.variable, ...(hl ? { alpha: style.highlightAlpha ?? 0.35 } : {}) }, d.inkTf, shell);
   }
 
   const nativeInputRef = useRef<(d: NonNullable<typeof drawing.current>, samples: PencilSample[], predicted: PencilSample[], ended: boolean) => void>(() => {});
@@ -3224,8 +3318,8 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
     gestures.inking = false;
     retireInk(d);
     releaseLive();
-    if (d.ink) {
-      const ink = d.ink;
+    const ink = d.ink ?? d.castInk;
+    if (ink) {
       // The finished stroke is painted with React's commit below; the shell's layer is cleared
       // once a frame showing it has been drawn, so the ink never blinks.
       // Over the native canvas the page has no ink canvases or vectors to measure (3.0.4 logged
@@ -3321,7 +3415,8 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
         ...(d.tool === 'highlighter' ? { highlightAlpha: style.highlightAlpha } : {}),
       };
       // The shell shows this very stroke from now: when the page's copy takes over, nothing moves.
-      if (d.ink && !d.snapped) d.ink.finish(strokeGeometry(stroke), d.inkTf ?? inkTransform());
+      // (A highlighter the canvas draws is already the finished line there, highlight.rs.)
+      if (ink && !d.snapped && !(d.tool === 'highlighter' && d.ink)) ink.finish(strokeGeometry(stroke), d.inkTf ?? inkTransform());
       // A pen stroke snapped by holding: the shape as Rust makes it from the same points, committed
       // in place of the page's when it is the same (S2 step 5).
       // A stroke of the shell's own samples: its points as Rust makes them from those samples (the
@@ -3397,8 +3492,18 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
       eraseRefused();
       return;
     }
+    if (e.pointerType === 'pen') penAt.current = performance.now();
     const d = drawing.current;
     if (!d || e.pointerId !== d.pointerId) return;
+    // The Draw tool's tap on a shape picks it up (it would have drawn nothing).
+    if (!cancelled && d.tool === 'shape' && d.smart?.mode !== 'point' && !d.snapped && eventTime(e.nativeEvent) - d.start < TAP_MAX_MS) {
+      const p0 = d.points[0], reach = PEN_REACH / Math.max(0.3, zoomRef.current);
+      if (d.points.every((p) => Math.hypot(p.x - p0.x, p.y - p0.y) < reach) && tapShape(e, PEN_REACH, false)) {
+        finishStroke(d, true, e.pointerType);
+        requestRender();
+        return;
+      }
+    }
     if (d.native && d.nativeSeen) {
       const stalled = !d.nativeEnded && performance.now() - d.lastNativeAt >= NATIVE_STALL_MS;
       if (!stalled) {
@@ -3420,6 +3525,8 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
       ingestSamples(d, d.webBuffer, null);
       d.webBuffer = [];
     }
+    // The eraser reaches where the pointer left: a slow device's last moves come with the lift.
+    if (!cancelled && d.tool === 'eraser' && !d.snapped) eraseTo(d.points[d.points.length - 1], toPoint(e, d.start));
     if (!cancelled && d.tool !== 'eraser' && d.tool !== 'lasso' && (e.pointerType !== 'pen' || e.pressure > 0)) {
       // Include the final sample of the stroke only while pressing.
       const pt = toPoint(e, d.start, stylusAngles(e.nativeEvent));
@@ -3814,6 +3921,9 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
       ? page.strokes.find((s) => s.id === selection.strokeIds[0])
       : undefined;
   const handles = editShape && !drag ? shapeHandles(editShape) : null;
+  /** A line, an arrow, a circle…: its handles alone, without the selection's frame around them. */
+  const bare = !!editShape && handlesOnly(editShape);
+  const alongLine = bare && (editShape.shapeKind === 'line' || editShape.shapeKind === 'arrow') ? editShape : null;
   const handleDrag = useRef<{
     pointerId: number; orig: Stroke; handle: ShapeHandle; cache: SnapCache | null; sel: Selection; last: Stroke; snapped: boolean; snapDot: { x: number; y: number } | null;
     guideLine?: [XY, XY] | null;
@@ -4159,8 +4269,9 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
         <div
           data-no-pan
           data-selection-box
-          className="absolute z-20 bg-blue-500/5 cursor-move"
+          className={`absolute z-20 cursor-move ${bare ? '' : 'bg-blue-500/5'}`}
           style={{
+            ...(alongLine ? { pointerEvents: 'none' as const } : {}),
             left: shownBounds.x, top: shownBounds.y, width: shownBounds.width, height: shownBounds.height, touchAction: 'none', borderRadius: SEL_RADIUS / zoom,
             transform: drag?.rot ? `rotate(${drag.rot}deg)` : undefined,
           }}
@@ -4176,13 +4287,20 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
             are not snapped, and the handles go on the same edge.
           */}
           <svg className="absolute inset-0 w-full h-full overflow-visible pointer-events-none" aria-hidden>
-            <rect
+            {/* A line is moved by the line itself: what lies beside it in its box is not it. */}
+            {alongLine && (
+              <polyline
+                points={alongLine.points.slice(0, 2).map((p) => `${p.x - selection.bounds.x},${p.y - selection.bounds.y}`).join(' ')}
+                fill="none" stroke="transparent" strokeWidth={(FINGER_REACH * 2) / zoom} strokeLinecap="round" style={{ pointerEvents: 'stroke' }}
+              />
+            )}
+            {!bare && <rect
               x="0" y="0" width="100%" height="100%" rx={SEL_RADIUS / zoom} fill="none" stroke="#3B82F6"
               strokeWidth={SEL_BORDER / zoom} strokeDasharray={`${SEL_DASH[0] / zoom} ${SEL_DASH[1] / zoom}`}
-            />
+            />}
           </svg>
           {/* Rotate handle, and the rotation from the original orientation (with a reset to 0°). */}
-          <div
+          {!bare && <div
             data-selection-rotate
             className={`absolute left-1/2 flex items-center pointer-events-none ${shownBounds.y < 80 ? 'top-full flex-col-reverse' : 'bottom-full flex-col'}`}
             style={{
@@ -4226,10 +4344,10 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
               <RotateCw className="w-3.5 h-3.5" />
             </div>
             <div className="w-px h-3 bg-blue-500" />
-          </div>
-          {/* Resize: the corners change width and height, the sides one of them. */}
-          {!drag?.rot &&
-            RESIZE_HANDLES.map(({ x, y, cursor }) => (
+          </div>}
+          {/* Resize: the corners change width and height, the sides one of them (a rectangle's corners are its own handles). */}
+          {!drag?.rot && !bare &&
+            RESIZE_HANDLES.filter(({ x, y }) => !(x && y && editShape?.isShape && editShape.shapeKind === 'rectangle')).map(({ x, y, cursor }) => (
               <div
                 key={`${x},${y}`}
                 data-no-pan
@@ -4262,7 +4380,8 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
             onPointerCancel={(e) => endHandle(e, true)}
           >
             <span
-              className={`block shadow-md border-2 ${h.role === 'center' ? 'w-3 h-3 rounded-sm bg-blue-600 border-white' : h.role === 'axisA' || h.role === 'axisB' ? 'w-3.5 h-3.5 rounded-full bg-blue-600 border-white' : 'w-3.5 h-3.5 rounded-full bg-white border-blue-600'}`}
+              title={editShape && closesAt(editShape, h) ? 'Where the shape closes' : undefined}
+              className={`block shadow-md border-2 ${editShape && closesAt(editShape, h) ? 'w-4 h-4 rounded-full bg-blue-600 border-white' : h.role === 'center' ? 'w-3 h-3 rounded-sm bg-blue-600 border-white' : h.role === 'axisA' || h.role === 'axisB' ? 'w-3.5 h-3.5 rounded-full bg-blue-600 border-white' : 'w-3.5 h-3.5 rounded-full bg-white border-blue-600'}`}
             />
           </div>
         ))}
@@ -4281,7 +4400,7 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
                 }}
               />
             )}
-            <div className="absolute text-[11px] font-medium text-gray-400 pointer-events-none" style={{ left: sh.left + sh.width - 40, width: 24, textAlign: 'right', top: sh.top + sh.height - 22 }}>
+            <div className="absolute text-[11px] font-medium text-gray-500 pointer-events-none" style={{ left: sh.left + sh.width - 40, width: 24, textAlign: 'right', top: sh.top + sh.height - 22 }}>
               {sh.index + 1}
             </div>
           </React.Fragment>

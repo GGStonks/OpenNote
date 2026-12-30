@@ -8,7 +8,7 @@ import {
   collectUnusedFiles, createBlankPage, deleteNote, exportLibrary, saveRecording, getAllFolders, getAllNotes, getAllTags, importBackup,
   requestPersistentStorage, saveFolders, saveNote, saveTags,
 } from './storage/db';
-import { AppSettings, loadSettings, saveSettings } from './settings';
+import { AppSettings, loadSettings, penUsed, saveSettings } from './settings';
 import { UpdatePrompt } from './components/UpdatePrompt';
 import { FpsOverlay } from './components/FpsOverlay';
 import { ExportMode, exportFile, hasNativeCanvas, listenForOpenedFiles, setLaunchTheme } from './platform';
@@ -85,6 +85,19 @@ export const App: React.FC = () => {
     saveSettings(s);
     setSettingsState(s);
   }, []);
+
+  // The first stylus on an Android device: from its lift on only it draws (settings.ts `penUsed`).
+  const settingsRef = useRef(settings);
+  settingsRef.current = settings;
+  useEffect(() => {
+    const up = (e: PointerEvent) => {
+      if (e.pointerType !== 'pen') return;
+      window.removeEventListener('pointerup', up, true);
+      if (penUsed()) setTimeout(() => setSettings({ ...settingsRef.current, stylusOnly: true }), 0);
+    };
+    window.addEventListener('pointerup', up, true);
+    return () => window.removeEventListener('pointerup', up, true);
+  }, [setSettings]);
 
   useEffect(() => {
     applyTheme(settings.theme);

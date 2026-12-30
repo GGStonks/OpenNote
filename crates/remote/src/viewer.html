@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-<title>OpenNote Live Mirror</title>
+<title>OpenNote cast</title>
 <style>
   * { box-sizing: border-box; margin: 0; padding: 0; user-select: none; }
   html, body { width: 100%; height: 100%; overflow: hidden; background: #121214; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; color: #fff; }
@@ -31,10 +31,13 @@
     transition: opacity 0.3s ease;
     z-index: 10;
   }
-  #hud.autohide { opacity: 0.15; }
+  /* Gone, with the pointer, until the mouse moves; never while the device is not there. */
+  body.quiet { cursor: none; }
+  body.quiet #hud.live { opacity: 0; }
+  body:not(.stats) .stat { display: none; }
+  #note-hint { position: absolute; inset: 0; display: none; align-items: center; justify-content: center; color: #9ca3af; font-size: 17px; pointer-events: none; }
   /* Clean presentation (the device's cast popover): the note alone. */
   body.clean #hud { display: none; }
-  #hud:hover { opacity: 1; }
 
   .dot { width: 8px; height: 8px; border-radius: 50%; background: #ef4444; }
   .dot.live { background: #22c55e; box-shadow: 0 0 8px #22c55e; }
@@ -125,20 +128,22 @@
 <div id="hud">
   <div id="status-dot" class="dot"></div>
   <span id="status-label" class="status-text">Connecting...</span>
-  <span class="stat-pill" id="stat-fps">0 fps</span>
-  <span class="stat-pill" id="stat-pkt">0 pkt/s</span>
-  <span class="stat-pill" id="stat-draw">0 ms</span>
-  <button class="stat-pill" id="btn-fit" title="Fill the window's width, or show the device's whole screen">Fill width</button>
-  <button class="btn-fullscreen" id="btn-fs" title="Toggle Fullscreen (F11)">
+  <span class="stat-pill stat" id="stat-fps">0 fps</span>
+  <span class="stat-pill stat" id="stat-pkt">0 pkt/s</span>
+  <span class="stat-pill stat" id="stat-draw">0 ms</span>
+  <button class="stat-pill" id="btn-fit" title="Fill the window's width, following the pen, or show the device's whole screen (W)">Fill width</button>
+  <button class="btn-fullscreen" id="btn-fs" title="Full screen (F)" aria-label="Full screen">
     <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"/></svg>
   </button>
 </div>
 
+<div id="note-hint">Open a note on the device to see it here.</div>
+
 <div id="pin-modal" style="display: none;">
   <div class="modal-box">
-    <h2>OpenNote Mirror</h2>
-    <p>Enter the 4-digit PIN displayed on your tablet to start mirroring.</p>
-    <input type="text" id="pin-input" maxlength="8" placeholder="PIN" autofocus>
+    <h2>OpenNote</h2>
+    <p id="pin-text">Enter the PIN shown on the device that is casting.</p>
+    <input type="text" inputmode="numeric" autocomplete="off" id="pin-input" maxlength="8" placeholder="PIN" autofocus>
     <button id="pin-submit">Connect</button>
   </div>
 </div>
@@ -224,6 +229,24 @@
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
     return tex;
   }
+  // `c` (a canvas) laid over a page's texture (tw x th) at x, y: a stroke added to its picture.
+  const target = gl.createFramebuffer();
+  function paintOnto(b, c, x, y) {
+    const tex = upload(c);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, target);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, b.tex, 0);
+    gl.viewport(0, 0, b.tw, b.th);
+    gl.disable(gl.SCISSOR_TEST);
+    // Upside down against `rect`: a texture's first row is its picture's top.
+    gl.uniform4f(uR, x / b.tw, 1 - y / b.th, c.width / b.tw, -c.height / b.th);
+    gl.uniform4f(uCol, 0, 0, 0, -1);
+    gl.uniform2f(uSrc, 1, 1);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.deleteTexture(tex);
+    gl.bindTexture(gl.TEXTURE_2D, b.tex);
+    gl.generateMipmap(gl.TEXTURE_2D);
+  }
   const premul = (c) => [c[0] * c[3], c[1] * c[3], c[2] * c[3], c[3]];
   const hud = document.getElementById('hud');
   const statusDot = document.getElementById('status-dot');
@@ -233,6 +256,7 @@
   const statDraw = document.getElementById('stat-draw');
   const btnFit = document.getElementById('btn-fit');
   const btnFs = document.getElementById('btn-fs');
+  const hint = document.getElementById('note-hint');
   const pinModal = document.getElementById('pin-modal');
   const pinInput = document.getElementById('pin-input');
   const pinSubmit = document.getElementById('pin-submit');
@@ -254,26 +278,34 @@
   window.addEventListener('resize', resize);
   resize();
 
-  // Fullscreen toggle
-  btnFs.addEventListener('click', () => {
-    if (!document.fullscreenElement) {
-      document.documentElement.requestFullscreen().catch(() => {});
-    } else {
-      document.exitFullscreen().catch(() => {});
-    }
-  });
+  function fullscreen() {
+    if (!document.fullscreenElement) document.documentElement.requestFullscreen().catch(() => {});
+    else document.exitFullscreen().catch(() => {});
+  }
+  // An iPhone's browser has none.
+  if (document.documentElement.requestFullscreen) btnFs.addEventListener('click', fullscreen);
+  else btnFs.style.display = 'none';
 
-  // Autohide HUD
-  let hudTimeout;
-  window.addEventListener('mousemove', () => {
-    hud.classList.remove('autohide');
-    clearTimeout(hudTimeout);
-    hudTimeout = setTimeout(() => hud.classList.add('autohide'), 3000);
+  // The controls go while the mouse rests.
+  let quietTimer;
+  function awake() {
+    document.body.classList.remove('quiet');
+    clearTimeout(quietTimer);
+    quietTimer = setTimeout(() => document.body.classList.add('quiet'), 3000);
+  }
+  for (const e of ['mousemove', 'pointerdown', 'keydown']) window.addEventListener(e, awake);
+  awake();
+  document.body.classList.toggle('stats', new URLSearchParams(window.location.search).has('stats'));
+  window.addEventListener('keydown', (e) => {
+    if (e.target === pinInput || e.ctrlKey || e.metaKey || e.altKey) return;
+    if (e.key === 'f') btnFs.click();
+    else if (e.key === 'w') btnFit.click();
+    else if (e.key === 's') document.body.classList.toggle('stats'); // frame rate, packets, draw time
   });
 
   // State. `doc`: the note near the device's view (crates/canvas cast.rs), `camera`: the canvas's
-  // surface transform this frame (device px), as the device draws them; `live`: pen points of the
-  // stroke being written (device view units), until the next snapshot carries it.
+  // surface transform this frame (device px), as the device draws them; `live`: the strokes being
+  // written, as the device draws them (surface px), until the note shown here holds them.
   // The camera as the device sent it (device ms, surface transform), played back a little late
   // and interpolated: Wi-Fi delivers packets in bursts, shown as they come the note jerks.
   const camera = { k: 0, x: 0, y: 0 };
@@ -297,10 +329,11 @@
     btnFit.textContent = fill ? 'Fill width' : 'Whole screen';
     dirty = true;
   });
-  let doc = null;
+  const doc = { w: 0, h: 0, viewPx: 0, clear: [0, 0, 0, 0], pages: [] };
   // The device's laser pointer (surface px) and its trail (viewer clock), fading over 300 ms.
   const laser = { on: false, trail: [] };
   const live = new Map();
+  let drawing = null; // a shape, snapped stroke or lasso being drawn (inkRecorder.ts's commands)
   let packetsCount = 0;
   let framesCount = 0;
   let lastStatsTime = performance.now();
@@ -324,10 +357,11 @@
     path.closePath();
   }
 
-  // The snapshot (cast.rs's layout): where the pages are, their ink as numbers (traced onto the
-  // canvas when drawn: Path2D objects made in a worker took seconds), and for the page a hash of
-  // each one's bytes, which tells a page that did not change (its bitmap is kept).
-  function readDoc(bytes, hashes) {
+  // The note as the device sends it (crates/remote note.rs, crates/canvas cast.rs): what changed.
+  // A page keeps its bytes, `ops` and drawn picture; `gen` counts the changes that need the picture
+  // drawn again. Ink only added (a stroke written) does not: the picture gets it alone (`grow`).
+  const pageOf = new Map();
+  function readNote(bytes) {
     const v = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     let o = 0;
     const u8 = () => v.getUint8(o++);
@@ -335,70 +369,131 @@
     const f32 = () => { const x = v.getFloat32(o, true); o += 4; return x; };
     const f64 = () => { const x = v.getFloat64(o, true); o += 8; return x; };
     const rgba = () => [f32(), f32(), f32(), f32()];
-    if (u32() !== 0x44434E4F || u32() !== 2) return null;
-    const d = { w: f32(), h: f32(), viewPx: f32(), clear: rgba(), pages: [] };
+    if (u32() !== 0x44434E4F || u32() !== 3) return false;
+    Object.assign(doc, { w: f32(), h: f32(), viewPx: f32(), clear: rgba(), pages: [] });
+    u8(); // more follows
     const n = u32();
     for (let i = 0; i < n; i++) {
-      const start = o;
-      const pg = { at: [f64(), f64()], paper: null, ops: [] };
+      const key = u32();
+      const pg = pageOf.get(key) ?? { key, paper: null, parts: [new Uint8Array(0), new Uint8Array(0), new Uint8Array(0)], ink: { ops: [], caps: new Float32Array(0), flat: new Float32Array(0) }, gen: 0, bitmap: null, job: null };
+      pg.at = [f64(), f64()];
+      pg.part = u8() ? [f32(), f32(), f32(), f32()] : null;
+      const paperFrom = o;
+      let paper = null;
       if (u8()) {
-        pg.paper = { w: f32(), h: f32(), style: u32(), origin: [f32(), f32()], base: rgba() };
+        paper = { w: f32(), h: f32(), style: u32(), origin: [f32(), f32()], base: rgba() };
         const [line, margin, grid, major, minor, dot] = [rgba(), rgba(), rgba(), rgba(), rgba(), rgba()];
-        Object.assign(pg.paper, { line, margin, grid, major, minor, dot });
+        Object.assign(paper, { line, margin, grid, major, minor, dot });
       }
-      const nc = u32();
-      const caps = new Float32Array(nc * 6);
-      for (let j = 0; j < nc * 6; j++) caps[j] = f32();
-      const nf = u32();
-      const flat = new Float32Array(nf * 2);
-      for (let j = 0; j < nf * 2; j++) flat[j] = f32();
-      pg.caps = caps;
-      pg.flat = flat;
-      const no = u32();
-      for (let j = 0; j < no; j++) {
-        const kind = u8();
-        if (kind === 3) { // a picture: its key, box, the file's part in it, turn (degrees), opacity
-          const lo = u32(), hi = u32();
-          pg.ops.push({ kind, key: hi.toString(16) + lo.toString(16).padStart(8, '0'), quad: rgba(), uv: rgba(), rot: f32(), alpha: f32() });
-          continue;
-        }
-        const col = rgba(), first = u32(), count = u32();
-        if (kind === 1) {
-          const mode = u8(), boxFirst = u32(), hatchFirst = u32(), hatchCount = u32();
-          void boxFirst;
-          pg.ops.push({ kind, col, first, count, mode, hatchFirst, hatchCount });
-        } else {
-          pg.ops.push({ kind, col, first, count });
-        }
+      const look = String(bytes.subarray(paperFrom, o));
+      const papered = look !== pg.look;
+      pg.look = look;
+      pg.paper = paper;
+      if (papered) pg.gen++;
+      if (u8()) {
+        const was = pg.ink, kept = [];
+        const old = pg.parts;
+        pg.parts = old.map((part) => {
+          const start = u32(), end = u32(), count = u32();
+          const next = new Uint8Array(start + count + end);
+          next.set(part.subarray(0, start));
+          next.set(bytes.subarray(o, o + count), start);
+          if (end) next.set(part.subarray(part.length - end), start + count);
+          o += count;
+          kept.push(start);
+          return next;
+        });
+        pg.ink = { ops: readOps(pg.parts[2]), caps: new Float32Array(pg.parts[0].buffer), flat: new Float32Array(pg.parts[1].buffer) };
+        if (!papered && kept[0] === old[0].length && kept[1] === old[1].length) grow(pg, was, kept[2]);
+        else pg.gen++;
+        pg.box = undefined;
       }
-      // Its extent (page px): the paper, else its ink.
-      if (pg.paper) pg.box = [0, 0, pg.paper.w, pg.paper.h];
-      else {
-        let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
-        for (let c = 0; c < nc; c++) {
-          const q = c * 6;
-          for (const [x, y, r] of [[caps[q], caps[q + 1], caps[q + 2]], [caps[q + 3], caps[q + 4], caps[q + 5]]]) {
-            x0 = Math.min(x0, x - r); y0 = Math.min(y0, y - r); x1 = Math.max(x1, x + r); y1 = Math.max(y1, y + r);
-          }
-        }
-        for (let j = 0; j < nf; j++) {
-          x0 = Math.min(x0, flat[j * 2]); y0 = Math.min(y0, flat[j * 2 + 1]); x1 = Math.max(x1, flat[j * 2]); y1 = Math.max(y1, flat[j * 2 + 1]);
-        }
-        for (const op of pg.ops) if (op.kind === 3) {
-          const [x, y, w, h] = op.quad, a = (op.rot * Math.PI) / 180, cs = Math.abs(Math.cos(a)), sn = Math.abs(Math.sin(a));
-          const ex = (w * cs + h * sn) / 2, ey = (w * sn + h * cs) / 2;
-          x0 = Math.min(x0, x + w / 2 - ex); y0 = Math.min(y0, y + h / 2 - ey); x1 = Math.max(x1, x + w / 2 + ex); y1 = Math.max(y1, y + h / 2 + ey);
-        }
-        pg.box = x1 > x0 ? [x0 - 2, y0 - 2, x1 + 2, y1 + 2] : null;
-      }
-      if (hashes) {
-        let h = 0x811c9dc5;
-        for (let j = start; j < o; j++) h = Math.imul(h ^ v.getUint8(j), 0x01000193);
-        pg.hash = h >>> 0;
-      }
-      d.pages.push(pg);
+      if (papered || pg.box === undefined) pg.box = extent(pg);
+      doc.pages.push(pg);
     }
-    return d;
+    // The pages that went, and their textures.
+    const here = new Set(doc.pages);
+    for (const [key, pg] of pageOf) if (!here.has(pg)) {
+      if (pg.bitmap) gl.deleteTexture(pg.bitmap.tex);
+      pageOf.delete(key);
+    }
+    for (const pg of doc.pages) pageOf.set(pg.key, pg);
+    const used = new Set();
+    for (const pg of doc.pages) for (const op of pg.ink.ops) if (op.kind === 3) used.add(op.key);
+    for (const key of pics.keys()) if (!used.has(key)) pics.delete(key);
+    return true;
+  }
+
+  function readOps(bytes) {
+    const v = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    let o = 0;
+    const u32 = () => { const x = v.getUint32(o, true); o += 4; return x; };
+    const f32 = () => { const x = v.getFloat32(o, true); o += 4; return x; };
+    const rgba = () => [f32(), f32(), f32(), f32()];
+    const ops = [];
+    while (o < bytes.length) {
+      const kind = v.getUint8(o++);
+      if (kind === 3) { // a picture: its key, box, the file's part in it, turn (degrees), opacity
+        const lo = u32(), hi = u32();
+        ops.push({ kind, key: hi.toString(16) + lo.toString(16).padStart(8, '0'), quad: rgba(), uv: rgba(), rot: f32(), alpha: f32(), end: o });
+        continue;
+      }
+      const op = { kind, col: rgba(), first: u32(), count: u32() };
+      if (kind === 1) {
+        op.mode = v.getUint8(o++);
+        u32();
+        op.hatchFirst = u32();
+        op.hatchCount = u32();
+      }
+      op.end = o;
+      ops.push(op);
+    }
+    return ops;
+  }
+
+  // The page's ink had `was`, and its steps are the same up to byte `kept`: where only strokes were
+  // added at the end (as steps of their own, or to the last run), a picture drawn or being drawn
+  // goes on from there; else it is drawn anew.
+  const GROW_MAX = 4000;
+  function grow(pg, was, kept) {
+    const now = pg.ink, n = was.ops.length, last = was.ops[n - 1];
+    let from = null;
+    if (!n || last.end <= kept) from = { op: n, at: 0 };
+    else if (n === 1 || was.ops[n - 2].end <= kept) {
+      const op = now.ops[n - 1];
+      if (op && last.kind === 0 && op.kind === 0 && last.col[3] >= 0.999 && String(op.col) === String(last.col) && op.first === last.first && op.count >= last.count) from = { op: n - 1, at: last.count };
+    }
+    const added = now.ops.slice(from?.op).reduce((s, op) => s + (op.kind === 3 ? GROW_MAX : op.count), 0) - (from?.at ?? 0);
+    if (!from || added > GROW_MAX) {
+      pg.gen++;
+      return;
+    }
+    const b = pg.bitmap, j = pg.job;
+    if (b && b.gen === pg.gen && b.op >= n) Object.assign(b, from);
+    if (j && j.gen === pg.gen) {
+      j.ink = now;
+      if (j.op >= n) Object.assign(j, from);
+    }
+  }
+
+  // A page's extent (page px): its paper, else its part of the note and what ink sticks out of it.
+  function extent(pg) {
+    if (pg.paper) return [0, 0, pg.paper.w, pg.paper.h];
+    const { ops, caps, flat } = pg.ink;
+    if (!ops.length) return null;
+    let [x0, y0, x1, y1] = pg.part ?? [Infinity, Infinity, -Infinity, -Infinity];
+    const add = (x, y, r) => {
+      x0 = Math.min(x0, x - r); y0 = Math.min(y0, y - r); x1 = Math.max(x1, x + r); y1 = Math.max(y1, y + r);
+    };
+    for (let q = 0; q < caps.length; q += 3) add(caps[q], caps[q + 1], caps[q + 2]);
+    for (let q = 0; q < flat.length; q += 2) add(flat[q], flat[q + 1], 0);
+    for (const op of ops) if (op.kind === 3) {
+      const [x, y, w, h] = op.quad, a = (op.rot * Math.PI) / 180, cs = Math.abs(Math.cos(a)), sn = Math.abs(Math.sin(a));
+      const ex = (w * cs + h * sn) / 2, ey = (w * sn + h * cs) / 2;
+      add(x + w / 2 - ex, y + h / 2 - ey, 0);
+      add(x + w / 2 + ex, y + h / 2 + ey, 0);
+    }
+    return x1 > x0 ? [x0 - 2, y0 - 2, x1 + 2, y1 + 2] : null;
   }
 
   // Pure JS LZ4 block decompressor for 0x06 DocumentSync
@@ -432,36 +527,60 @@
   // WebSocket connection
   let ws = null;
   let currentPin = '';
+  // The device says every 2 s that it is there (server.rs): silent for longer, the connection is
+  // dead though no one closed it (the Wi-Fi went), and a new one is tried.
+  const SILENCE_MS = 6000;
+  let heardAt = 0;
+  setInterval(() => {
+    if (ws && ws.readyState === 1 && performance.now() - heardAt > SILENCE_MS) lost();
+  }, 1000);
+  function status(text, on) {
+    statusLabel.textContent = text;
+    statusDot.className = on ? 'dot live' : 'dot';
+    hud.classList.toggle('live', on);
+  }
+  let retry = 0;
+  function lost() {
+    const s = ws;
+    ws = null;
+    if (s) s.close();
+    live.clear();
+    drawing = null;
+    laser.on = false;
+    dirty = true;
+    status('Reconnecting…', false);
+    clearTimeout(retry);
+    retry = setTimeout(() => connect(currentPin), 1000);
+  }
 
   function connect(pin) {
     currentPin = pin;
-    if (ws) {
-      ws.close();
-      ws = null;
-    }
+    clearTimeout(retry);
+    const old = ws;
+    ws = null;
+    if (old) old.close();
     const host = window.location.host || '127.0.0.1:38400';
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    statusLabel.textContent = 'Connecting...';
-    statusDot.className = 'dot';
+    status('Connecting…', false);
 
     try {
       ws = new WebSocket(`${protocol}//${host}/ws`);
     } catch (e) {
-      statusLabel.textContent = 'Connection Failed';
+      status('Could not connect', false);
       return;
     }
 
     ws.binaryType = 'arraybuffer';
 
-    let heard = false, opened = false;
     const sock = ws;
+    heardAt = performance.now();
     ws.onopen = () => {
       // Send 0x01 Handshake
       const hash = hashPin(currentPin);
       const buf = new ArrayBuffer(8 + 24);
       const view = new DataView(buf);
       view.setUint16(0, 0x4F4E, true); // Magic
-      view.setUint8(2, 0x01);          // Version
+      view.setUint8(2, 0x02);          // Version
       view.setUint8(3, 0x01);          // MsgType::Handshake
       view.setUint32(4, 24, true);     // PayloadLen
       view.setUint32(8, 1, true);      // client_version
@@ -470,23 +589,24 @@
       u8.set(hash, 16);
       ws.send(buf);
 
-      opened = true;
-      statusLabel.textContent = 'Live';
-      statusDot.className = 'dot live';
     };
 
     ws.onmessage = (ev) => {
+      if (sock !== ws) return;
       packetsCount++;
-      heard = true;
+      heardAt = performance.now();
       if (!(ev.data instanceof ArrayBuffer)) return;
       const view = new DataView(ev.data);
       if (view.byteLength < 8) return;
       const magic = view.getUint16(0, true);
       const version = view.getUint8(2);
-      if (magic !== 0x4F4E || version !== 0x01) return;
+      if (magic !== 0x4F4E || version !== 0x02) return;
       const msgType = view.getUint8(3);
       const payloadLen = view.getUint32(4, true);
       if (view.byteLength < 8 + payloadLen) return;
+
+      // Let in: the note as this connection sends it, from its first page.
+      if (!hud.classList.contains('live')) status('Live', true);
 
       switch (msgType) {
         case 0x02: { // Camera: the canvas's surface transform (scale, left, top; device px)
@@ -500,28 +620,46 @@
           while (cams.length > 2 && cams[1].t < t - 1000) cams.shift();
           break;
         }
-        case 0x03: { // StrokeLiveAdd: the pen's samples (device view units)
-          const strokeId = view.getUint32(8, true);
-          const baseWidth = view.getFloat32(17, true);
-          const count = view.getUint16(21, true);
-          let stroke = live.get(strokeId);
-          if (!stroke || stroke.done) {
-            const c = view.getUint32(13, true); // 0xRRGGBBAA
-            const color = `rgba(${c >>> 24},${(c >>> 16) & 255},${(c >>> 8) & 255},${(c & 255) / 255})`;
-            stroke = { width: baseWidth, color, points: [], done: false };
-            live.set(strokeId, stroke);
+        case 0x03: { // StrokeLive: the line being written, as the device draws it (surface px)
+          const id = view.getUint32(8, true), lifted = view.getUint8(12) !== 0;
+          const c = view.getUint32(13, true); // 0xRRGGBBAA
+          const fresh = view.getUint32(21, true); // (at 17: the points settled before these)
+          let st = live.get(id);
+          if (!st || lifted) {
+            st = { color: `rgba(${c >>> 24},${(c >>> 16) & 255},${(c >>> 8) & 255},${(c & 255) / 255})`, path: new Path2D(), last: null, tail: [], at: performance.now(), lifted, going: false };
+            live.set(id, st);
           }
-          let off = 23;
-          for (let i = 0; i < count; i++) {
-            stroke.points.push(view.getFloat32(off, true), view.getFloat32(off + 4, true));
-            off += 16;
+          st.tail = [];
+          for (let i = 0, off = 25; off + 12 <= 8 + payloadLen; i++, off += 12) {
+            const p = [view.getFloat32(off, true), view.getFloat32(off + 4, true), view.getFloat32(off + 8, true)];
+            if (i < fresh) {
+              const a = st.last ?? p;
+              capsule(st.path, ...a, ...p);
+              st.last = p;
+            } else st.tail.push(p);
           }
+          st.at = performance.now();
+          st.pen = st.tail[st.tail.length - 1] ?? st.last;
           dirty = true;
           break;
         }
-        case 0x04: { // StrokeCommit: shown until the snapshot with the stroke comes
-          const stroke = live.get(view.getUint32(8, true));
-          if (stroke) stroke.done = true;
+        case 0x04: { // StrokeEnd: the note sent before this holds it (or it is given up)
+          const id = view.getUint32(8, true), dropped = view.getUint8(12) !== 0;
+          if (id === 0) {
+            if (dropped) drawing = null;
+            else if (drawing) drawing.going = true;
+          } else if (dropped) live.delete(id);
+          else if (live.has(id)) live.get(id).going = true;
+          dirty = true;
+          break;
+        }
+        case 0x07: { // Drawing: a shape being drawn, whole
+          drawing = {
+            ox: view.getFloat32(8, true), oy: view.getFloat32(12, true), k: view.getFloat32(16, true),
+            commands: new TextDecoder().decode(new Uint8Array(ev.data, 20, payloadLen - 12)).split(','), going: false,
+          };
+          if (drawing.commands.length < 2) drawing = null;
+          dirty = true;
           break;
         }
         case 0x05: { // LaserPointer: surface px, on while the pen is down
@@ -530,37 +668,28 @@
           dirty = true;
           break;
         }
-        case 0x06: { // DocumentSync: the note near the view
-          const bytes = decompressLz4(new Uint8Array(ev.data, 8, payloadLen));
-          const next = readDoc(bytes, true);
-          if (next) {
-            adopt(next);
+        case 0x06: // DocumentSync: what changed in the note near the view
+          if (readNote(decompressLz4(new Uint8Array(ev.data, 8, payloadLen)))) {
+            hint.style.display = doc.pages.length ? 'none' : 'flex';
             dirty = true;
-            for (const [id, st] of live) if (st.done) live.delete(id);
           }
           break;
-        }
       }
     };
 
-    ws.onclose = () => {
+    ws.onclose = (e) => {
       if (sock !== ws) return;
-      statusDot.className = 'dot';
-      live.clear();
-      dirty = true;
-      // Let in, then shut out before anything was sent: the PIN is not this cast's.
-      if (opened && !heard) {
-        statusLabel.textContent = 'Wrong PIN';
-        askPin();
-        return;
-      }
-      statusLabel.textContent = 'Reconnecting…';
-      setTimeout(() => connect(currentPin), 1000);
+      if (e.code === 4001 || e.code === 4002) { // server.rs
+        ws = null;
+        status('Not connected', false);
+        askPin(e.code === 4001 ? 'That is not the PIN. Enter the one shown on the device.' : 'Too many wrong PINs. Try again in 10 minutes.');
+      } else lost();
     };
-
+    ws.onerror = () => {};
   }
 
-  function askPin() {
+  function askPin(why) {
+    if (why) document.getElementById('pin-text').textContent = why;
     pinModal.style.display = 'flex';
     pinInput.value = '';
     pinInput.focus();
@@ -640,17 +769,17 @@
     }
   }
 
-  // A run of capsules, or triangles, traced onto a context's path.
-  function traceRun(c, pg, first, count) {
-    const q = pg.caps, n = q.length / 6;
+  // A run of a page's capsules, or its triangles, traced onto a context's path.
+  function traceRun(c, ink, first, count) {
+    const q = ink.caps, n = q.length / 6;
     c.beginPath();
     for (let i = first; i < first + count && i < n; i++) {
       const j = i * 6;
       capsule(c, q[j], q[j + 1], q[j + 2], q[j + 3], q[j + 4], q[j + 5]);
     }
   }
-  function traceTris(c, pg, first, count) {
-    const f = pg.flat, n = f.length / 2;
+  function traceTris(c, ink, first, count) {
+    const f = ink.flat, n = f.length / 2;
     c.beginPath();
     for (let t = first; t + 2 < first + count && t + 2 < n; t += 3) {
       c.moveTo(f[t * 2], f[t * 2 + 1]);
@@ -659,11 +788,72 @@
       c.closePath();
     }
   }
+  // A fill or triangles (kinds 1, 2), whole.
+  function drawFill(g, ink, op, paper) {
+    traceTris(g, ink, op.first, op.count);
+    if (op.kind === 1 && op.mode === 2) {
+      g.save();
+      g.clip('evenodd');
+      g.fillStyle = css(op.col);
+      traceRun(g, ink, op.hatchFirst, op.hatchCount);
+      g.fill();
+      g.restore();
+    } else if (op.kind === 1) {
+      g.fillStyle = op.mode === 1 ? css(paper ? paper.base : [1, 1, 1, 1]) : css(op.col);
+      g.fill('evenodd');
+    } else {
+      g.fillStyle = css(op.col);
+      g.fill();
+    }
+  }
+
+  // The ink added to a page since its picture was drawn, onto the picture: a stroke written shows
+  // in the frame it came, however full its page (drawn anew, a full page took a second or more, and
+  // never finished while the pen went on).
+  function drawAdded(pg) {
+    const b = pg.bitmap, { ops, caps, flat } = pg.ink;
+    if (!b || b.gen !== pg.gen || b.op >= ops.length) return;
+    if (ops.slice(b.op).some((op) => op.kind === 3)) {
+      pg.gen++;
+      return;
+    }
+    const todo = ops.slice(b.op).map((op, i) => (i === 0 && b.at ? { ...op, first: op.first + b.at, count: op.count - b.at } : op));
+    let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+    const add = (x, y, r) => {
+      x0 = Math.min(x0, x - r); y0 = Math.min(y0, y - r); x1 = Math.max(x1, x + r); y1 = Math.max(y1, y + r);
+    };
+    for (const op of todo) {
+      if (op.kind === 0) for (let q = op.first * 6; q < Math.min(caps.length, (op.first + op.count) * 6); q += 3) add(caps[q], caps[q + 1], caps[q + 2]);
+      else for (let q = op.first * 2; q < Math.min(flat.length, (op.first + op.count) * 2); q += 2) add(flat[q], flat[q + 1], 0);
+    }
+    b.op = ops.length;
+    b.at = 0;
+    // Its box in the picture, whole px, a px around it for the edges.
+    const X0 = Math.max(0, Math.floor((x0 - b.rect[0]) * b.scale) - 1), Y0 = Math.max(0, Math.floor((y0 - b.rect[1]) * b.scale) - 1);
+    const X1 = Math.min(b.tw, Math.ceil((x1 - b.rect[0]) * b.scale) + 1), Y1 = Math.min(b.th, Math.ceil((y1 - b.rect[1]) * b.scale) + 1);
+    if (!(X1 > X0 && Y1 > Y0)) return;
+    const c = document.createElement('canvas');
+    c.width = X1 - X0;
+    c.height = Y1 - Y0;
+    const g = c.getContext('2d');
+    g.setTransform(b.scale, 0, 0, b.scale, -b.rect[0] * b.scale - X0, -b.rect[1] * b.scale - Y0);
+    for (const op of todo) {
+      if (op.kind === 0) {
+        g.fillStyle = css(op.col);
+        traceRun(g, pg.ink, op.first, op.count);
+        g.fill();
+      } else drawFill(g, pg.ink, op, pg.paper);
+    }
+    paintOnto(b, c, X0, Y0);
+  }
+
   // A page's bitmap is drawn a slice at a time (a few ms of each frame) on the page's own canvas
   // (GPU-drawn; in a worker a page took seconds), the bitmap shown until then staying up: a whole
   // page at once took 30-60 ms, a hitch whenever the zoom changed (3.0.6 drew every capsule as a
   // vector for each camera packet). A translucent run is drawn opaque on a layer of its own and
   // laid on at its alpha, as the canvas composites a coverage run once (overlaps do not darken).
+  // A page changed meanwhile is finished as it was, then drawn again: begun anew at each change it
+  // never showed while the eraser moved.
   const SLICE = 200;
   // The display's frame interval (ms, the shortest seen lately): bitmaps get a third of a frame
   // (a 144 Hz screen 2.3 ms, a 60 Hz one 5.6), never at the cost of the frame.
@@ -676,18 +866,18 @@
     const g = c.getContext('2d');
     const tf = [want.scale, 0, 0, want.scale, -x0 * want.scale, -y0 * want.scale];
     g.setTransform(...tf);
-    pg.job = { scale: want.scale, rect: want.rect, c, g, tf, op: -1, at: 0, layer: null, lg: null };
+    pg.job = { scale: want.scale, rect: want.rect, gen: pg.gen, ink: pg.ink, paper: pg.paper, c, g, tf, op: -1, at: 0, layer: null, lg: null };
   }
   // Goes on with a page's bitmap until `until` (ms); true when it is done.
   function stepJob(pg, until) {
     const j = pg.job, g = j.g;
     while (performance.now() < until) {
       if (j.op === -1) {
-        if (pg.paper) drawPaper(g, pg.paper);
+        if (j.paper) drawPaper(g, j.paper);
         j.op = 0;
         continue;
       }
-      const op = pg.ops[j.op];
+      const op = j.ink.ops[j.op];
       if (!op) return true;
       if (op.kind === 3) {
         const [x, y, w, h] = op.quad, [u0, v0, u1, v1] = op.uv;
@@ -722,7 +912,7 @@
         t.setTransform(...j.tf);
         t.fillStyle = css(op.col, 1);
         const n = Math.min(SLICE, op.count - j.at);
-        traceRun(t, pg, op.first + j.at, n);
+        traceRun(t, j.ink, op.first + j.at, n);
         t.fill();
         j.at += n;
         if (j.at < op.count) continue;
@@ -733,60 +923,11 @@
           g.drawImage(j.layer, 0, 0);
           g.restore();
         }
-      } else if (op.kind === 1) {
-        traceTris(g, pg, op.first, op.count);
-        if (op.mode === 2) {
-          g.save();
-          g.clip('evenodd');
-          g.fillStyle = css(op.col);
-          traceRun(g, pg, op.hatchFirst, op.hatchCount);
-          g.fill();
-          g.restore();
-        } else {
-          g.fillStyle = op.mode === 1 ? css(pg.paper ? pg.paper.base : [1, 1, 1, 1]) : css(op.col);
-          g.fill('evenodd');
-        }
-      } else {
-        traceTris(g, pg, op.first, op.count);
-        g.fillStyle = css(op.col);
-        g.fill();
-      }
+      } else drawFill(g, j.ink, op, j.paper);
       j.op++;
       j.at = 0;
     }
     return false;
-  }
-
-  // A new snapshot: unchanged pages keep their bitmaps; a changed one shows its old bitmap until
-  // the new one comes.
-  function adopt(next) {
-    const slots = new Map();
-    const slotOf = (pg, seen) => {
-      const base = `${pg.at[0]},${pg.at[1]},${pg.paper ? `p${pg.paper.w}x${pg.paper.h}` : 'i'}`;
-      const n = seen.get(base) ?? 0;
-      seen.set(base, n + 1);
-      return `${base}#${n}`;
-    };
-    if (doc) {
-      const seen = new Map();
-      for (const pg of doc.pages) slots.set(slotOf(pg, seen), pg);
-    }
-    const seen = new Map();
-    for (const pg of next.pages) {
-      const key = slotOf(pg, seen);
-      const old = slots.get(key);
-      slots.delete(key);
-      if (old?.bitmap) {
-        pg.bitmap = old.bitmap;
-        if (old.hash !== pg.hash) pg.keep = old.bitmap;
-      }
-    }
-    // The pages that went: their textures too.
-    for (const old of slots.values()) if (old.bitmap) gl.deleteTexture(old.bitmap.tex);
-    doc = next;
-    const used = new Set();
-    for (const pg of doc.pages) for (const op of pg.ops) if (op.kind === 3) used.add(op.key);
-    for (const key of pics.keys()) if (!used.has(key)) pics.delete(key);
   }
 
   // The scale a page is drawn at (viewer px per page px) and the part of it (page px): all of it,
@@ -804,12 +945,66 @@
     return { scale: sc, rect: r };
   }
   const covers = (a, b) => a[0] <= b[0] + 0.5 && a[1] <= b[1] + 0.5 && a[2] >= b[2] - 0.5 && a[3] >= b[3] - 0.5;
-  function request(pg, want) {
-    pg.pending = want;
-    startJob(pg, want);
+
+  // The commands of a shape being drawn (inkRecorder.ts; the shells' layers draw the same).
+  function drawCommands(c, t) {
+    let i = 0, path = new Path2D();
+    const n = () => Number(t[i++]);
+    const rgb = () => [n(), n(), n(), n()].join(',');
+    while (i < t.length) {
+      switch (t[i++]) {
+        case 'S': c.save(); break;
+        case 'R': c.restore(); break;
+        case 'F': c.fillStyle = `rgba(${rgb()})`; break;
+        case 'K': c.strokeStyle = `rgba(${rgb()})`; break;
+        case 'A': c.globalAlpha = n(); break;
+        case 'W': c.lineWidth = n(); break;
+        case 'P': c.lineCap = ['butt', 'round', 'square'][n()]; c.lineJoin = ['miter', 'round', 'bevel'][n()]; break;
+        case 'D': { const d = Array.from({ length: n() }, n); c.setLineDash(d); c.lineDashOffset = n(); break; }
+        case 'N': path = new Path2D(); break;
+        case 'M': path.moveTo(n(), n()); break;
+        case 'L': path.lineTo(n(), n()); break;
+        case 'Q': path.quadraticCurveTo(n(), n(), n(), n()); break;
+        case 'C': path.bezierCurveTo(n(), n(), n(), n(), n(), n()); break;
+        case 'E': path.arc(n(), n(), n(), n(), n(), n() !== 0); break;
+        case 'X': path.rect(n(), n(), n(), n()); break;
+        case 'Z': path.closePath(); break;
+        case 'f': c.fill(path, n() ? 'evenodd' : 'nonzero'); break;
+        case 's': c.stroke(path); break;
+        case 'x': c.clip(path, n() ? 'evenodd' : 'nonzero'); break;
+        default: return; // a newer device's command
+      }
+    }
   }
 
-  let shown = null, restSince = 0, sharp = false, liveShown = false, laserShown = false;
+  // Filling the window's width, a tall device's screen is taller than the window: what is shown of
+  // it follows the pen (and the laser) when they leave its middle, gliding.
+  const FOLLOW_MS = 180;
+  let panTo = null, pan = null, panAt = 0;
+  function screenTop(now, s, cam) {
+    const room = canvas.height - doc.h * s; // below 0: this much does not fit
+    if (room >= 0) {
+      pan = panTo = null;
+      return room / 2;
+    }
+    let y = null;
+    for (const st of live.values()) if (!st.lifted && st.pen) y = st.pen[1];
+    if (laser.on && laser.trail.length) y = laser.trail[laser.trail.length - 1].y;
+    pan ??= room / 2;
+    panTo ??= pan;
+    if (y !== null) {
+      const at = s * (cam.y + y * cam.k), seen = panTo + at;
+      if (seen < 0.15 * canvas.height || seen > 0.85 * canvas.height) panTo = 0.45 * canvas.height - at;
+    }
+    panTo = Math.min(0, Math.max(room, panTo));
+    pan = Math.min(0, Math.max(room, pan));
+    pan = Math.abs(panTo - pan) < 0.5 ? panTo : pan + (panTo - pan) * (1 - Math.exp(-Math.min(100, now - panAt) / FOLLOW_MS));
+    return Math.round(pan);
+  }
+
+  // A line whose pen has lifted and whose stroke never came (nothing the note holds): gone by then.
+  const LIFTED_MS = 5000;
+  let shown = null, shownTop = null, restSince = 0, sharp = false, liveShown = false;
 
   // Render loop: the device's screen, filling the window's width or whole.
   function render(now) {
@@ -828,22 +1023,23 @@
       lastStatsTime = now;
     }
     const cam = cameraAt(now);
-    if (!doc || !(doc.w > 0 && doc.h > 0) || !cam || !(cam.k > 0)) return;
+    if (!(doc.w > 0 && doc.h > 0) || !cam || !(cam.k > 0)) return;
     // Bitmaps being drawn go on for a few ms of the frame; a finished one is shown.
     const until = performance.now() + frameMs / 3;
     for (const pg of doc.pages) {
       if (!pg.job || performance.now() >= until || !stepJob(pg, until)) continue;
       if (pg.bitmap) gl.deleteTexture(pg.bitmap.tex);
       const j = pg.job;
-      pg.bitmap = { tex: upload(j.c), tw: j.c.width, th: j.c.height, scale: j.scale, rect: j.rect };
+      pg.bitmap = { tex: upload(j.c), tw: j.c.width, th: j.c.height, scale: j.scale, rect: j.rect, gen: j.gen, op: j.op, at: 0 };
       j.c.width = 0;
       if (j.layer) j.layer.width = 0;
       pg.job = null;
-      pg.pending = null;
-      pg.keep = null;
       dirty = true;
     }
-    const moved = !shown || cam.k !== shown.k || cam.x !== shown.x || cam.y !== shown.y;
+    const s = fill ? canvas.width / doc.w : Math.min(canvas.width / doc.w, canvas.height / doc.h);
+    const ox = (canvas.width - doc.w * s) / 2, oy = screenTop(now, s, cam);
+    panAt = now;
+    const moved = !shown || cam.k !== shown.k || cam.x !== shown.x || cam.y !== shown.y || oy !== shownTop;
     if (moved) {
       restSince = now;
       sharp = false;
@@ -852,15 +1048,19 @@
     const rest = now - restSince > 120;
     laser.trail = laser.trail.filter((p) => now - p.t < 300 || (laser.on && p === laser.trail[laser.trail.length - 1]));
     const lasering = laser.on || laser.trail.length > 0;
-    if (!moved && !dirty && !lasering && !laserShown && (sharp || !rest)) return;
+    for (const [id, st] of live) if (st.lifted && now - st.at > LIFTED_MS) {
+      live.delete(id);
+      dirty = true;
+    }
+    if (!moved && !dirty && !lasering && !liveShown && (sharp || !rest)) return;
     const t0 = performance.now();
     dirty = false;
     shown = cam;
+    shownTop = oy;
     Object.assign(camera, cam);
     framesCount++;
 
-    const s = fill ? canvas.width / doc.w : Math.min(canvas.width / doc.w, canvas.height / doc.h);
-    const ox = (canvas.width - doc.w * s) / 2, oy = (canvas.height - doc.h * s) / 2;
+    for (const pg of doc.pages) drawAdded(pg);
     gl.viewport(0, 0, canvas.width, canvas.height);
     gl.disable(gl.SCISSOR_TEST);
     gl.clearColor(0.067, 0.067, 0.078, 1);
@@ -873,6 +1073,7 @@
     rect(ox, oy, doc.w * s, doc.h * s, doc.clear[3] > 0 ? premul(doc.clear) : [0.906, 0.898, 0.894, 1]);
     const S = s * cam.k;
     const view = [0, 0, canvas.width, canvas.height].map((v, j) => v - (j % 2 ? oy : ox));
+    let whole = true; // each page in the window as the note has it
     const show = (pg) => {
       if (!pg.box) return;
       const tx = s * (cam.x + pg.at[0] * cam.k), ty = s * (cam.y + pg.at[1] * cam.k);
@@ -884,39 +1085,52 @@
       const b = pg.bitmap;
       const shownPart = [Math.max(x0, pv[0]), Math.max(y0, pv[1]), Math.min(x1, pv[2]), Math.min(y1, pv[3])];
       const fits = (x) => x && covers(x.rect, shownPart) && (rest ? x.scale === want.scale : x.scale > want.scale / 2 && x.scale < want.scale * 2);
-      if (!(fits(b) && !pg.keep) && !fits(pg.pending)) request(pg, want);
+      const now = b && b.gen === pg.gen;
+      whole &&= !!now && covers(b.rect, shownPart);
+      if (!(fits(b) && now) && !fits(pg.job)) startJob(pg, want);
       if (!b) return;
       const [r0, r1, r2, r3] = b.rect;
       rect(ox + tx + r0 * S, oy + ty + r1 * S, (r2 - r0) * S, (r3 - r1) * S, null, b.tex, [((r2 - r0) * b.scale) / b.tw, ((r3 - r1) * b.scale) / b.th]);
     };
     for (const pg of doc.pages) if (pg.paper) show(pg);
     for (const pg of doc.pages) if (!pg.paper) show(pg);
-    // The stroke being written, in the device's view units (cleared when there is none).
-    const vp = doc.viewPx || 2;
-    if (live.size || liveShown || lasering || laserShown) {
+    // The strokes being written, over the note, until it shows them itself.
+    if (whole) {
+      for (const [id, st] of live) if (st.going) live.delete(id);
+      if (drawing?.going) drawing = null;
+    }
+    const inking = live.size > 0 || !!drawing || lasering;
+    if (inking || liveShown) {
       ctx.setTransform(1, 0, 0, 1, 0, 0);
       ctx.clearRect(0, 0, liveCanvas.width, liveCanvas.height);
-      liveShown = live.size > 0 || lasering;
-      laserShown = lasering;
       // Hidden when empty: one window-sized layer less for the browser to blend each frame.
-      liveCanvas.style.visibility = liveShown ? 'visible' : 'hidden';
+      liveCanvas.style.visibility = inking ? 'visible' : 'hidden';
+      liveShown = inking;
     }
     ctx.save();
     ctx.beginPath();
     ctx.rect(ox, oy, doc.w * s, doc.h * s);
     ctx.clip();
-    ctx.setTransform(s * vp, 0, 0, s * vp, ox, oy);
-    ctx.lineCap = 'round';
-    ctx.lineJoin = 'round';
+    ctx.setTransform(S, 0, 0, S, ox + s * cam.x, oy + s * cam.y);
     for (const st of live.values()) {
-      const p = st.points;
-      if (p.length < 4) continue;
-      ctx.strokeStyle = st.color;
-      ctx.lineWidth = Math.max(1, st.width * cam.k / vp);
-      ctx.beginPath();
-      ctx.moveTo(p[0], p[1]);
-      for (let i = 2; i < p.length; i += 2) ctx.lineTo(p[i], p[i + 1]);
-      ctx.stroke();
+      // One path: see-through ink is no darker where the line crosses itself.
+      const path = new Path2D(st.path);
+      let a = st.last ?? st.tail[0];
+      if (!a) continue;
+      if (!st.tail.length) capsule(path, ...a, ...a);
+      for (const p of st.tail) {
+        capsule(path, ...a, ...p);
+        a = p;
+      }
+      ctx.fillStyle = st.color;
+      ctx.fill(path);
+    }
+    if (drawing) {
+      ctx.save();
+      const q = S / drawing.k;
+      ctx.setTransform(q, 0, 0, q, ox + s * cam.x - drawing.ox * q, oy + s * cam.y - drawing.oy * q);
+      drawCommands(ctx, drawing.commands);
+      ctx.restore();
     }
     // The laser pointer: its trail, then the dot while the pen is down.
     if (lasering) {

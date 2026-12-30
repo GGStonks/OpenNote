@@ -3,12 +3,11 @@
 //! Run with: `cargo run -p opennote-remote --example sim_120hz --release`
 
 use std::net::SocketAddr;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use opennote_remote::{
-    CameraPayload, LaserPointerPayload, MirrorBroadcaster, PointData, StrokeCommitPayload,
-    StrokeLiveAddPayload, ToolType, DEFAULT_PORT,
+    CameraPayload, LaserPointerPayload, MirrorBroadcaster, StrokeEndPayload, StrokeLivePayload,
+    DEFAULT_PORT,
 };
 
 #[tokio::main]
@@ -25,11 +24,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let broadcaster = MirrorBroadcaster::new(&pin);
 
-    // Provide a sample document sync snapshot
     let broadcaster_clone = broadcaster.clone();
-    broadcaster.set_snapshot_provider(Arc::new(|| {
-        Some(b"OPENNOTE_SAMPLE_DOCUMENT_BYTES".to_vec())
-    }));
 
     println!("\n╔═══════════════════════════════════════════════════════════════════════════════╗");
     println!("║                   OpenNote 120 Hz Vector Mirror Simulator                    ║");
@@ -77,7 +72,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let start_time = Instant::now();
     let mut stroke_id: u32 = 1;
-    let mut stroke_points_in_flight: Vec<PointData> = Vec::new();
+    let mut points = 0u32;
     let mut last_commit = Instant::now();
 
     println!("Streaming synthetic 120 Hz vector events... (Press Ctrl+C to stop)");
@@ -101,22 +96,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // Pressure modulated smoothly between 0.25 and 0.95
         let pressure = 0.6 + 0.35 * (elapsed_s * 4.0).sin();
 
-        let pt = PointData {
-            x: pen_x,
-            y: pen_y,
-            pressure,
-            t_ms: elapsed_s * 1000.0,
-        };
-        stroke_points_in_flight.push(pt);
-
-        // Broadcast Live Stroke points
-        broadcaster.broadcast_live_points(StrokeLiveAddPayload {
+        broadcaster.broadcast_live(StrokeLivePayload {
             stroke_id,
-            tool_type: ToolType::Pen,
+            lifted: false,
             color_rgba: 0x2563EBFF, // Blue
-            base_width: 3.5,
-            points: vec![pt],
+            base: points,
+            fresh: 1,
+            points: vec![[pen_x, pen_y, 1.75 * pressure]],
         });
+        points += 1;
 
         // 2. Gentle camera motion (slow breathing pan and subtle zoom)
         let cam_x = 408.0 + 30.0 * (elapsed_s * 0.4).cos();
@@ -142,28 +130,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             color_rgba: 0xEF4444FF, // Red glow
         });
 
-        // 4. Commit stroke every 3 seconds to keep scene history populated
+        // 4. A new stroke every 3 seconds
         if last_commit.elapsed() >= Duration::from_secs(3) {
-            let mut min_x = f32::INFINITY;
-            let mut min_y = f32::INFINITY;
-            let mut max_x = f32::NEG_INFINITY;
-            let mut max_y = f32::NEG_INFINITY;
-            for p in &stroke_points_in_flight {
-                min_x = min_x.min(p.x);
-                min_y = min_y.min(p.y);
-                max_x = max_x.max(p.x);
-                max_y = max_y.max(p.y);
-            }
-
-            broadcaster.broadcast_stroke_commit(StrokeCommitPayload {
-                stroke_id,
-                page_id: "page-0".to_string(),
-                stroke_key: 1000 + stroke_id as u64,
-                bbox: [min_x - 4.0, min_y - 4.0, max_x + 4.0, max_y + 4.0],
-            });
-
+            broadcaster.broadcast_end(StrokeEndPayload { stroke_id, dropped: false });
             stroke_id += 1;
-            stroke_points_in_flight.clear();
+            points = 0;
             last_commit = Instant::now();
         }
     }

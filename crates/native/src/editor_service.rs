@@ -139,7 +139,7 @@ enum ActiveGesture {
     Ink {
         page_id: String,
         seen: bool,
-        stroke_num: u32,
+        cast: remote_service::CastStroke,
         live: Live,
         is_highlighter: bool,
         preview: Stroke,
@@ -730,16 +730,12 @@ fn handle_down(st: &mut EditorState, inp: &TouchInput) -> Value {
             let mut live = Live::new(live_params_page(st.cfg.width, variable, inp.t));
             let til = inp.alt.zip(inp.az);
             live.add_at(px, py, inp.force, inp.t, til);
-            let snum = NEXT_ID.fetch_add(1, Ordering::Relaxed) as u32;
-            remote_service::broadcast_live_point(
-                snum,
-                px as f32,
-                py as f32,
-                inp.force as f32,
-                inp.t as f32,
-                st.cfg.width as f32,
-                parse_color_u32(&st.cfg.color),
-            );
+            let mut color = parse_color_u32(&st.cfg.color);
+            if is_hl {
+                color = (color & !0xFF) | (st.cfg.highlight_alpha.clamp(0.0, 1.0) * 255.0).round() as u32;
+            }
+            let mut cast = remote_service::CastStroke::new(color);
+            cast_line(&mut cast, &mut live, is_hl);
             let preview = Stroke {
                 id: "live".into(),
                 tool: if is_hl { "highlighter" } else { "pen" }.into(),
@@ -757,7 +753,7 @@ fn handle_down(st: &mut EditorState, inp: &TouchInput) -> Value {
             st.gesture = Some(ActiveGesture::Ink {
                 page_id: page_id.clone(),
                 seen,
-                stroke_num: snum,
+                cast,
                 live,
                 is_highlighter: is_hl,
                 preview,
@@ -986,6 +982,27 @@ impl MoveOutcome {
     }
 }
 
+/// The editor's strokes are in surface px already.
+const CAST_VIEW: [f64; 3] = [0.0, 0.0, 1.0];
+
+/// A stroke's drawn width: a highlighter's is 5.5 times its stored one (CanvasPage livePenStyle).
+fn drawn_width(width: f64, highlighter: bool) -> f64 {
+    if highlighter { width * 5.5 } else { width }
+}
+
+/// The line now, for the cast's viewers.
+fn cast_line(cast: &mut remote_service::CastStroke, live: &mut Live, highlighter: bool) {
+    if !remote_service::active() {
+        return;
+    }
+    let mut line = Vec::new();
+    let fresh = live.update(&mut line);
+    for r in line.iter_mut().skip(2).step_by(3) {
+        *r = drawn_width(*r, highlighter);
+    }
+    cast.line(&line, fresh, CAST_VIEW);
+}
+
 fn handle_move_core(st: &mut EditorState, inp: &TouchInput) -> MoveOutcome {
     let k = st.zoom_k();
     let last_zoom = st.last_zoom;
@@ -993,20 +1010,12 @@ fn handle_move_core(st: &mut EditorState, inp: &TouchInput) -> MoveOutcome {
         return MoveOutcome::Ignored;
     };
     match g {
-        ActiveGesture::Ink { seen, stroke_num, live, preview, .. } => {
+        ActiveGesture::Ink { seen, cast, live, preview, is_highlighter, .. } => {
             let (px, py, zoom) =
                 surface_xy(*seen, inp, last_zoom);
             st.last_zoom = zoom;
             live.add_at(px, py, inp.force, inp.t, inp.alt.zip(inp.az));
-            remote_service::broadcast_live_point(
-                *stroke_num,
-                px as f32,
-                py as f32,
-                inp.force as f32,
-                inp.t as f32,
-                st.cfg.width as f32,
-                parse_color_u32(&st.cfg.color),
-            );
+            cast_line(cast, live, *is_highlighter);
             preview.points.clear();
             preview.points.extend_from_slice(live.points());
             canvas_service::set_overlay_spec(None, Some(preview));
@@ -1152,7 +1161,7 @@ fn handle_up(st: &mut EditorState, inp: &TouchInput) -> Value {
     let cfg = st.cfg.clone();
     let k = st.zoom_k();
     match g {
-        ActiveGesture::Ink { page_id, seen, stroke_num, mut live, is_highlighter, mut preview } => {
+        ActiveGesture::Ink { page_id, seen, mut cast, mut live, is_highlighter, mut preview } => {
             let (px, py, _) = surface_xy(seen, inp, st.last_zoom);
             live.add_at(px, py, 0.0, inp.t, inp.alt.zip(inp.az));
             let id = gen_id("st");
@@ -1164,15 +1173,11 @@ fn handle_up(st: &mut EditorState, inp: &TouchInput) -> Value {
             preview.points.clear();
             preview.points.extend_from_slice(live.points());
             let stroke = preview;
-            let bb = ink::eraser::stroke_bounds(&stroke);
-            remote_service::broadcast_stroke_commit(
-                stroke_num,
-                &page_id,
-                0,
-                [bb.min_x as f32, bb.min_y as f32, bb.max_x as f32, bb.max_y as f32],
-            );
+            let line = live.finished(&stroke.tool, stroke.pen_style.unwrap_or(PenStyle::Fountain), cfg.width);
+            cast.finished(line.as_flattened(), CAST_VIEW);
             // The stroke is in its scene before the live line goes.
             let added = add_stroke(&page_id, stroke, &cfg);
+            cast.stored();
             canvas_service::set_overlay_spec(None, None);
             if let Some(n) = added {
                 return json!({ "handled": true, "pageId": page_id, "committed": id, "strokes": n });

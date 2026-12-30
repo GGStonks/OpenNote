@@ -1,5 +1,5 @@
 import { NotePage, Rect, Stroke } from '../types';
-import { curveSegments, markMoved, strokeBounds, strokeGeometry } from '../ink/strokeRenderer';
+import { curveSegments, markMoved, strokeBounds, strokeGeometry, strokeHitTest } from '../ink/strokeRenderer';
 import { flattenBeziers, XY } from '../ink/spline';
 
 export interface Selection {
@@ -149,6 +149,19 @@ function strokeLine(s: Stroke): XY[] {
   if (s.shapeKind === 'curve') return flattenBeziers(curveSegments(s.points, !!s.closed && s.points.length > 2), 2);
   if (!s.isShape) return strokeGeometry(s).pts;
   return s.points;
+}
+
+/** The topmost shape whose line (its inside too with `inside`, when filled) is within `reach` page px of `at`. */
+export function shapeAt(strokes: Stroke[], at: XY, reach: number, inside: boolean): Stroke | undefined {
+  for (let i = strokes.length - 1; i >= 0; i--) {
+    const s = strokes[i];
+    if (!s.isShape || s.fillOnly) continue;
+    const b = strokeBounds(s), pad = reach + s.width * 3;
+    if (at.x < b.minX - pad || at.x > b.maxX + pad || at.y < b.minY - pad || at.y > b.maxY + pad) continue;
+    const drawn = s.shapeKind === 'curve' ? { ...s, points: strokeLine(s) as Stroke['points'] } : s;
+    if (strokeHitTest(inside ? drawn : { ...drawn, fill: undefined }, at.x, at.y, reach)) return s;
+  }
+  return undefined;
 }
 
 function strokeTouches(s: Stroke, L: Lasso): boolean {

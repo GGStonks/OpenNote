@@ -1,40 +1,68 @@
 //! WebSocket and HTTP server for OpenNote Ultra-Low-Latency Vector Mirroring.
 
 use std::io;
-use std::net::SocketAddr;
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::broadcast;
-use tokio_tungstenite::tungstenite::protocol::Message;
+use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Message};
 
+use crate::note::{Note, NoteState};
 use crate::protocol::{
-    hash_pin, CameraPayload, DocumentSyncPayload, LaserPointerPayload, Packet, StrokeCommitPayload,
-    StrokeLiveAddPayload,
+    hash_pin, CameraPayload, DocumentSyncPayload, DrawingPayload, LaserPointerPayload, Packet,
+    StrokeEndPayload, StrokeLivePayload,
 };
 
 pub const DEFAULT_PORT: u16 = 38400;
 pub const BROADCAST_CAPACITY: usize = 1024;
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const REBIND_EVERY: Duration = Duration::from_millis(500);
+/// How often a viewer's note is compared with the device's (a stroke's end asks at once).
+const NOTE_EVERY: Duration = Duration::from_millis(100);
+/// A viewer hears at least this often that the device is there (viewer.html `SILENCE_MS`).
+const ALIVE_EVERY: Duration = Duration::from_secs(2);
+/// More cameras than this waiting for a slow viewer: only the newest goes.
+const CAMERAS_WAITING: usize = 4;
+/// Wrong PINs one address may try before it is refused for `REFUSED_FOR` (the PIN is 6 digits:
+/// without this a program on the same Wi-Fi tries them all).
+const WRONG_PINS: u32 = 10;
+const REFUSED_FOR: Duration = Duration::from_secs(600);
+/// Why a viewer was refused (WebSocket close codes; viewer.html).
+const CLOSE_WRONG_PIN: u16 = 4001;
+const CLOSE_TOO_MANY: u16 = 4002;
 
-type SnapshotProvider = Arc<dyn Fn() -> Option<Vec<u8>> + Send + Sync>;
+/// The note as the device shows it now, None before it shows one.
+pub type NoteProvider = Arc<dyn Fn() -> Option<Note> + Send + Sync>;
 /// A picture's file for a viewer: its key and the width wanted (px), its media type and bytes.
 pub type PictureProvider = Arc<dyn Fn(u64, u32) -> Option<(&'static str, Vec<u8>)> + Send + Sync>;
+
+/// What the viewers are told as it happens; the note itself each connection reads when it can send
+/// it (NoteState), so a slow viewer gets the newest note and never a queue of old ones.
+#[derive(Clone)]
+enum Event {
+    Packet(Bytes),
+    Camera(Bytes),
+    End(StrokeEndPayload),
+}
 
 #[derive(Clone)]
 pub struct MirrorBroadcaster {
     pin: Arc<String>,
     expected_hash: Arc<[u8; 16]>,
-    tx: broadcast::Sender<Bytes>,
+    tx: broadcast::Sender<Event>,
     active_clients: Arc<AtomicUsize>,
     cached_camera: Arc<RwLock<Option<Bytes>>>,
-    snapshot_provider: Arc<RwLock<Option<SnapshotProvider>>>,
+    note_provider: Arc<RwLock<Option<NoteProvider>>>,
     picture_provider: Arc<RwLock<Option<PictureProvider>>>,
+    /// Wrong PINs by address, and when the last came.
+    wrong: Arc<Mutex<HashMap<IpAddr, (u32, Instant)>>>,
     /// Asks the server to listen anew (`wake`).
     rebind: Arc<tokio::sync::Notify>,
 }
@@ -50,21 +78,34 @@ impl MirrorBroadcaster {
             tx,
             active_clients: Arc::new(AtomicUsize::new(0)),
             cached_camera: Arc::new(RwLock::new(None)),
-            snapshot_provider: Arc::new(RwLock::new(None)),
+            note_provider: Arc::new(RwLock::new(None)),
             picture_provider: Arc::new(RwLock::new(None)),
+            wrong: Arc::default(),
             rebind: Arc::new(tokio::sync::Notify::new()),
         }
     }
 
-    /// Generates a random 4-digit numeric PIN.
+    /// A random 6-digit PIN (from the system's random numbers, which seed the standard hasher).
     pub fn generate_random_pin() -> String {
-        use std::time::{SystemTime, UNIX_EPOCH};
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.subsec_nanos())
-            .unwrap_or(123456);
-        let val = 1000 + (nanos % 9000);
-        val.to_string()
+        use std::hash::{BuildHasher, Hasher};
+        let r = std::collections::hash_map::RandomState::new().build_hasher().finish();
+        (100_000 + r % 900_000).to_string()
+    }
+
+    /// Whether `ip` may come in with this PIN's hash: Err with the reason (a close code).
+    fn admit(&self, ip: IpAddr, hash: &[u8; 16]) -> Result<(), u16> {
+        let mut wrong = self.wrong.lock().unwrap_or_else(|e| e.into_inner());
+        wrong.retain(|_, (_, at)| at.elapsed() < REFUSED_FOR);
+        if wrong.get(&ip).is_some_and(|(n, _)| *n >= WRONG_PINS) {
+            return Err(CLOSE_TOO_MANY);
+        }
+        if *hash == *self.expected_hash {
+            wrong.remove(&ip);
+            return Ok(());
+        }
+        let w = wrong.entry(ip).or_insert((0, Instant::now()));
+        *w = (w.0 + 1, Instant::now());
+        Err(CLOSE_WRONG_PIN)
     }
 
     pub fn pin(&self) -> &str {
@@ -88,8 +129,8 @@ impl MirrorBroadcaster {
         self.tx.receiver_count()
     }
 
-    pub fn set_snapshot_provider(&self, provider: Arc<dyn Fn() -> Option<Vec<u8>> + Send + Sync>) {
-        if let Ok(mut p) = self.snapshot_provider.write() {
+    pub fn set_note_provider(&self, provider: NoteProvider) {
+        if let Ok(mut p) = self.note_provider.write() {
             *p = Some(provider);
         }
     }
@@ -106,69 +147,47 @@ impl MirrorBroadcaster {
         self.rebind.notify_one();
     }
 
-    /// The whole note near the view and the camera, as packets for one viewer.
-    fn whole(&self) -> Vec<Bytes> {
-        let doc = self.snapshot_provider.read().ok().and_then(|p| p.as_ref().and_then(|f| f()));
-        let cam = self.cached_camera.read().ok().and_then(|c| c.clone());
-        doc.map(|raw_scene| Packet::DocumentSync(DocumentSyncPayload { raw_scene }).encode())
-            .into_iter()
-            .chain(cam)
-            .collect()
+    fn note(&self) -> Option<Note> {
+        let provider = self.note_provider.read().ok()?.clone()?;
+        provider()
     }
 
-    /// Broadcasts camera updates to connected viewers.
-    /// Caches the latest camera packet for newly connecting viewers.
-    pub fn broadcast_camera(&self, payload: CameraPayload) {
-        let packet = Packet::Camera(payload);
-        let encoded = packet.encode();
+    fn tell(&self, event: Event) {
+        // Nobody listening is no error.
+        let _ = self.tx.send(event);
+    }
 
-        // Always update cached camera for late-joining clients
+    /// The camera to the viewers, and kept for those that connect later.
+    pub fn broadcast_camera(&self, payload: CameraPayload) {
+        let encoded = Packet::Camera(payload).encode();
         if let Ok(mut cache) = self.cached_camera.write() {
             *cache = Some(encoded.clone());
         }
-
-        // Zero-work idle check: do not broadcast if no receivers
-        if self.tx.receiver_count() == 0 {
-            return;
-        }
-
-        let _ = self.tx.send(encoded);
+        self.tell(Event::Camera(encoded));
     }
 
-    /// Broadcasts real-time live stroke points.
-    pub fn broadcast_live_points(&self, payload: StrokeLiveAddPayload) {
-        if self.tx.receiver_count() == 0 {
-            return;
+    /// The line being written.
+    pub fn broadcast_live(&self, payload: StrokeLivePayload) {
+        if self.receiver_count() > 0 {
+            self.tell(Event::Packet(Packet::StrokeLive(payload).encode()));
         }
-        let packet = Packet::StrokeLiveAdd(payload);
-        let _ = self.tx.send(packet.encode());
     }
 
-    /// Broadcasts stroke commit (finalization).
-    pub fn broadcast_stroke_commit(&self, payload: StrokeCommitPayload) {
-        if self.tx.receiver_count() == 0 {
-            return;
-        }
-        let packet = Packet::StrokeCommit(payload);
-        let _ = self.tx.send(packet.encode());
+    /// A live line's end: unless it is dropped, each viewer is sent the note first.
+    pub fn broadcast_end(&self, payload: StrokeEndPayload) {
+        self.tell(Event::End(payload));
     }
 
-    /// Broadcasts laser pointer movement.
+    pub fn broadcast_drawing(&self, payload: DrawingPayload) {
+        if self.receiver_count() > 0 {
+            self.tell(Event::Packet(Packet::Drawing(payload).encode()));
+        }
+    }
+
     pub fn broadcast_laser(&self, payload: LaserPointerPayload) {
-        if self.tx.receiver_count() == 0 {
-            return;
+        if self.receiver_count() > 0 {
+            self.tell(Event::Packet(Packet::LaserPointer(payload).encode()));
         }
-        let packet = Packet::LaserPointer(payload);
-        let _ = self.tx.send(packet.encode());
-    }
-
-    /// Broadcasts full document / scene sync snapshot.
-    pub fn broadcast_document_sync(&self, raw_scene: Vec<u8>) {
-        if self.tx.receiver_count() == 0 {
-            return;
-        }
-        let packet = Packet::DocumentSync(DocumentSyncPayload { raw_scene });
-        let _ = self.tx.send(packet.encode());
     }
 
     /// Binds a TCP listener on `addr`. If `addr.port()` is busy, tries `port + 1` up to `port + 50`.
@@ -239,14 +258,14 @@ impl MirrorBroadcaster {
 
     /// The answer to a GET of `target`: a picture of the note (`/pic/<key in hex>?w=<px>&pin=<pin>`,
     /// only with the cast's PIN), else the viewer's page.
-    async fn answer(&self, target: &str) -> (&'static str, &'static str, Vec<u8>) {
+    async fn answer(&self, target: &str, ip: IpAddr) -> (&'static str, &'static str, Vec<u8>) {
         const TEXT: &str = "text/plain; charset=utf-8";
         let Some(rest) = target.strip_prefix("/pic/") else {
             return ("200 OK", "text/html; charset=utf-8", include_bytes!("viewer.html").to_vec());
         };
         let (key, query) = rest.split_once('?').unwrap_or((rest, ""));
         let param = |name: &str| query.split('&').find_map(|q| q.strip_prefix(name)?.strip_prefix('='));
-        if param("pin").map(hash_pin) != Some(*self.expected_hash) {
+        if !param("pin").is_some_and(|p| self.admit(ip, &hash_pin(p)).is_ok()) {
             return ("403 Forbidden", TEXT, Vec::new());
         }
         let width = param("w").and_then(|w| w.parse().ok()).unwrap_or(1024u32).clamp(1, 4096);
@@ -264,7 +283,7 @@ impl MirrorBroadcaster {
     async fn handle_connection(
         &self,
         stream: TcpStream,
-        _peer_addr: SocketAddr,
+        peer_addr: SocketAddr,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let _ = stream.set_nodelay(true);
 
@@ -298,7 +317,7 @@ impl MirrorBroadcaster {
             .await;
             let request = String::from_utf8_lossy(&seen);
             let target = request.split_whitespace().nth(1).unwrap_or("/").to_string();
-            let (status, kind, body) = self.answer(&target).await;
+            let (status, kind, body) = self.answer(&target, peer_addr.ip()).await;
             let head = format!(
                 "HTTP/1.1 {status}\r\n\
                  Content-Type: {kind}\r\n\
@@ -338,69 +357,98 @@ impl MirrorBroadcaster {
             }
         };
 
-        if handshake_packet.auth_token_hash != *self.expected_hash {
-            let _ = ws_sink.send(Message::Close(None)).await;
+        if let Err(code) = self.admit(peer_addr.ip(), &handshake_packet.auth_token_hash) {
+            let frame = CloseFrame { code: CloseCode::from(code), reason: "".into() };
+            let _ = ws_sink.send(Message::Close(Some(frame))).await;
+            // Until the viewer has read why.
+            let _ = tokio::time::timeout(HANDSHAKE_TIMEOUT, async { while ws_src.next().await.is_some_and(|m| m.is_ok()) {} }).await;
             return Ok(());
         }
 
-        // Subscribe to broadcast sender BEFORE sending snapshot and cached camera
         let mut rx = self.tx.subscribe();
-        self.active_clients.fetch_add(1, Ordering::SeqCst);
+        let _here = Here::new(&self.active_clients);
+        let mut state = NoteState::default();
+        // Live lines that end once the viewer has the note that holds them.
+        let mut ending: Vec<StrokeEndPayload> = Vec::new();
+        let mut note_due = true;
+        let mut look = tokio::time::interval(NOTE_EVERY);
+        look.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut alive = tokio::time::interval(ALIVE_EVERY);
+        let cached = |s: &Self| s.cached_camera.read().ok().and_then(|c| c.clone()).map(Event::Camera);
+        let mut events: Vec<Event> = cached(self).into_iter().collect();
 
-        for p in self.whole() {
-            let _ = ws_sink.send(Message::Binary(p.to_vec())).await;
-        }
-
-        // Broadcast loop
         loop {
-            tokio::select! {
-                recv_res = rx.recv() => {
-                    match recv_res {
-                        Ok(bytes) => {
-                            if ws_sink.send(Message::Binary(bytes.to_vec())).await.is_err() {
-                                break;
-                            }
-                        }
-                        Err(broadcast::error::RecvError::Lagged(_)) => {
-                            // Packets were dropped for this viewer (a slow Wi-Fi moment), perhaps
-                            // the note's newest state: it is sent whole again.
-                            rx = rx.resubscribe();
-                            let mut gone = false;
-                            for p in self.whole() {
-                                gone |= ws_sink.send(Message::Binary(p.to_vec())).await.is_err();
-                            }
-                            if gone {
-                                break;
-                            }
-                        }
-                        Err(broadcast::error::RecvError::Closed) => {
-                            break;
-                        }
-                    }
+            if !note_due && events.is_empty() {
+                tokio::select! {
+                    biased;
+                    msg = ws_src.next() => match msg {
+                        Some(Ok(Message::Ping(p))) => ws_sink.send(Message::Pong(p)).await?,
+                        Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return Ok(()),
+                        _ => {} // viewers only watch
+                    },
+                    event = rx.recv() => match event {
+                        Ok(e) => events.push(e),
+                        Err(broadcast::error::RecvError::Lagged(_)) => events.extend(cached(self)),
+                        Err(broadcast::error::RecvError::Closed) => return Ok(()),
+                    },
+                    _ = look.tick() => note_due = true,
+                    _ = alive.tick() => ws_sink.send(Message::Binary(Packet::Alive.encode().to_vec())).await?,
                 }
-                msg_res = ws_src.next() => {
-                    match msg_res {
-                        Some(Ok(Message::Ping(p))) => {
-                            if ws_sink.send(Message::Pong(p)).await.is_err() {
-                                break;
-                            }
-                        }
-                        Some(Ok(Message::Close(_))) | None => {
-                            break;
-                        }
-                        Some(Err(_)) => {
-                            break;
-                        }
-                        _ => {
-                            // Ignore unsolicited client text/binary frames (read-only stream)
-                        }
+            }
+            // All that waits, before the note's next piece.
+            loop {
+                match rx.try_recv() {
+                    Ok(e) => events.push(e),
+                    Err(broadcast::error::TryRecvError::Lagged(_)) => events.extend(cached(self)),
+                    Err(_) => break,
+                }
+            }
+            let cameras = events.iter().filter(|e| matches!(e, Event::Camera(_))).count();
+            let newest = events.iter().rposition(|e| matches!(e, Event::Camera(_)));
+            for (i, event) in events.drain(..).enumerate() {
+                let bytes = match event {
+                    Event::Camera(_) if cameras > CAMERAS_WAITING && Some(i) != newest => continue,
+                    Event::Camera(b) | Event::Packet(b) => b,
+                    Event::End(e) if e.dropped => Packet::StrokeEnd(e).encode(),
+                    Event::End(e) => {
+                        ending.push(e);
+                        note_due = true;
+                        continue;
+                    }
+                };
+                ws_sink.feed(Message::Binary(bytes.to_vec())).await?;
+            }
+            if note_due {
+                let (message, more) = state.next(self.note());
+                if let Some(raw_scene) = message {
+                    let packet = Packet::DocumentSync(DocumentSyncPayload { raw_scene });
+                    ws_sink.feed(Message::Binary(packet.encode().to_vec())).await?;
+                }
+                note_due = more;
+                if !more {
+                    for e in ending.drain(..) {
+                        ws_sink.feed(Message::Binary(Packet::StrokeEnd(e).encode().to_vec())).await?;
                     }
                 }
             }
+            ws_sink.flush().await?;
         }
+    }
+}
 
-        self.active_clients.fetch_sub(1, Ordering::SeqCst);
-        Ok(())
+/// One viewer counted while it is connected, however its connection ends.
+struct Here(Arc<AtomicUsize>);
+
+impl Here {
+    fn new(count: &Arc<AtomicUsize>) -> Self {
+        count.fetch_add(1, Ordering::SeqCst);
+        Here(count.clone())
+    }
+}
+
+impl Drop for Here {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -512,20 +560,87 @@ mod tests {
         };
         broadcaster.broadcast_camera(cam);
 
-        // Receive on client
-        let received = tokio::time::timeout(Duration::from_secs(2), src.next())
-            .await
-            .expect("timeout")
-            .expect("some")
-            .expect("ok");
+        assert_eq!(next_packet(&mut src, |p| matches!(p, Packet::Camera(_))).await, Packet::Camera(cam));
+    }
 
-        match received {
-            Message::Binary(bin) => {
-                let packet = Packet::decode(&bin).expect("decode");
-                assert_eq!(packet, Packet::Camera(cam));
+    type Socket = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>;
+    type Source = futures_util::stream::SplitStream<Socket>;
+
+    async fn next_packet(src: &mut Source, wanted: impl Fn(&Packet) -> bool) -> Packet {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Message::Binary(b) = src.next().await.expect("open").expect("ok") {
+                    let p = Packet::decode(&b).expect("decode");
+                    if wanted(&p) {
+                        return p;
+                    }
+                }
             }
-            other => panic!("expected binary message, got {other:?}"),
+        })
+        .await
+        .expect("the packet in time")
+    }
+
+    async fn join(addr: SocketAddr, pin: &str) -> (futures_util::stream::SplitSink<Socket, Message>, Source) {
+        let (ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws")).await.expect("connect");
+        let (mut sink, src) = ws.split();
+        let hello = Packet::Handshake(HandshakePayload { client_version: 1, display_dpi: 96.0, auth_token_hash: hash_pin(pin) });
+        sink.send(Message::Binary(hello.encode().to_vec())).await.expect("send");
+        (sink, src)
+    }
+
+    async fn serving(pin: &str) -> (MirrorBroadcaster, SocketAddr) {
+        let b = MirrorBroadcaster::new(pin);
+        let (listener, addr) = MirrorBroadcaster::bind_listener("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        tokio::spawn(b.clone().serve_listener(listener));
+        (b, addr)
+    }
+
+    /// A line that ends goes only after the note that holds its stroke: until 3.2.4 it went with the
+    /// next note, whichever that was, and the ink blinked on the PC at every lift.
+    #[tokio::test]
+    async fn a_live_line_ends_after_the_note_that_holds_it() {
+        let (b, addr) = serving("123456").await;
+        let version = Arc::new(std::sync::atomic::AtomicU64::new(1));
+        let v = version.clone();
+        b.set_note_provider(Arc::new(move || {
+            let version = v.load(Ordering::SeqCst);
+            let ink: crate::note::Ink = Arc::new(move || [vec![version as u8; 24], Vec::new(), Vec::new()]);
+            Some(Note { head: vec![0; 28], pages: vec![crate::note::NotePage { id: "a".into(), place: Vec::new(), version, ink }] })
+        }));
+        let (_sink, mut src) = join(addr, "123456").await;
+        next_packet(&mut src, |p| matches!(p, Packet::DocumentSync(_))).await;
+        version.store(2, Ordering::SeqCst);
+        b.broadcast_end(StrokeEndPayload { stroke_id: 7, dropped: false });
+        let first = next_packet(&mut src, |p| matches!(p, Packet::DocumentSync(_) | Packet::StrokeEnd(_))).await;
+        assert!(matches!(first, Packet::DocumentSync(_)), "{first:?}");
+        next_packet(&mut src, |p| matches!(p, Packet::StrokeEnd(_))).await;
+        // Dropped: at once, with no note.
+        b.broadcast_end(StrokeEndPayload { stroke_id: 8, dropped: true });
+        let next = next_packet(&mut src, |p| !matches!(p, Packet::Alive)).await;
+        assert_eq!(next, Packet::StrokeEnd(StrokeEndPayload { stroke_id: 8, dropped: true }));
+    }
+
+    #[tokio::test]
+    async fn guessing_the_pin_is_stopped_and_the_viewer_told_why() {
+        let (b, addr) = serving("123456").await;
+        let refused = |pin: &'static str| async move {
+            let (_sink, mut src) = join(addr, pin).await;
+            match tokio::time::timeout(Duration::from_secs(2), src.next()).await {
+                Ok(Some(Ok(Message::Close(Some(f))))) => u16::from(f.code),
+                other => panic!("expected a refusal, got {other:?}"),
+            }
+        };
+        for _ in 0..WRONG_PINS - 1 {
+            assert_eq!(refused("000000").await, CLOSE_WRONG_PIN);
         }
+        // Pictures count as well, and a right PIN starts the count again.
+        assert!(get(addr, "/pic/1?pin=123456").await.starts_with("HTTP/1.1 404"));
+        for _ in 0..WRONG_PINS {
+            assert!(get(addr, "/pic/1?pin=1").await.starts_with("HTTP/1.1 403"));
+        }
+        assert_eq!(refused("123456").await, CLOSE_TOO_MANY);
+        assert!(b.admit("10.0.0.9".parse().unwrap(), &hash_pin("123456")).is_ok(), "others still come in");
     }
 
     #[tokio::test]

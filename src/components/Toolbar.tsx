@@ -1,4 +1,6 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { tile } from './look';
+import { Segmented } from './Segmented';
 import { Switch } from './Switch';
 import {
   Undo2, Redo2, PenLine, Highlighter, Eraser, Lasso, Type, Hand, Share, Settings, ChevronLeft, Plus,
@@ -15,6 +17,7 @@ import { ColorPicker } from './ColorPicker';
 import { OnScreen } from './onScreen';
 import { useBack } from '../services/backStack';
 import { MirrorPopover } from './MirrorPopover';
+import type { MirrorStatus } from '../services/rustCore';
 import { DockEdge, DockExtra, DockFrame, DockGrabber, DockPrefs } from './ToolDock';
 import { useGlass } from '../services/nativeGlass';
 
@@ -124,6 +127,7 @@ export interface ToolbarProps {
   audioSlot: React.ReactNode;
   onOpenMirror?: () => void;
   isMirrorActive?: boolean;
+  onCastStatus: (s: MirrorStatus) => void;
   onOpenCommandPalette?: () => void;
   zenMode?: boolean;
   onToggleZen?: () => void;
@@ -233,7 +237,7 @@ const DockPopover: React.FC<{
       data-ui-panel
       data-no-pan
       data-viewport-hole
-      className={`absolute z-50 glass-panel rounded-[20px] p-4 w-80 max-w-[calc(100vw-24px)] max-h-[calc(100dvh-120px)] overscroll-contain overflow-y-auto no-scrollbar pop-enter text-gray-900 dark:text-gray-100 ${positionClass}`}
+      className={`absolute z-50 glass-panel rounded-[26px] p-4 w-80 max-w-[calc(100vw-24px)] max-h-[calc(100dvh-120px)] overscroll-contain overflow-y-auto no-scrollbar pop-enter text-gray-900 dark:text-gray-100 ${positionClass}`}
     >
       {children}
     </OnScreen>
@@ -242,13 +246,15 @@ const DockPopover: React.FC<{
 
 const HeaderPopover: React.FC<{
   align?: 'left' | 'right';
+  /** A list of commands: its rows reach the panel's edge. */
+  menu?: boolean;
   children: React.ReactNode;
-}> = ({ align = 'right', children }) => (
+}> = ({ align = 'right', menu, children }) => (
   <OnScreen
     data-ui-panel
     data-no-pan
     data-viewport-hole
-    className={`absolute top-full mt-2 z-50 glass-panel rounded-[20px] p-4 w-80 max-w-[calc(100vw-24px)] max-h-[calc(100dvh-90px)] overscroll-contain overflow-y-auto no-scrollbar pop-enter text-gray-900 dark:text-gray-100 ${
+    className={`absolute top-full mt-2 z-50 glass-panel rounded-[26px] ${menu ? 'p-2 w-[19rem]' : 'p-4 w-80'} max-w-[calc(100vw-24px)] max-h-[calc(100dvh-90px)] overscroll-contain overflow-y-auto no-scrollbar pop-enter text-gray-900 dark:text-gray-100 ${
       align === 'right' ? 'right-0' : 'left-0'
     }`}
   >
@@ -285,7 +291,8 @@ const LevelControl: React.FC<{
         step={1}
         value={level}
         onChange={(e) => set(+e.target.value)}
-        className="flex-1 accent-blue-600"
+        className="slider flex-1 min-w-0"
+        style={{ '--at': `calc(18px + (100% - 36px) * ${(level - 1) / 99})` } as React.CSSProperties}
         aria-label={label}
       />
       <input
@@ -301,7 +308,7 @@ const LevelControl: React.FC<{
           if (e.target.value !== '' && Number.isFinite(n) && n >= 1 && n <= 100) set(n);
         }}
         onBlur={() => setDraft(String(level))}
-        className="w-16 text-center text-sm rounded-xl border border-gray-200 dark:border-white/10 bg-white/80 dark:bg-ui-high py-1.5 tabular-nums text-gray-900 dark:text-gray-100"
+        className="w-14 h-9 text-center text-[15px] rounded-xl bg-[rgba(120,120,128,0.12)] dark:bg-[rgba(120,120,128,0.24)] tabular-nums text-gray-900 dark:text-gray-100"
       />
     </div>
   );
@@ -438,7 +445,7 @@ export const Toolbar: React.FC<ToolbarProps> = (p) => {
 
           <button
             onClick={p.onTogglePages}
-            className={`h-10 px-2.5 rounded-full text-xs font-semibold tabular-nums flex-shrink-0 whitespace-nowrap transition ${
+            className={`h-10 px-2.5 rounded-full text-[13px] font-medium tabular-nums flex-shrink-0 whitespace-nowrap transition ${
               p.pagesOpen ? 'bg-blue-600 text-white sm:bg-transparent sm:text-gray-500 sm:dark:text-gray-400' : 'text-gray-500 dark:text-gray-400 hover:bg-black/5 dark:hover:bg-white/10'
             }`}
             title="Pages"
@@ -480,14 +487,14 @@ export const Toolbar: React.FC<ToolbarProps> = (p) => {
           {/* AI Assist button */}
           <button
             onClick={() => headerPop.setOpen(headerPop.open === 'ai' ? null : 'ai')}
-            className={`min-w-[40px] min-h-[40px] h-10 px-3 rounded-full hidden sm:flex items-center gap-1.5 text-xs font-semibold glass-press ${
+            className={`min-w-[40px] min-h-[40px] h-10 px-3 rounded-full hidden sm:flex items-center gap-1.5 text-[13px] font-medium glass-press ${
               headerPop.open === 'ai'
                 ? 'glass-chosen'
-                : 'text-blue-600 dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-900/20'
+                : 'text-gray-700 dark:text-gray-200 hover:bg-black/5 dark:hover:bg-white/10'
             }`}
             title="AI Assist (Qwen4)"
           >
-            <Sparkles className="w-4 h-4" strokeWidth={1.75} />
+            <Sparkles className="w-5 h-5" strokeWidth={1.75} />
             <span className={`hidden ${p.pagesOpen ? 'lg:inline' : 'md:inline'}`}>AI Assist</span>
           </button>
 
@@ -523,29 +530,29 @@ export const Toolbar: React.FC<ToolbarProps> = (p) => {
 
           {/* AI Assist Popover */}
           {headerPop.open === 'ai' && (
-            <HeaderPopover align="right">
-              <div className="flex flex-col gap-1 text-sm">
-                <div className="px-2 py-1 text-[13px] font-semibold text-gray-500 dark:text-gray-400">
-                  Qwen4 Multimodal Assist
+            <HeaderPopover align="right" menu>
+              <div className="flex flex-col text-[15px]">
+                <div className="px-3 pt-1.5 pb-1 text-[13px] font-semibold text-gray-500 dark:text-gray-400">
+                  AI Assist (Qwen4)
                 </div>
                 <button
                   onClick={() => { headerPop.setOpen(null); p.onConvertPage(); }}
-                  className="flex items-center gap-3 px-3 py-2.5 rounded-xl hover:bg-black/5 dark:hover:bg-white/10 text-left font-medium"
+                  className="flex items-center gap-3 px-3 min-h-[44px] py-1.5 rounded-2xl hover:bg-black/5 active:bg-black/10 dark:hover:bg-white/10 text-left"
                 >
-                  <Sparkles className="w-5 h-5 text-blue-500" strokeWidth={1.75} />
+                  <Sparkles className="w-5 h-5" strokeWidth={1.75} />
                   <div>
                     <div className="text-gray-900 dark:text-gray-100">Transcribe page → LaTeX</div>
-                    <div className="text-[11px] text-gray-400">Transcribe handwriting and equations</div>
+                    <div className="text-[13px] text-gray-500 dark:text-gray-400">Transcribe handwriting and equations</div>
                   </div>
                 </button>
                 <button
                   onClick={() => { headerPop.setOpen(null); p.onInsertLatex(); }}
-                  className="flex items-center gap-3 px-3 py-2.5 rounded-xl hover:bg-black/5 dark:hover:bg-white/10 text-left font-medium"
+                  className="flex items-center gap-3 px-3 min-h-[44px] py-1.5 rounded-2xl hover:bg-black/5 active:bg-black/10 dark:hover:bg-white/10 text-left"
                 >
-                  <Sigma className="w-5 h-5 text-indigo-500" strokeWidth={1.75} />
+                  <Sigma className="w-5 h-5" strokeWidth={1.75} />
                   <div>
                     <div className="text-gray-900 dark:text-gray-100">Insert LaTeX / TikZ block</div>
-                    <div className="text-[11px] text-gray-400">Manual equation or vector diagram</div>
+                    <div className="text-[13px] text-gray-500 dark:text-gray-400">Manual equation or vector diagram</div>
                   </div>
                 </button>
               </div>
@@ -556,7 +563,7 @@ export const Toolbar: React.FC<ToolbarProps> = (p) => {
           {headerPop.open === 'mirror' && (
             <HeaderPopover align="right">
               <MirrorPopover
-                onClose={() => headerPop.setOpen(null)}
+                onStatus={p.onCastStatus}
                 cleanPresentation={p.cleanPresentation ?? false}
                 onToggleCleanPresentation={p.onToggleCleanPresentation ?? (() => undefined)}
               />
@@ -565,117 +572,117 @@ export const Toolbar: React.FC<ToolbarProps> = (p) => {
 
           {/* More Actions Popover */}
           {headerPop.open === 'more' && (
-            <HeaderPopover align="right">
-              <div className="flex flex-col text-sm text-gray-800 dark:text-gray-200">
+            <HeaderPopover align="right" menu>
+              <div className="flex flex-col text-[15px] text-gray-900 dark:text-gray-100">
                 {/* Phones: the bar's AI and Cast buttons are here (and Redo on the narrowest). */}
                 <div className="sm:hidden flex flex-col">
                   <button
                     onClick={() => { headerPop.setOpen(null); p.onRedo(); }}
                     disabled={!p.canRedo}
-                    className="min-[340px]:hidden flex items-center gap-3 px-3 py-2.5 rounded-xl hover:bg-black/5 dark:hover:bg-white/10 text-left disabled:opacity-40"
+                    className="min-[340px]:hidden flex items-center gap-3 px-3 min-h-[44px] py-1.5 rounded-2xl hover:bg-black/5 active:bg-black/10 dark:hover:bg-white/10 text-left disabled:opacity-40"
                   >
                     <Redo2 className="w-5 h-5" strokeWidth={1.75} /> Redo
                   </button>
                   <button
                     onClick={() => { headerPop.setOpen(null); p.onConvertPage(); }}
-                    className="flex items-center gap-3 px-3 py-2.5 rounded-xl hover:bg-black/5 dark:hover:bg-white/10 text-left"
+                    className="flex items-center gap-3 px-3 min-h-[44px] py-1.5 rounded-2xl hover:bg-black/5 active:bg-black/10 dark:hover:bg-white/10 text-left"
                   >
-                    <Sparkles className="w-5 h-5 text-blue-500" strokeWidth={1.75} /> Transcribe page → LaTeX
+                    <Sparkles className="w-5 h-5" strokeWidth={1.75} /> Transcribe page → LaTeX
                   </button>
                   <button
                     onClick={() => { headerPop.setOpen(null); p.onInsertLatex(); }}
-                    className="flex items-center gap-3 px-3 py-2.5 rounded-xl hover:bg-black/5 dark:hover:bg-white/10 text-left"
+                    className="flex items-center gap-3 px-3 min-h-[44px] py-1.5 rounded-2xl hover:bg-black/5 active:bg-black/10 dark:hover:bg-white/10 text-left"
                   >
-                    <Sigma className="w-5 h-5 text-indigo-500" strokeWidth={1.75} /> Insert LaTeX / TikZ block
+                    <Sigma className="w-5 h-5" strokeWidth={1.75} /> Insert LaTeX / TikZ block
                   </button>
                   <button
                     onClick={() => headerPop.setOpen('mirror')}
-                    className="flex items-center gap-3 px-3 py-2.5 rounded-xl hover:bg-black/5 dark:hover:bg-white/10 text-left"
+                    className="flex items-center gap-3 px-3 min-h-[44px] py-1.5 rounded-2xl hover:bg-black/5 active:bg-black/10 dark:hover:bg-white/10 text-left"
                   >
                     <Cast className="w-5 h-5" strokeWidth={1.75} />
                     <span className="flex-1">Cast to PC</span>
                     {p.isMirrorActive && <span className="text-[11px] font-semibold text-emerald-600 dark:text-emerald-400">Live</span>}
                   </button>
-                  <div className="h-px bg-gray-200 dark:bg-white/10 my-1" />
+                  <div className="h-px bg-gray-200 dark:bg-white/10 my-1 mx-3" />
                 </div>
                 <button
                   onClick={() => headerPop.setOpen('paper')}
-                  className="flex items-center gap-3 px-3 py-2.5 rounded-xl hover:bg-black/5 dark:hover:bg-white/10 text-left"
+                  className="flex items-center gap-3 px-3 min-h-[44px] py-1.5 rounded-2xl hover:bg-black/5 active:bg-black/10 dark:hover:bg-white/10 text-left"
                 >
                   <LayoutTemplate className="w-5 h-5" strokeWidth={1.75} /> Paper template & pattern
                 </button>
                 <button
                   onClick={() => { headerPop.setOpen(null); p.onExport(); }}
-                  className="flex items-center gap-3 px-3 py-2.5 rounded-xl hover:bg-black/5 dark:hover:bg-white/10 text-left"
+                  className="flex items-center gap-3 px-3 min-h-[44px] py-1.5 rounded-2xl hover:bg-black/5 active:bg-black/10 dark:hover:bg-white/10 text-left"
                 >
-                  <Share className="w-5 h-5" strokeWidth={1.75} /> Export note (PDF / Note)
+                  <Share className="w-5 h-5" strokeWidth={1.75} /> Export…
                 </button>
                 {p.onOpenCommandPalette && (
                   <button
                     onClick={() => { headerPop.setOpen(null); p.onOpenCommandPalette?.(); }}
-                    className="flex items-center justify-between px-3 py-2.5 rounded-xl hover:bg-black/5 dark:hover:bg-white/10 text-left"
+                    className="flex items-center justify-between px-3 min-h-[44px] py-1.5 rounded-2xl hover:bg-black/5 active:bg-black/10 dark:hover:bg-white/10 text-left"
                   >
                     <span className="flex items-center gap-3">
                       <Search className="w-5 h-5" strokeWidth={1.75} /> Command palette
                     </span>
-                    <kbd className="px-1.5 py-0.5 text-[10px] font-mono rounded bg-black/5 dark:bg-white/10 text-gray-400">⌘K</kbd>
+                    <kbd className="font-sans text-[15px] text-gray-500 dark:text-gray-400">⌘K</kbd>
                   </button>
                 )}
                 {p.onToggleZen && (
                   <button
                     onClick={() => { headerPop.setOpen(null); p.onToggleZen?.(); }}
-                    className="flex items-center justify-between px-3 py-2.5 rounded-xl hover:bg-black/5 dark:hover:bg-white/10 text-left"
+                    className="flex items-center justify-between px-3 min-h-[44px] py-1.5 rounded-2xl hover:bg-black/5 active:bg-black/10 dark:hover:bg-white/10 text-left"
                   >
                     <span className="flex items-center gap-3">
-                      <Eye className="w-5 h-5" strokeWidth={1.75} /> {p.zenMode ? 'Exit Zen Mode' : 'Zen focus mode'}
+                      <Eye className="w-5 h-5" strokeWidth={1.75} /> {p.zenMode ? 'Exit zen mode' : 'Zen mode'}
                     </span>
-                    <kbd className="px-1.5 py-0.5 text-[10px] font-mono rounded bg-black/5 dark:bg-white/10 text-gray-400">Tab</kbd>
+                    <kbd className="font-sans text-[15px] text-gray-500 dark:text-gray-400">Tab</kbd>
                   </button>
                 )}
-                <div className="h-px bg-gray-200 dark:bg-white/10 my-1" />
+                <div className="h-px bg-gray-200 dark:bg-white/10 my-1 mx-3" />
                 <button
                   onClick={() => fileRef.current?.click()}
-                  className="flex items-center gap-3 px-3 py-2.5 rounded-xl hover:bg-black/5 dark:hover:bg-white/10 text-left"
+                  className="flex items-center gap-3 px-3 min-h-[44px] py-1.5 rounded-2xl hover:bg-black/5 active:bg-black/10 dark:hover:bg-white/10 text-left"
                 >
                   <ImageIcon className="w-5 h-5" strokeWidth={1.75} /> Insert image
                 </button>
                 <button
                   onClick={() => pdfRef.current?.click()}
-                  className="flex items-center gap-3 px-3 py-2.5 rounded-xl hover:bg-black/5 dark:hover:bg-white/10 text-left"
+                  className="flex items-center gap-3 px-3 min-h-[44px] py-1.5 rounded-2xl hover:bg-black/5 active:bg-black/10 dark:hover:bg-white/10 text-left"
                 >
                   <FileText className="w-5 h-5" strokeWidth={1.75} /> Insert PDF after current page
                 </button>
                 {p.onPaste && (
                   <button
                     onClick={() => { headerPop.setOpen(null); p.onPaste?.(); }}
-                    className="flex items-center gap-3 px-3 py-2.5 rounded-xl hover:bg-black/5 dark:hover:bg-white/10 text-left"
+                    className="flex items-center gap-3 px-3 min-h-[44px] py-1.5 rounded-2xl hover:bg-black/5 active:bg-black/10 dark:hover:bg-white/10 text-left"
                   >
-                    <ClipboardPaste className="w-5 h-5" strokeWidth={1.75} /> Paste Copied Items
+                    <ClipboardPaste className="w-5 h-5" strokeWidth={1.75} /> Paste copied items
                   </button>
                 )}
                 <button
                   onClick={() => { headerPop.setOpen(null); p.onToggleBookmark(); }}
-                  className="flex items-center gap-3 px-3 py-2.5 rounded-xl hover:bg-black/5 dark:hover:bg-white/10 text-left"
+                  className="flex items-center gap-3 px-3 min-h-[44px] py-1.5 rounded-2xl hover:bg-black/5 active:bg-black/10 dark:hover:bg-white/10 text-left"
                 >
                   <Bookmark className="w-5 h-5" strokeWidth={1.75} fill={p.pageBookmarked ? 'currentColor' : 'none'} />
-                  {p.pageBookmarked ? 'Remove Bookmark' : 'Bookmark page'}
+                  {p.pageBookmarked ? 'Remove bookmark' : 'Bookmark page'}
                 </button>
                 <button
                   onClick={() => { headerPop.setOpen(null); p.onDuplicatePage(); }}
-                  className="flex items-center gap-3 px-3 py-2.5 rounded-xl hover:bg-black/5 dark:hover:bg-white/10 text-left"
+                  className="flex items-center gap-3 px-3 min-h-[44px] py-1.5 rounded-2xl hover:bg-black/5 active:bg-black/10 dark:hover:bg-white/10 text-left"
                 >
                   <Copy className="w-5 h-5" strokeWidth={1.75} /> Duplicate page
                 </button>
                 <button
                   onClick={() => { headerPop.setOpen(null); p.onDeletePage(); }}
-                  className="flex items-center gap-3 px-3 py-2.5 rounded-xl hover:bg-red-50 dark:hover:bg-red-900/20 text-red-600 text-left"
+                  className="flex items-center gap-3 px-3 min-h-[44px] py-1.5 rounded-2xl hover:bg-red-50 dark:hover:bg-red-900/20 text-red-600 dark:text-red-400 text-left"
                 >
                   <Trash2 className="w-5 h-5" strokeWidth={1.75} /> Delete page
                 </button>
-                <div className="h-px bg-gray-200 dark:bg-white/10 my-1" />
+                <div className="h-px bg-gray-200 dark:bg-white/10 my-1 mx-3" />
                 <button
                   onClick={() => { headerPop.setOpen(null); p.onSettings(); }}
-                  className="flex items-center gap-3 px-3 py-2.5 rounded-xl hover:bg-black/5 dark:hover:bg-white/10 text-left"
+                  className="flex items-center gap-3 px-3 min-h-[44px] py-1.5 rounded-2xl hover:bg-black/5 active:bg-black/10 dark:hover:bg-white/10 text-left"
                 >
                   <Settings className="w-5 h-5" strokeWidth={1.75} /> App settings
                 </button>
@@ -731,21 +738,13 @@ export const Toolbar: React.FC<ToolbarProps> = (p) => {
             <DockPopover position={dockPos}>
               <NibPreview color={tools.penColor} width={tools.penWidth} style={tools.penLineStyle} />
               <Label>Pen type</Label>
-              <div className="flex gap-1.5 mb-2.5">
-                {(['fountain', 'ballpoint'] as PenStyle[]).map((s) => (
-                  <button
-                    key={s}
-                    onClick={() => setTools({ penStyle: s })}
-                    className={`flex-1 text-xs font-semibold py-2 rounded-xl border transition-all ${
-                      tools.penStyle === s
-                        ? 'border-blue-500 bg-blue-50 text-blue-700 dark:bg-blue-900/30 dark:text-blue-300'
-                        : 'border-gray-200 dark:border-white/10 text-gray-700 dark:text-gray-300'
-                    }`}
-                  >
-                    {s === 'fountain' ? 'Fountain (Pressure)' : 'Ballpoint'}
-                  </button>
-                ))}
-              </div>
+              <Segmented
+                className="mb-3"
+                label="Pen type"
+                value={tools.penStyle}
+                options={[['fountain', 'Fountain'], ['ballpoint', 'Ballpoint']] as const}
+                onChange={(penStyle: PenStyle) => setTools({ penStyle })}
+              />
               <Label>Line pattern</Label>
               <LineStylePicker value={tools.penLineStyle} onChange={(ls) => setTools({ penLineStyle: ls })} />
               <Label>Thickness</Label>
@@ -773,25 +772,13 @@ export const Toolbar: React.FC<ToolbarProps> = (p) => {
           {dockPop.open === 'shape' && (
             <DockPopover position={dockPos}>
               <NibPreview color={tools.shapeColor} width={tools.shapeWidth} style={tools.shapeLineStyle} />
-              {/* 2-Tab Segmented Control */}
-              <div className="flex bg-black/5 dark:bg-white/10 p-0.5 rounded-xl mb-3">
-                <button
-                  onClick={() => setSmartPenTab('shape')}
-                  className={`flex-1 py-1.5 text-xs font-semibold rounded-lg transition ${
-                    smartPenTab === 'shape' ? 'bg-white dark:bg-ui-raised text-blue-600 dark:text-blue-400 shadow-sm' : 'text-gray-500'
-                  }`}
-                >
-                  Shape
-                </button>
-                <button
-                  onClick={() => setSmartPenTab('style')}
-                  className={`flex-1 py-1.5 text-xs font-semibold rounded-lg transition ${
-                    smartPenTab === 'style' ? 'bg-white dark:bg-ui-raised text-blue-600 dark:text-blue-400 shadow-sm' : 'text-gray-500'
-                  }`}
-                >
-                  Style & fill
-                </button>
-              </div>
+              <Segmented
+                className="mb-3"
+                label="Options"
+                value={smartPenTab}
+                options={[['shape', 'Shape'], ['style', 'Style & fill']] as const}
+                onChange={setSmartPenTab}
+              />
 
               {smartPenTab === 'shape' ? (
                 <>
@@ -802,28 +789,24 @@ export const Toolbar: React.FC<ToolbarProps> = (p) => {
                         key={m.id}
                         onClick={() => setTools({ shapeMode: m.id })}
                         title={m.label}
-                        className={`h-11 rounded-xl border flex flex-col items-center justify-center gap-1 transition ${
-                          tools.shapeMode === m.id
-                            ? 'border-blue-500 bg-blue-50 text-blue-700 dark:bg-blue-900/30 dark:text-blue-300'
-                            : 'border-gray-200 dark:border-white/10 text-gray-700 dark:text-gray-300'
-                        }`}
+                        className={`h-12 flex flex-col items-center justify-center gap-1 ${tile(tools.shapeMode === m.id)}`}
                       >
                         {m.icon}
-                        <span className="text-[10px] leading-none">{m.label}</span>
+                        <span className="text-[11px] leading-none">{m.label}</span>
                       </button>
                     ))}
                   </div>
 
-                  <div className="space-y-2 pt-1 border-t border-gray-200/50 dark:border-white/10 text-xs">
-                    <label className="flex items-center justify-between cursor-pointer py-1">
+                  <div className="pt-1 border-t border-gray-200/50 dark:border-white/10 text-[15px]">
+                    <label className="flex items-center justify-between gap-3 min-h-[44px] cursor-pointer">
                       <span>Arrowhead on lines</span>
                       <Switch checked={tools.shapeArrow} onChange={(v) => setTools({ shapeArrow: v })} />
                     </label>
-                    <label className="flex items-center justify-between cursor-pointer py-1">
+                    <label className="flex items-center justify-between gap-3 min-h-[44px] cursor-pointer">
                       <span>Snap to shapes & intersections</span>
                       <Switch checked={tools.shapeSnap} onChange={(v) => setTools({ shapeSnap: v })} />
                     </label>
-                    <label className="flex items-center justify-between cursor-pointer py-1">
+                    <label className="flex items-center justify-between gap-3 min-h-[44px] cursor-pointer">
                       <span>Snap to grid / dots</span>
                       <Switch checked={tools.shapeGridSnap} onChange={(v) => setTools({ shapeGridSnap: v })} />
                     </label>
@@ -838,9 +821,7 @@ export const Toolbar: React.FC<ToolbarProps> = (p) => {
                         key={f.id}
                         onClick={() => setTools({ shapeFill: f.id })}
                         title={f.label}
-                        className={`h-10 rounded-xl border flex items-center justify-center transition ${
-                          tools.shapeFill === f.id ? 'border-blue-500 bg-blue-50 dark:bg-blue-900/30' : 'border-gray-200 dark:border-white/10'
-                        }`}
+                        className={`h-11 flex items-center justify-center ${tile(tools.shapeFill === f.id)}`}
                       >
                         <FillSwatch fill={f.id} color={tools.shapeColor.toUpperCase() === '#FFFFFF' ? '#9CA3AF' : tools.shapeColor} />
                       </button>
@@ -900,21 +881,13 @@ export const Toolbar: React.FC<ToolbarProps> = (p) => {
           {dockPop.open === 'eraser' && (
             <DockPopover position={dockPos}>
               <Label>Mode</Label>
-              <div className="flex gap-1.5 mb-2.5">
-                {(['stroke', 'partial'] as EraserMode[]).map((m) => (
-                  <button
-                    key={m}
-                    onClick={() => setTools({ eraserMode: m })}
-                    className={`flex-1 text-xs font-semibold py-2 rounded-xl border transition ${
-                      tools.eraserMode === m
-                        ? 'border-blue-500 bg-blue-50 text-blue-700 dark:bg-blue-900/30 dark:text-blue-300'
-                        : 'border-gray-200 dark:border-white/10 text-gray-700 dark:text-gray-300'
-                    }`}
-                  >
-                    {m === 'stroke' ? 'Whole Stroke' : 'Precision (Pixel)'}
-                  </button>
-                ))}
-              </div>
+              <Segmented
+                className="mb-3"
+                label="Eraser mode"
+                value={tools.eraserMode}
+                options={[['stroke', 'Whole stroke'], ['partial', 'Precision']] as const}
+                onChange={(eraserMode: EraserMode) => setTools({ eraserMode })}
+              />
               <Label>Size</Label>
               <LevelControl label="Eraser size" value={tools.eraserSize} {...ERASER_SIZE_RANGE} onChange={(v) => setTools({ eraserSize: v })} />
             </DockPopover>
@@ -934,21 +907,13 @@ export const Toolbar: React.FC<ToolbarProps> = (p) => {
           {dockPop.open === 'lasso' && (
             <DockPopover position={dockPos}>
               <Label>Selection shape</Label>
-              <div className="flex gap-1.5 mb-1">
-                {(['freeform', 'rect'] as const).map((m) => (
-                  <button
-                    key={m}
-                    onClick={() => setTools({ lassoMode: m })}
-                    className={`flex-1 text-xs font-semibold py-2 rounded-xl border transition ${
-                      (tools.lassoMode ?? 'freeform') === m
-                        ? 'border-blue-500 bg-blue-50 text-blue-700 dark:bg-blue-900/30 dark:text-blue-300'
-                        : 'border-gray-200 dark:border-white/10 text-gray-700 dark:text-gray-300'
-                    }`}
-                  >
-                    {m === 'freeform' ? 'Freeform Lasso' : 'Rectangle'}
-                  </button>
-                ))}
-              </div>
+              <Segmented
+                className="mb-1"
+                label="Selection shape"
+                value={tools.lassoMode ?? 'freeform'}
+                options={[['freeform', 'Freeform'], ['rect', 'Rectangle']] as const}
+                onChange={(lassoMode: 'freeform' | 'rect') => setTools({ lassoMode })}
+              />
             </DockPopover>
           )}
         </div>
@@ -1047,22 +1012,17 @@ export const Toolbar: React.FC<ToolbarProps> = (p) => {
                 ))}
               </div>
               <Label>Place</Label>
-              <div className="flex p-0.5 rounded-xl bg-ui-raised mb-1" role="group" aria-label="Where the toolbar stands">
-                {(['left', 'bottom', 'right'] as DockEdge[]).map((e) => (
-                  <button
-                    key={e}
-                    onClick={() => p.onDock({ edge: e, along: 0.5 })}
-                    aria-pressed={dockPos === e}
-                    className={`flex-1 h-9 rounded-[10px] text-[13px] font-medium ${dockPos === e ? 'bg-white dark:bg-ui-high shadow-sm text-gray-900 dark:text-white' : 'text-gray-600 dark:text-gray-300'}`}
-                  >
-                    {e === 'left' ? 'Left' : e === 'right' ? 'Right' : 'Bottom'}
-                  </button>
-                ))}
-              </div>
+              <Segmented
+                className="mb-1.5"
+                label="Where the toolbar stands"
+                value={dockPos}
+                options={[['left', 'Left'], ['bottom', 'Bottom'], ['right', 'Right']] as const}
+                onChange={(edge: DockEdge) => p.onDock({ edge, along: 0.5 })}
+              />
               <p className="text-xs leading-snug text-gray-500 dark:text-gray-400 mb-2">Or drag the bar by its handle, or pull it away from its edge. Tap the handle to shrink it.</p>
               <Label>Also in the bar</Label>
               {([['colors', 'Favourite colours'], ['widths', 'Line widths'], ['laser', 'Laser pointer'], ['hand', 'Hand'], ['finger', 'Finger ink']] as [DockExtra, string][]).map(([id, label]) => (
-                <label key={id} className="flex items-center justify-between min-h-[40px] text-sm cursor-pointer">
+                <label key={id} className="flex items-center justify-between min-h-[44px] text-[15px] cursor-pointer">
                   {label}
                   <Switch checked={p.dock.extras.includes(id)} onChange={(on) => p.onDock({ extras: on ? [...p.dock.extras, id] : p.dock.extras.filter((x) => x !== id) })} />
                 </label>

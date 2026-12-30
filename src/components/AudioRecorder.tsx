@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { dialog } from './Dialog';
 import { Mic, Square, Play, Pause, Trash2, ListMusic } from 'lucide-react';
 import { AudioRecording, newId } from '../types';
 import { OnScreen } from './onScreen';
@@ -125,22 +126,25 @@ export const AudioRecorder: React.FC<{ noteId: string; onError: (msg: string) =>
       {list.length > 0 && (
         <button onClick={() => setOpen(!open)} className="min-w-[40px] h-10 sm:min-w-[36px] sm:h-9 flex items-center justify-center rounded-xl text-gray-700 dark:text-gray-200 hover:bg-black/5 dark:hover:bg-white/10 active:scale-95 transition relative" title="Recordings" aria-label="Recordings">
           <ListMusic className="w-[18px] h-[18px]" />
-          <span className="absolute top-1 right-0.5 text-[9px] bg-blue-600 text-white rounded-full px-1">{list.length}</span>
+          <span className="absolute top-1 right-0.5 text-[11px] bg-blue-600 text-white rounded-full px-1">{list.length}</span>
         </button>
       )}
       {open && (
-        <OnScreen className="absolute top-11 right-0 z-50 bg-white dark:bg-ui-raised rounded-2xl p-2 shadow-xl border border-gray-200 dark:border-gray-700 w-64 max-h-[calc(100dvh-5rem)] overflow-y-auto">
+        <OnScreen className="absolute top-11 right-0 z-50 glass-panel rounded-[26px] p-2 w-72 max-h-[calc(100dvh-5rem)] overflow-y-auto">
           {list.map((r) => (
-            <div key={r.id} className="flex items-center gap-2 px-2 py-1.5 text-xs text-gray-700 dark:text-gray-200">
-              <button onClick={() => play(r)} className="p-1.5 rounded-full bg-blue-50 dark:bg-blue-900/40 text-blue-600">
-                {playing === r.id ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
+            <div key={r.id} className="flex items-center gap-1 pl-1 text-[15px] text-gray-900 dark:text-gray-100">
+              <button onClick={() => play(r)} title={playing === r.id ? 'Pause' : 'Play'}
+                aria-label={playing === r.id ? 'Pause' : 'Play'}
+                className="w-11 h-11 flex-shrink-0 flex items-center justify-center text-blue-600 dark:text-blue-400">
+                {playing === r.id ? <Pause className="w-5 h-5" /> : <Play className="w-5 h-5" />}
               </button>
               <div className="flex-1">
                 <div>{new Date(r.createdAt).toLocaleString()}</div>
-                <div className="text-gray-400">{fmt(r.durationMs)}</div>
+                <div className="text-[13px] tabular-nums text-gray-500 dark:text-gray-400">{fmt(r.durationMs)}</div>
               </div>
               <button
                 onClick={async () => {
+                  if (!(await dialog.confirm('It cannot be brought back.', 'Delete recording?', { confirmText: 'Delete', destructive: true }))) return;
                   if (playing === r.id) {
                     audioEl.current?.pause();
                     setPlaying(null);
@@ -148,9 +152,11 @@ export const AudioRecorder: React.FC<{ noteId: string; onError: (msg: string) =>
                   await deleteRecording(r.id);
                   refresh();
                 }}
-                className="p-1.5 text-gray-400 hover:text-red-500"
+                title="Delete recording"
+                aria-label="Delete recording"
+                className="w-11 h-11 flex-shrink-0 flex items-center justify-center text-red-600 dark:text-red-400"
               >
-                <Trash2 className="w-3.5 h-3.5" />
+                <Trash2 className="w-5 h-5" strokeWidth={1.75} />
               </button>
             </div>
           ))}

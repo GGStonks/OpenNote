@@ -107,17 +107,17 @@
 
 /* UI theme variables (src/theme.ts sets them at start-up; these are the Light theme). */
 :root {
-  --g-50: 249 250 251; --g-100: 243 244 246; --g-200: 229 231 235; --g-300: 209 213 219;
-  --g-400: 156 163 175; --g-500: 107 114 128; --g-600: 75 85 99; --g-700: 55 65 81;
-  --g-800: 31 41 55; --g-900: 17 24 39; --g-950: 3 7 18;
+  --g-50: 249 249 251; --g-100: 242 242 247; --g-200: 229 229 234; --g-300: 209 209 214;
+  --g-400: 142 142 147; --g-500: 108 108 112; --g-600: 84 84 88; --g-700: 58 58 60;
+  --g-800: 44 44 46; --g-900: 28 28 30; --g-950: 10 10 11;
   --ui-app: 242 242 247; --ui-desk: 229 229 234; --ui-card: 249 249 251; --ui-side: 236 236 241;
-  --ui-panel: 255 255 255; --ui-raised: 243 244 246; --ui-high: 229 231 235; --ui-bar: 28 28 30;
+  --ui-panel: 255 255 255; --ui-raised: 242 242 247; --ui-high: 229 229 234; --ui-bar: 28 28 30;
   --ui-white: 255 255 255;
   --ui-glass: rgba(255, 255, 255, 0.72);
   --ui-border: rgba(0, 0, 0, 0.08);
   --ui-rim: rgba(255, 255, 255, 0.65);
   --ui-shadow-float: 0 8px 28px rgba(0, 0, 0, 0.10), 0 2px 6px rgba(0, 0, 0, 0.05);
-  --ui-accent: #2563EB;
+  --ui-accent: #0067D6;
 }
 
 /* Glass surface utility */
@@ -150,8 +150,8 @@ html.canvas-glass .glass-pill[data-glass] {
 }
 /* Its labels, each in the shade that reads on what is under it (services/nativeGlass.ts). A colour
    taken from the bar gives way to any the label has of its own. */
-button:where([data-shade='light']), input:where([data-shade='light']) { color: rgb(229 231 235); }
-button:where([data-shade='dark']), input:where([data-shade='dark']) { color: rgb(55 65 81); }
+button:where([data-shade='light']), input:where([data-shade='light']) { color: rgb(229 229 234); }
+button:where([data-shade='dark']), input:where([data-shade='dark']) { color: rgb(44 44 46); }
 :where([data-shade]:not([data-split])) { transition: color 0.1s; }
 /* A page's edge runs down through it (at --split): the text in two shades, the icon with a halo. */
 [data-split]:not(.glass-chosen) {
@@ -160,8 +160,8 @@ button:where([data-shade='dark']), input:where([data-shade='dark']) { color: rgb
   background-clip: text;
   -webkit-text-fill-color: transparent;
 }
-[data-split='dark-light'] { --split-a: rgb(31 41 55); --split-b: rgb(243 244 246); }
-[data-split='light-dark'] { --split-a: rgb(243 244 246); --split-b: rgb(31 41 55); }
+[data-split='dark-light'] { --split-a: rgb(44 44 46); --split-b: rgb(242 242 247); }
+[data-split='light-dark'] { --split-a: rgb(242 242 247); --split-b: rgb(44 44 46); }
 [data-split][data-shade='dark'] svg { filter: drop-shadow(0 0 1px rgba(255, 255, 255, 0.95)); }
 [data-split][data-shade='light'] svg { filter: drop-shadow(0 0 1px rgba(0, 0, 0, 0.8)); }
 
@@ -173,6 +173,21 @@ button:where([data-shade='dark']), input:where([data-shade='dark']) { color: rgb
   border: 0.5px solid var(--ui-border);
   box-shadow: inset 0 0 0 1px var(--ui-rim), var(--ui-shadow-float);
 }
+
+/* The library's sidebar: a panel floating on the desk, as iPadOS 26's. */
+.side-panel {
+  background: rgb(var(--ui-panel));
+  box-shadow: 0 0 0 0.5px var(--ui-border), 0 4px 18px rgba(0, 0, 0, 0.06);
+}
+.dark .side-panel { box-shadow: inset 0 0 0 0.5px rgba(255, 255, 255, 0.10); }
+/* A round or capsule button on the desk. */
+.desk-button {
+  background: rgb(var(--ui-panel));
+  box-shadow: 0 0 0 0.5px var(--ui-border), 0 2px 10px rgba(0, 0, 0, 0.05);
+  transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.dark .desk-button { background: rgb(var(--ui-raised)); box-shadow: inset 0 0 0 0.5px rgba(255, 255, 255, 0.10); }
+.desk-button:active { transform: scale(0.96); }
 
 /* A note in the library: its first page as a sheet lying on the desk. */
 .note-sheet {
@@ -203,14 +218,14 @@ button:where([data-shade='dark']), input:where([data-shade='dark']) { color: rgb
 
 /* The chosen tool: a soft pill in the glass, tinted by the accent. */
 .glass-chosen {
-  background: rgba(37, 99, 235, 0.12);
+  background: rgba(0, 136, 255, 0.14);
   color: var(--ui-accent);
 }
 /* As `dark:` (tailwind.config.js): the theme's, but on a clear bar the shade of its labels. */
 .dark .glass-chosen:not([data-shade]),
 .glass-chosen[data-shade='light'] {
   background: rgba(255, 255, 255, 0.14);
-  color: #93c5fd;
+  color: #7CC0FF;
 }
 
 /* Smooth popover spring entrance */
@@ -227,6 +242,45 @@ button:where([data-shade='dark']), input:where([data-shade='dark']) { color: rgb
     opacity: 1;
     transform: scale(1) translateY(0);
   }
+}
+
+/* A slider as iOS draws it: a thin track filled up to a white capsule (`--at`: the capsule's middle). */
+.slider {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 28px;
+  background: transparent;
+}
+.slider::-webkit-slider-runnable-track {
+  height: 6px;
+  border-radius: 3px;
+  background: linear-gradient(to right, #0088ff var(--at), rgba(120, 120, 128, 0.22) var(--at));
+}
+.slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  width: 36px;
+  height: 24px;
+  margin-top: -9px;
+  border-radius: 12px;
+  background: #fff;
+  box-shadow: 0 0 0 0.5px rgba(0, 0, 0, 0.04), 0 1px 3px rgba(0, 0, 0, 0.14), 0 4px 12px rgba(0, 0, 0, 0.12);
+}
+
+/* The keyboard's focus, on anything without a ring of its own. */
+button:focus-visible, a:focus-visible, .slider:focus-visible { outline: 3px solid rgba(0, 136, 255, 0.55); outline-offset: 2px; }
+
+/* The system's accessibility settings (iOS: Settings > Accessibility). */
+@media (prefers-reduced-motion: reduce) {
+  .pop-enter { animation: popFade 120ms linear forwards; }
+  .glass-press:active { transform: none; }
+}
+@keyframes popFade { from { opacity: 0; } }
+@media (prefers-reduced-transparency: reduce) {
+  .glass-pill { background: rgb(var(--ui-panel)); -webkit-backdrop-filter: none; backdrop-filter: none; }
+}
+@media (prefers-contrast: more) {
+  .glass-pill, html.canvas-glass .glass-pill[data-glass] { background: rgb(var(--ui-panel)); }
+  .glass-pill, .glass-panel { border: 1px solid rgb(var(--g-500)); }
 }
 
 .tabular-nums {

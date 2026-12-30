@@ -38,7 +38,7 @@ const SELECT_PAD: f64 = 24.0;
 
 /// A stroke as kept here: its fields without points, its points packed, their bounds.
 #[derive(Clone, Debug)]
-struct DocStroke {
+pub(crate) struct DocStroke {
     meta: Stroke,
     pts: Arc<[f64]>,
     bounds: [f64; 4],
@@ -63,7 +63,22 @@ impl DocStroke {
         DocStroke { meta, pts: pts.into(), bounds: b }
     }
 
-    fn stroke(&self) -> Stroke {
+    /// Its fields (no points).
+    pub fn meta(&self) -> &Stroke {
+        &self.meta
+    }
+
+    /// Its first point.
+    pub fn first(&self) -> Option<[f64; 2]> {
+        self.pts.first_chunk().copied()
+    }
+
+    /// Its number of points.
+    pub fn len(&self) -> usize {
+        self.pts.len() / STRIDE
+    }
+
+    pub fn stroke(&self) -> Stroke {
         let opt = |v: f64| v.is_finite().then_some(v);
         let mut s = self.meta.clone();
         s.points = self
@@ -529,6 +544,14 @@ static DOC: Mutex<Option<Doc>> = Mutex::new(None);
 fn with_doc<R>(f: impl FnOnce(&mut Doc) -> R) -> R {
     let mut g = DOC.lock().unwrap_or_else(|e| e.into_inner());
     f(g.get_or_insert_with(Doc::default))
+}
+
+/// The strokes the page calls `keys` (rustCore.ts `itemKey`), those the copy has.
+pub(crate) fn strokes_by_key(keys: &HashSet<u64>) -> HashMap<u64, DocStroke> {
+    if keys.is_empty() {
+        return HashMap::new();
+    }
+    with_doc(|d| d.pages.values().flat_map(|p| &p.strokes).filter(|k| keys.contains(&k.v)).map(|k| (k.v, k.item.clone())).collect())
 }
 
 #[allow(clippy::type_complexity)]
@@ -1368,6 +1391,54 @@ pub(crate) fn append_stroke(page_id: &str, stroke: Stroke) -> Option<usize> {
     })
 }
 
+/// What an eraser of `radius` going through `pts` in turn leaves of one stroke (None: untouched).
+/// Only the places near it are tried: a sweep has hundreds, and a page thousands of strokes.
+/// `made`: the pieces this gesture made, `make_id` their names.
+fn erase_one(
+    k: &K<DocStroke>,
+    pts: impl Iterator<Item = [f64; 2]>,
+    radius: f64,
+    partial: bool,
+    made: &mut HashSet<String>,
+    mut make_id: impl FnMut() -> String,
+) -> Option<Vec<Stroke>> {
+    // A highlighter's line is up to 3 times its width around its points (crates/ink `stroke_bounds`).
+    let pad = radius + k.item.meta.width.max(0.0) * 3.0 + SELECT_PAD;
+    let b = k.item.bounds;
+    let mut near = pts.filter(|p| p[0] >= b[0] - pad && p[0] <= b[2] + pad && p[1] >= b[1] - pad && p[1] <= b[3] + pad).peekable();
+    near.peek()?;
+    let mut left = vec![k.stroke()];
+    let mut changed = false;
+    for [x, y] in near {
+        if partial {
+            let mut ids = Vec::new();
+            let (next, ch) = ink::eraser::erase_strokes_partial(
+                &left,
+                x,
+                y,
+                radius,
+                || {
+                    let id = make_id();
+                    ids.push(id.clone());
+                    id
+                },
+                Some(made),
+            );
+            made.extend(ids);
+            if ch {
+                left = next;
+                changed = true;
+            }
+        } else if ink::eraser::stroke_hit_test(&left[0], x, y, radius) {
+            return Some(Vec::new());
+        }
+        if left.is_empty() {
+            break;
+        }
+    }
+    changed.then_some(left)
+}
+
 /// Erases along `pts` (surface px) in the copy, a native eraser's gesture as it goes: only strokes
 /// whose bounds meet the eraser are looked at, and what is left of one takes its place. False when
 /// nothing was erased.
@@ -1379,10 +1450,6 @@ pub(crate) fn erase_page_strokes_in_place(
     seq: &mut usize,
     made: &mut HashSet<String>,
 ) -> bool {
-    let mut env = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
-    for &[x, y] in pts {
-        env = [env[0].min(x - radius), env[1].min(y - radius), env[2].max(x + radius), env[3].max(y + radius)];
-    }
     // The pieces' ids: `seq` starts over with the app, the time does not.
     let started = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis();
 
@@ -1393,37 +1460,12 @@ pub(crate) fn erase_page_strokes_in_place(
         };
         // Each stroke erased: its place, and what is left of it.
         let mut cut: Vec<(usize, Vec<K<DocStroke>>)> = Vec::new();
-        for (i, k) in p.strokes.iter().enumerate().filter(|(_, k)| k.may_meet(env)) {
-            let mut left = vec![k.stroke()];
-            let mut changed = false;
-            for &[x, y] in pts {
-                if mode == "partial" {
-                    let mut new_ids = Vec::new();
-                    let (next, ch) = ink::eraser::erase_strokes_partial(
-                        &left,
-                        x,
-                        y,
-                        radius,
-                        || {
-                            *seq += 1;
-                            let id = format!("erase_rs_{started:x}_{:x}", *seq);
-                            new_ids.push(id.clone());
-                            id
-                        },
-                        Some(made),
-                    );
-                    made.extend(new_ids);
-                    left = next;
-                    changed |= ch;
-                } else if left.iter().any(|s| ink::eraser::stroke_hit_test(s, x, y, radius)) {
-                    left.clear();
-                    changed = true;
-                }
-                if left.is_empty() {
-                    break;
-                }
-            }
-            if changed {
+        for (i, k) in p.strokes.iter().enumerate() {
+            let left = erase_one(k, pts.iter().copied(), radius, mode == "partial", made, || {
+                *seq += 1;
+                format!("erase_rs_{started:x}_{:x}", *seq)
+            });
+            if let Some(left) = left {
                 let pieces = left.into_iter().map(|s| K { v: NATIVE_KEY.fetch_add(1, Ordering::Relaxed), ..pack_doc_stroke(s) }).collect();
                 cut.push((i, pieces));
             }
@@ -1586,41 +1628,17 @@ const PIECE: &str = "\u{1}piece:";
 
 /// The eraser's work on `strokes`, as the page's CanvasPage `eraseAlong` does it: the precision
 /// eraser cuts at each place in turn (crates/ink `erase_strokes_partial`, the gesture's own fill
-/// pieces kept), the stroke eraser removes every stroke any place hits.
-fn erase(strokes: Vec<Stroke>, r: &EraseReq) -> Vec<Stroke> {
-    if r.mode == "partial" {
-        let mut made: HashSet<String> = HashSet::new();
-        let mut n = 0usize;
-        let mut out = strokes;
-        for call in &r.at {
-            for q in call {
-                let mut ids = Vec::new();
-                let (next, changed) = ink::eraser::erase_strokes_partial(
-                    &out,
-                    q[0],
-                    q[1],
-                    r.radius,
-                    || {
-                        n += 1;
-                        let id = format!("{PIECE}{n}");
-                        ids.push(id.clone());
-                        id
-                    },
-                    Some(&made),
-                );
-                made.extend(ids);
-                if changed {
-                    out = next;
-                }
-            }
-        }
-        out
-    } else {
-        strokes
-            .into_iter()
-            .filter(|s| !r.at.iter().flatten().any(|q| ink::eraser::stroke_hit_test(s, q[0], q[1], r.radius)))
-            .collect()
-    }
+/// pieces kept), the stroke eraser removes every stroke any place hits. For each stroke what is
+/// left of it (None: it stays as it is).
+fn erase(strokes: &[K<DocStroke>], r: &EraseReq) -> Vec<Option<Vec<Stroke>>> {
+    let n = std::sync::atomic::AtomicUsize::new(0);
+    crate::par::map(
+        strokes,
+        |k| k.item.pts.len() / STRIDE,
+        |k| {
+            erase_one(k, r.at.iter().flatten().copied(), r.radius, r.mode == "partial", &mut HashSet::new(), || format!("{PIECE}{}", n.fetch_add(1, Ordering::Relaxed)))
+        },
+    )
 }
 
 /// Two JSON values alike, numbers within `tol`.
@@ -1687,7 +1705,8 @@ pub fn document_erase_check(meta: &str) -> Result<(String, Vec<u8>), String> {
     with_doc(|d| {
         let (p, before) = before_last(d, &r.page_id)?;
         let page: Vec<Stroke> = p.strokes.iter().map(|s| s.stroke()).collect();
-        let rust = erase(before.strokes.iter().map(|s| s.stroke()).collect(), &r);
+        let left = erase(&before.strokes, &r);
+        let rust: Vec<Stroke> = before.strokes.iter().zip(left).flat_map(|(k, left)| left.unwrap_or_else(|| vec![k.stroke()])).collect();
         let diff = first_difference(&rust, &page);
         d.erase_checks += 1;
         d.erase_differ += u64::from(diff.is_some());
@@ -1713,14 +1732,11 @@ pub fn document_erase(meta: &str) -> Result<(String, Vec<u8>), String> {
             replay(t, &c.text, true)?;
             replay(i, &c.image, true)?;
         }
-        let keys: HashMap<String, (u64, Option<serde_json::Map<String, Value>>)> =
-            before.strokes.iter().map(|k| (k.stroke().id, (k.v, k.fields.clone()))).collect();
-        let out = erase(before.strokes.iter().map(|s| s.stroke()).collect(), &r);
-        let mut strokes = Vec::with_capacity(out.len());
-        for s in &out {
-            match keys.get(&s.id) {
-                Some((v, f)) if !s.id.starts_with(PIECE) => strokes.push(json!([v, f])),
-                _ => strokes.push(json!({ "s": s })),
+        let mut strokes = Vec::with_capacity(before.strokes.len());
+        for (k, left) in before.strokes.iter().zip(erase(&before.strokes, &r)) {
+            match left {
+                None => strokes.push(json!([k.v, k.fields])),
+                Some(pieces) => strokes.extend(pieces.iter().map(|s| json!({ "s": s }))),
             }
         }
         Ok((json!({ "strokes": strokes }).to_string(), Vec::new()))

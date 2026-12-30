@@ -85,7 +85,8 @@ export function migrateNote(n: NoteDocument): NoteDocument {
   if (n.schemaVersion === SCHEMA_VERSION && n.sheets?.length) return n;
   const clean = (p: NotePage): NotePage => ({
     ...p,
-    strokes: (p.strokes ?? []).filter((s) => Array.isArray(s.points)),
+    // A packed stroke has its points: asking for them would unpack every old note at each start.
+    strokes: (p.strokes ?? []).filter((s) => packedPoints.has(s) || Array.isArray(s.points)),
     latexBlocks: (p.latexBlocks ?? []).map(({ renderedHtml: _drop, ...b }) => b),
     textBlocks: p.textBlocks ?? [],
     imageBlocks: p.imageBlocks ?? [],

@@ -18,7 +18,19 @@ export default {
       backgroundColor: {
         white: 'rgb(var(--ui-white) / <alpha-value>)',
       },
+      // Softer corners, each nested one concentric with the panel round it.
+      borderRadius: { lg: '10px', xl: '14px', '2xl': '20px', '3xl': '28px' },
       colors: {
+        // Apple's blue and red (HIG, Color), with steps that carry text: white on 600 is 5.4:1,
+        // 600 on the light grouped background 4.8:1, 400 on the dark panels 4.9:1 or more.
+        blue: {
+          50: '#EBF5FF', 100: '#D6EBFF', 200: '#ADD6FF', 300: '#7CC0FF', 400: '#409CFF', 500: '#0088FF',
+          600: '#0067D6', 700: '#0058B8', 800: '#004A99', 900: '#003A78', 950: '#00264F',
+        },
+        red: {
+          50: '#FFECEB', 100: '#FFD9D8', 200: '#FFB3B2', 300: '#FF8C8B', 400: '#FF6165', 500: '#FF383C',
+          600: '#D9262E', 700: '#B31B23', 800: '#8C141B', 900: '#660E13', 950: '#3D080B',
+        },
         // Theme-driven (src/theme.ts): the gray scale and the UI surfaces.
         gray: {
           50: 'rgb(var(--g-50) / <alpha-value>)',

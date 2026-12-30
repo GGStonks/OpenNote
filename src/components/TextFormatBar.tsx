@@ -37,7 +37,7 @@ const Floating: React.FC<{ anchor: DOMRect; width: number; children: React.React
     <OnScreen
       data-no-pan
       data-text-format
-      className="fixed z-[200] glass-panel text-gray-900 dark:text-gray-100 rounded-2xl shadow-2xl p-2 max-h-[calc(100dvh-16px)] overflow-y-auto no-scrollbar pop-enter"
+      className="fixed z-[200] glass-panel text-gray-900 dark:text-gray-100 rounded-[20px] p-2 max-h-[calc(100dvh-16px)] overflow-y-auto no-scrollbar pop-enter"
       style={{ left, top: Math.min(anchor.bottom + 6, window.innerHeight - 60), width }}
       onPointerDown={(e) => {
         e.preventDefault();
@@ -72,7 +72,7 @@ const DragSlider: React.FC<{ value: number; max: number; onChange: (v: number) =
         if ((e.currentTarget as HTMLElement).hasPointerCapture(e.pointerId)) set(e);
       }}
     >
-      <div className="absolute left-0 right-0 top-1/2 -translate-y-1/2 h-1.5 rounded-full bg-white/20" />
+      <div className="absolute left-0 right-0 top-1/2 -translate-y-1/2 h-1.5 rounded-full bg-[rgba(120,120,128,0.24)] dark:bg-[rgba(120,120,128,0.4)]" />
       <div className="absolute left-0 top-1/2 -translate-y-1/2 h-1.5 rounded-full bg-blue-500" style={{ width: `${(value / max) * 100}%` }} />
       <div className="absolute top-1/2 -translate-y-1/2 -translate-x-1/2 w-5 h-5 rounded-full bg-white shadow" style={{ left: `${(value / max) * 100}%` }} />
     </div>
@@ -92,7 +92,7 @@ export const TextFormatBar: React.FC<{ block: TextBlock; onChange: (patch: Parti
     },
   });
   const toggle = (on: boolean | undefined) =>
-    `w-9 h-9 flex-shrink-0 flex items-center justify-center rounded-xl transition active:scale-90 ${on ? 'bg-blue-600 text-white' : 'hover:bg-white/10'}`;
+    `w-9 h-9 flex-shrink-0 flex items-center justify-center rounded-full transition active:scale-90 ${on ? 'glass-chosen' : 'hover:bg-black/5 dark:hover:bg-white/10'}`;
   const family = block.fontFamily ?? 'sans';
   const [open, setOpen] = useState<{ what: 'font' | 'colour' | 'box'; at: DOMRect } | null>(null);
   useBack(!!open, () => setOpen(null));
@@ -130,11 +130,11 @@ export const TextFormatBar: React.FC<{ block: TextBlock; onChange: (patch: Parti
     const [px, py] = BOX_PADDING;
     onChange({ background: c, padding: BOX_PADDING, x: block.x - px, y: block.y - py, width: block.width + 2 * px, ...(block.height ? { height: block.height + 2 * py } : {}) });
   };
-  const sep = <div className="w-px h-7 bg-white/15 mx-1 flex-shrink-0" />;
+  const sep = <div className="w-px h-6 bg-[rgba(128,128,128,0.3)] mx-1 flex-shrink-0" />;
   const groups = [...new Set(TEXT_FONTS.map((f) => f.group))];
   return (
     <div
-      className="flex items-center gap-1 glass-pill rounded-3xl px-2.5 py-1.5 overflow-x-auto max-w-[94vw] text-sm font-semibold pop-enter shadow-2xl text-gray-900 dark:text-gray-100"
+      className="flex items-center gap-1 glass-pill rounded-full px-2 h-12 overflow-x-auto no-scrollbar max-w-[94vw] text-[15px] font-medium pop-enter text-gray-900 dark:text-gray-100"
       data-no-pan
       data-text-format
       onPointerDown={(e) => {
@@ -177,7 +177,7 @@ export const TextFormatBar: React.FC<{ block: TextBlock; onChange: (patch: Parti
       {sep}
       <button
         onPointerDown={toggleMenu('font')}
-        className={`px-2.5 h-9 flex-shrink-0 rounded-xl flex items-center gap-1.5 transition active:scale-95 whitespace-nowrap ${open?.what === 'font' ? 'bg-white/15' : 'hover:bg-white/10'}`}
+        className={`px-2.5 h-9 flex-shrink-0 rounded-full flex items-center gap-1.5 transition active:scale-95 whitespace-nowrap ${open?.what === 'font' ? 'bg-black/10 dark:bg-white/15' : 'hover:bg-black/5 dark:hover:bg-white/10'}`}
         style={{ fontFamily: fontStack(current.id) }}
         title="Typeface"
       >
@@ -196,7 +196,7 @@ export const TextFormatBar: React.FC<{ block: TextBlock; onChange: (patch: Parti
                     onChange({ fontFamily: f.id });
                     setOpen(null);
                   })}
-                  className={`w-full text-left px-3 py-2 rounded-xl text-[16px] ${family === f.id ? 'bg-blue-600 text-white' : 'hover:bg-white/10'}`}
+                  className={`w-full text-left px-3 py-2 rounded-xl text-[16px] ${family === f.id ? 'bg-blue-600 text-white' : 'hover:bg-black/5 dark:hover:bg-white/10'}`}
                   style={{ fontFamily: fontStack(f.id) }}
                 >
                   {f.label}
@@ -222,14 +222,14 @@ export const TextFormatBar: React.FC<{ block: TextBlock; onChange: (patch: Parti
         <button
           key={c}
           {...act(() => onChange({ color: c }))}
-          className={`w-7 h-7 flex-shrink-0 rounded-full transition active:scale-90 ${block.color.toLowerCase() === c.toLowerCase() ? 'ring-2 ring-blue-400 ring-offset-2 ring-offset-gray-800' : 'ring-2 ring-white/30'}`}
+          className={`w-7 h-7 flex-shrink-0 rounded-full transition active:scale-90 ${block.color.toLowerCase() === c.toLowerCase() ? 'ring-2 ring-blue-500 border-2 border-white dark:border-ui-panel' : 'ring-1 ring-black/15 dark:ring-white/30'}`}
           style={{ backgroundColor: c }}
           title="Text colour"
         />
       ))}
       <button
         onPointerDown={toggleMenu('colour')}
-        className={`w-7 h-7 flex-shrink-0 rounded-full flex items-center justify-center transition active:scale-90 ${open?.what === 'colour' ? 'ring-2 ring-blue-400 ring-offset-2 ring-offset-gray-800' : ''}`}
+        className={`w-7 h-7 flex-shrink-0 rounded-full flex items-center justify-center transition active:scale-90 ${open?.what === 'colour' ? 'ring-2 ring-blue-500' : ''}`}
         style={COLOUR_SPHERE}
         title="Any colour"
       >
@@ -245,7 +245,7 @@ export const TextFormatBar: React.FC<{ block: TextBlock; onChange: (patch: Parti
       {sep}
       <button
         onPointerDown={toggleMenu('box')}
-        className={`px-2.5 h-9 flex-shrink-0 rounded-xl flex items-center gap-1.5 transition active:scale-95 ${open?.what === 'box' ? 'bg-white/15' : 'hover:bg-white/10'}`}
+        className={`px-2.5 h-9 flex-shrink-0 rounded-full flex items-center gap-1.5 transition active:scale-95 ${open?.what === 'box' ? 'bg-black/10 dark:bg-white/15' : 'hover:bg-black/5 dark:hover:bg-white/10'}`}
         title="Box colour and corners"
       >
         <Square className="w-4 h-4" style={{ fill: block.background ?? 'none', borderRadius: 3 }} />
@@ -260,7 +260,7 @@ export const TextFormatBar: React.FC<{ block: TextBlock; onChange: (patch: Parti
               <button
                 key={c ?? 'none'}
                 {...act(() => setBox(c))}
-                className={`h-9 rounded-xl flex items-center justify-center text-[11px] ${(block.background ?? null) === c ? 'ring-2 ring-blue-400' : 'ring-1 ring-white/25'}`}
+                className={`h-9 rounded-xl flex items-center justify-center text-[11px] ${(block.background ?? null) === c ? 'ring-2 ring-blue-500' : 'ring-1 ring-black/15 dark:ring-white/25'}`}
                 style={{ backgroundColor: c ?? 'transparent' }}
                 title={c ? 'Box colour' : 'No box colour'}
               >

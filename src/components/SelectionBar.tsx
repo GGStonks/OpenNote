@@ -75,10 +75,10 @@ function room(): { x0: number; x1: number; y0: number; y1: number } {
   return { x0, x1, y0, y1 };
 }
 
-/** The selection's frame on screen with its rotate handle, or null when none is laid out. */
+/** The selection's frame on screen with its rotate and shape handles, or null when none is laid out. */
 function selectionRect(): DOMRect | null {
   let l = Infinity, t = Infinity, r = -Infinity, b = -Infinity;
-  document.querySelectorAll<HTMLElement>('[data-selection-box], [data-selection-rotate]').forEach((el) => {
+  document.querySelectorAll<HTMLElement>('[data-selection-box], [data-selection-rotate], [data-shape-handle]').forEach((el) => {
     const q = el.getBoundingClientRect();
     if (q.width <= 0 && q.height <= 0) return;
     l = Math.min(l, q.left);
@@ -203,7 +203,7 @@ export const SelectionBar: React.FC<{
     >
       <div className="relative glass-pill rounded-full h-11 px-1 flex items-center gap-1 text-gray-900 dark:text-gray-100">
         {hasInk && (
-          <button onClick={toggle('convert')} className={`${BTN} ${menu === 'convert' ? 'glass-chosen' : 'text-blue-600 dark:text-blue-400 hover:bg-blue-500/10'}`} title="Convert" aria-label="Convert" aria-expanded={menu === 'convert'}>
+          <button onClick={toggle('convert')} className={`${BTN} ${menu === 'convert' ? 'glass-chosen' : IDLE}`} title="Convert" aria-label="Convert" aria-expanded={menu === 'convert'}>
             <Sparkles className="w-5 h-5" strokeWidth={1.75} />
           </button>
         )}
@@ -218,7 +218,7 @@ export const SelectionBar: React.FC<{
         <button onClick={run(actions.duplicate)} className={`${BTN} ${IDLE}`} title="Duplicate" aria-label="Duplicate">
           <CopyPlus className="w-5 h-5" strokeWidth={1.75} />
         </button>
-        <button onClick={run(actions.remove)} className={`${BTN} text-red-500 hover:bg-red-500/10`} title="Delete" aria-label="Delete">
+        <button onClick={run(actions.remove)} className={`${BTN} text-red-600 dark:text-red-400 hover:bg-red-500/10`} title="Delete" aria-label="Delete">
           <Trash2 className="w-5 h-5" strokeWidth={1.75} />
         </button>
         <div className="h-5 w-px bg-[rgba(128,128,128,0.22)] flex-shrink-0" />
@@ -229,13 +229,13 @@ export const SelectionBar: React.FC<{
         {menu === 'convert' && (
           <OnScreen data-ui-panel data-no-pan data-viewport-hole className={`absolute ${menuSide} left-1/2 -translate-x-1/2 z-50 glass-panel rounded-[20px] p-1.5 w-56 pop-enter text-gray-900 dark:text-gray-100`}>
             <button onClick={run(() => actions.convert('math'))} className={ROW} title="Transcribe handwriting to LaTeX math (Qwen4)">
-              <Sparkles className="w-4 h-4 text-blue-600 dark:text-blue-400" strokeWidth={1.75} /> LaTeX
+              <Sparkles className="w-5 h-5" strokeWidth={1.75} /> LaTeX
             </button>
             <button onClick={run(() => actions.convert('text'))} className={ROW} title="Transcribe notes (text + math)">
-              <FileText className="w-4 h-4 text-blue-600 dark:text-blue-400" strokeWidth={1.75} /> Notes
+              <FileText className="w-5 h-5" strokeWidth={1.75} /> Notes
             </button>
             <button onClick={run(() => actions.convert('tikz'))} className={ROW} title="Diagram → TikZ (Qwen4)">
-              <Share2 className="w-4 h-4 text-indigo-600 dark:text-indigo-400" strokeWidth={1.75} /> TikZ
+              <Share2 className="w-5 h-5" strokeWidth={1.75} /> TikZ
             </button>
             <button onClick={run(actions.vectorize)} className={ROW} title="Convert ink geometry to TikZ offline (no AI)">
               <Wand2 className="w-4 h-4" strokeWidth={1.75} /> Vector (offline)

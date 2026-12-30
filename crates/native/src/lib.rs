@@ -31,6 +31,8 @@ pub use canvas_service::{
 };
 pub mod live;
 pub mod ota_service;
+mod highlight;
+mod par;
 mod pdf_annotations;
 pub mod pdf_service;
 pub mod remote_service;
@@ -138,6 +140,7 @@ pub fn call(method: &str, meta: &str, data: &[u8]) -> Result<(String, Vec<u8>), 
         "info" => Ok((info(), Vec::new())),
         "geometry" => geometry(meta, data),
         "liveReplay" => live_replay(meta),
+        "liveShell" => live_shell(meta),
         "renderThumbnail" => render_thumbnail(meta),
         "canvasRender" => canvas_service::canvas_render(meta),
         "canvasScene" => canvas_service::canvas_scene(meta),
@@ -226,6 +229,7 @@ pub fn call(method: &str, meta: &str, data: &[u8]) -> Result<(String, Vec<u8>), 
         "canvasGlass" => canvas_service::canvas_glass(meta),
         "mirrorWake" => remote_service::mirror_wake(meta),
         "mirrorLaser" => remote_service::mirror_laser(meta),
+        "mirrorInk" => remote_service::mirror_ink(meta),
         "shellErase" => eraser::shell_erase(meta),
         "mirrorClean" => remote_service::mirror_clean(meta),
         _ => Err(format!("unknown method {method}")),
@@ -278,11 +282,60 @@ fn live_replay(meta: &str) -> Result<(String, Vec<u8>), String> {
             "settled": settled,
             "line": line,
             "points": points,
-            "finished": r.pen_style.map(|ps| l.finished(ps, r.width.unwrap_or(2.0))),
+            "finished": r.pen_style.map(|ps| l.finished("pen", ps, r.width.unwrap_or(2.0))),
         })
         .to_string(),
         Vec::new(),
     ))
+}
+
+/// `liveShell` (tests: bench:ui --native --only castlive): a live session driven call by call, as the
+/// shells drive theirs (the cast's viewers hear of it from there). Meta `{ op: "new", params }`,
+/// `{ op: "add", samples }` (then the line, as a shell draws it), `{ op: "end", penStyle, width }` (the
+/// lift: the finished line, the session freed), `{ op: "free" }`.
+fn live_shell(meta: &str) -> Result<(String, Vec<u8>), String> {
+    #[derive(Deserialize)]
+    struct Req {
+        op: String,
+        #[serde(default)]
+        params: Vec<f64>,
+        #[serde(default)]
+        samples: Vec<[f64; 4]>,
+        #[serde(default, rename = "penStyle")]
+        pen_style: String,
+        #[serde(default)]
+        width: f64,
+    }
+    static SHELL: std::sync::Mutex<usize> = std::sync::Mutex::new(0);
+    let r: Req = serde_json::from_str(meta).map_err(|e| format!("liveShell request: {e}"))?;
+    let mut at = SHELL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut n = 0usize;
+    // SAFETY: the handle is this function's alone (under its lock), made by opennote_live_new and
+    // dropped from SHELL when freed.
+    unsafe {
+        if r.op == "new" || r.op == "free" {
+            opennote_live_free(*at as *mut LiveHandle);
+            *at = 0;
+        }
+        if r.op == "new" {
+            *at = opennote_live_new(r.params.as_ptr(), r.params.len()) as usize;
+        }
+        let h = *at as *mut LiveHandle;
+        if !h.is_null() {
+            for s in &r.samples {
+                opennote_live_add(h, s[0], s[1], s[2], s[3]);
+            }
+            let mut fresh = 0usize;
+            opennote_live_update(h, &mut fresh, &mut n);
+            if r.op == "end" {
+                let style = std::ffi::CString::new(r.pen_style).map_err(|e| e.to_string())?;
+                opennote_live_finished(h, style.as_ptr(), r.width, &mut n);
+                opennote_live_free(h);
+                *at = 0;
+            }
+        }
+    }
+    Ok((json!({ "points": n }).to_string(), Vec::new()))
 }
 
 #[derive(Deserialize)]
@@ -445,7 +498,7 @@ fn text_render(meta: &str) -> Result<(String, Vec<u8>), String> {
 /// `text` feature: the page asks before handing Rust its text boxes).
 fn info() -> String {
     #[allow(unused_mut)]
-    let mut methods = vec!["info", "geometry", "liveReplay", "renderThumbnail", "canvasRender", "canvasScene", "canvasSceneBin", "canvasFrame", "canvasSelection", "canvasOverlay", "shellErase", "canvasImage", "canvasImageStatus", "canvasStats", "canvasForget", "canvasBudget", "viewportLayout", "viewportSet", "viewportCamera", "viewportTouch", "viewportPen", "viewportShown", "viewportTrace", "documentPage", "documentNote", "documentChange", "documentSelect", "documentStatus", "documentEraseCheck", "documentErase", "documentTake", "documentTransform", "documentTransformCheck", "documentSnapCheck", "documentDrawCheck", "documentDraw", "documentSnap", "documentPen", "documentHandle", "fontCensus", "pdfRegister", "pdfPicture", "pdfImage", "pdfForget", "mathPicture", "editorConfig", "editorTouch", "editorKey", "editorUndo", "editorRedo", "editorState", "storeOpen", "storeListNotes", "storeGetNote", "storeSaveNote", "storeDeleteNote", "storeSaveFolders", "storeSaveTags", "storePutFile", "storeGetFile", "storeOpenNoteInCanvas", "storeSaveActive", "selectInRect", "selectInLasso", "selectionBounds", "transformPageItems", "shapeHandles", "moveShapeHandle", "snapStroke", "uiThemeTokens", "uiLayoutCompute", "uiFormatPill"];
+    let mut methods = vec!["info", "liveHighlighter", "geometry", "liveReplay", "renderThumbnail", "canvasRender", "canvasScene", "canvasSceneBin", "canvasFrame", "canvasSelection", "canvasOverlay", "shellErase", "canvasImage", "canvasImageStatus", "canvasStats", "canvasForget", "canvasBudget", "viewportLayout", "viewportSet", "viewportCamera", "viewportTouch", "viewportPen", "viewportShown", "viewportTrace", "documentPage", "documentNote", "documentChange", "documentSelect", "documentStatus", "documentEraseCheck", "documentErase", "documentTake", "documentTransform", "documentTransformCheck", "documentSnapCheck", "documentDrawCheck", "documentDraw", "documentSnap", "documentPen", "documentHandle", "fontCensus", "pdfRegister", "pdfPicture", "pdfImage", "pdfForget", "mathPicture", "editorConfig", "editorTouch", "editorKey", "editorUndo", "editorRedo", "editorState", "storeOpen", "storeListNotes", "storeGetNote", "storeSaveNote", "storeDeleteNote", "storeSaveFolders", "storeSaveTags", "storePutFile", "storeGetFile", "storeOpenNoteInCanvas", "storeSaveActive", "selectInRect", "selectInLasso", "selectionBounds", "transformPageItems", "shapeHandles", "moveShapeHandle", "snapStroke", "uiThemeTokens", "uiLayoutCompute", "uiFormatPill"];
     #[cfg(feature = "text")]
     methods.extend(["textPicture", "textCheck", "textHit", "textCaret", "textEdit"]);
     json!({ "version": VERSION, "methods": methods }).to_string()
@@ -1096,6 +1149,7 @@ fn geometry(meta: &str, data: &[u8]) -> Result<(String, Vec<u8>), String> {
     let mut out_meta: Vec<Value> = Vec::with_capacity(req.strokes.len());
     let mut out: Vec<u8> = Vec::with_capacity(total * 40);
     let mut at = 0;
+    let mut strokes = Vec::with_capacity(req.strokes.len());
     for h in req.strokes {
         let points: Vec<Point> = vals[at * 4..(at + h.n) * 4]
             .as_chunks::<4>()
@@ -1111,7 +1165,7 @@ fn geometry(meta: &str, data: &[u8]) -> Result<(String, Vec<u8>), String> {
             })
             .collect();
         at += h.n;
-        let s = Stroke {
+        strokes.push(Stroke {
             tool: h.tool,
             width: h.width,
             opacity: 1.0,
@@ -1121,8 +1175,9 @@ fn geometry(meta: &str, data: &[u8]) -> Result<(String, Vec<u8>), String> {
             modeled: h.modeled,
             pen_end: h.pen_end.then_some(true),
             ..Default::default()
-        };
-        let g = stroke_geometry(&s);
+        });
+    }
+    for g in par::map(&strokes, |s| s.points.len(), stroke_geometry) {
         for p in &g.pts {
             for v in [p.x, p.y, p.t, p.p] {
                 out.extend_from_slice(&v.to_le_bytes());
@@ -1194,13 +1249,18 @@ pub extern "C" fn opennote_rs_alloc(len: usize) -> *mut u8 {
 pub struct LiveHandle {
     live: live::Live,
     out: Vec<f64>,
-    /// For the cast's viewers: this stroke's number and the pen's colour (0xRRGGBBAA) and width.
-    cast: (u32, u32, f32),
+    /// For the cast's viewers, and surface px to the line's view units (left, top, scale).
+    cast: remote_service::CastStroke,
+    view: [f64; 3],
+    /// A highlighter's: the canvas shows it, the shell gets no points to draw.
+    highlight: Option<highlight::Highlight>,
 }
 
 /// A session for the stroke `r` announced. `params` (13): left, top, w, rw, h, rh, offset, start,
-/// ox, oy, k, width, variable (0 / 1); then, for the cast's viewers, the pen's colour (17: red,
-/// green, blue 0..255, alpha 0..1; without it a dark ink). Null on a bad call.
+/// ox, oy, k, width, variable (0 / 1; 2: a highlighter, which the canvas draws, highlight.rs: the
+/// shell's `opennote_live_update` has no points then, `opennote_live_finished` is null); then the
+/// pen's colour (17: red, green, blue 0..255, alpha 0..1; without it a dark ink), for the cast's
+/// viewers and the highlighter. Null on a bad call.
 ///
 /// # Safety
 /// `params` must be valid for `n` f64.
@@ -1223,9 +1283,8 @@ pub unsafe extern "C" fn opennote_live_new(params: *const f64, n: usize) -> *mut
         oy: v[9],
         k: v[10],
         width: v[11],
-        variable: v[12] != 0.0,
+        variable: v[12] == 1.0,
     };
-    static STROKES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
     let color = match v.get(13..17) {
         Some(c) => u32::from_be_bytes([c[0] as u8, c[1] as u8, c[2] as u8, (c[3] * 255.0).round() as u8]),
         None => 0x1118_27FF,
@@ -1233,7 +1292,9 @@ pub unsafe extern "C" fn opennote_live_new(params: *const f64, n: usize) -> *mut
     Box::into_raw(Box::new(LiveHandle {
         live: live::Live::new(p),
         out: Vec::new(),
-        cast: (STROKES.fetch_add(1, std::sync::atomic::Ordering::Relaxed), color, p.width as f32),
+        cast: remote_service::CastStroke::new(color),
+        view: [p.ox, p.oy, p.k],
+        highlight: (v[12] == 2.0).then(|| highlight::Highlight::new(color)),
     }))
 }
 
@@ -1250,16 +1311,6 @@ pub unsafe extern "C" fn opennote_live_add(
     t: f64,
 ) -> bool {
     let Some(h) = h.as_mut() else { return false };
-    let (id, color, width) = h.cast;
-    remote_service::broadcast_live_point(
-        id,
-        x as f32,
-        y as f32,
-        force as f32,
-        (t * 1000.0) as f32,
-        width,
-        color,
-    );
     catch_unwind(AssertUnwindSafe(|| h.live.add(x, y, force, t))).is_ok()
 }
 
@@ -1277,9 +1328,15 @@ pub unsafe extern "C" fn opennote_live_update(
     let Some(h) = h.as_mut() else {
         return std::ptr::null();
     };
-    let LiveHandle { live, out, .. } = h;
+    let LiveHandle { live, out, cast, view, highlight } = h;
     match catch_unwind(AssertUnwindSafe(|| live.update(out))) {
-        Ok(f) => {
+        Ok(mut f) => {
+            cast.line(out, f, *view);
+            if let Some(hl) = highlight {
+                hl.line(out, f, *view, live.first());
+                out.clear();
+                f = 0;
+            }
             *fresh = f;
             *n = out.len() / 3;
             out.as_ptr()
@@ -1312,12 +1369,18 @@ pub unsafe extern "C" fn opennote_live_finished(
     let Ok(ps) = serde_json::from_value::<PenStyle>(Value::String(name)) else {
         return std::ptr::null();
     };
-    let LiveHandle { live, out, .. } = h;
-    match catch_unwind(AssertUnwindSafe(|| live.finished(ps, width))) {
+    let LiveHandle { live, out, cast, view, highlight } = h;
+    let tool = if highlight.is_some() { "highlighter" } else { "pen" };
+    match catch_unwind(AssertUnwindSafe(|| live.finished(tool, ps, width))) {
         Ok(line) if !line.is_empty() && width.is_finite() => {
             out.clear();
             out.extend(line.iter().flatten());
             *n = line.len();
+            cast.finished(out, *view);
+            if let Some(hl) = highlight {
+                hl.finished(out, *view);
+                return std::ptr::null();
+            }
             out.as_ptr()
         }
         _ => std::ptr::null(),
@@ -1330,8 +1393,7 @@ pub unsafe extern "C" fn opennote_live_finished(
 #[no_mangle]
 pub unsafe extern "C" fn opennote_live_free(h: *mut LiveHandle) {
     if !h.is_null() {
-        let h = Box::from_raw(h);
-        remote_service::broadcast_stroke_commit(h.cast.0, "page", 0, [0.0, 0.0, 0.0, 0.0]);
+        drop(Box::from_raw(h));
     }
 }
 

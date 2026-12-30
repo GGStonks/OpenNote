@@ -128,7 +128,7 @@ export function useViewport({ contentWidth, fingersNavigate: fingersNavigateProp
   const pending = useRef({ x: 0, y: 0 });
   const scrollFrame = useRef<number | null>(null);
   const momentum = useRef<number | null>(null);
-  const tap = useRef<{ start: number; fingers: number; moved: boolean; origins: Map<number, { x: number; y: number }> } | null>(null);
+  const tap = useRef<{ start: number; fingers: number; moved: boolean; elsewhere: boolean; origins: Map<number, { x: number; y: number }> } | null>(null);
   /** Two fingers down: o = the point between them in the zoomed content's px when the pinch started. */
   /** o: the content point first between the fingers (outer px); c0 / c: the fingers' centre then / now (scroll view px). */
   /** native: the shell's pinch (nativePinch.ts) while it shows this one. */
@@ -579,6 +579,8 @@ export function useViewport({ contentWidth, fingersNavigate: fingersNavigateProp
       if (onControl && e.pointerType !== 'touch') return;
       if (onControl && target.closest('[data-no-pan-strict]')) return;
       if (onControl) controlFingers.add(e.pointerId);
+      const camera = cameraFeed.latest?.camera;
+      const gliding = momentum.current !== null || !!camera?.moving;
       stopMomentum();
       // The hand resting to write is no finger: it moves nothing and undoes nothing.
       if (e.pointerType === 'touch' && e.width / 2 >= PALM_RADIUS) {
@@ -587,12 +589,14 @@ export function useViewport({ contentWidth, fingersNavigate: fingersNavigateProp
       }
       if (e.pointerType === 'touch') {
         const now = performance.now();
-        if (pointers.current.size === 0) tap.current = { start: now, fingers: 0, moved: false, origins: new Map() };
+        if (pointers.current.size === 0) tap.current = { start: now, fingers: 0, moved: false, elsewhere: false, origins: new Map() };
         const t = tap.current;
         if (t) {
           t.origins.set(e.pointerId, rel(e));
           t.fingers = Math.max(t.fingers, pointers.current.size + 1);
           if (now - t.start > TAP_MAX_MS || e.width / 2 >= BROAD_RADIUS) t.moved = true;
+          // One finger that stops a glide, or on a control, taps nothing on the note.
+          if (gliding || onControl) t.elsewhere = true;
         }
       }
       pointers.current.set(e.pointerId, rel(e));
@@ -749,8 +753,9 @@ export function useViewport({ contentWidth, fingersNavigate: fingersNavigateProp
       gestures.navigating = false;
       const recent = last.current && performance.now() - last.current.t < RELEASE_RECENT_MS;
       last.current = null;
-      if (t && !t.moved && t.fingers >= 2 && performance.now() - t.start < TAP_MAX_MS) {
-        cb.current.onFingerTap?.(t.fingers);
+      if (t && !t.moved && performance.now() - t.start < TAP_MAX_MS) {
+        if (t.fingers >= 2) cb.current.onFingerTap?.(t.fingers);
+        else if (!t.elsewhere) gestures.tapped(e.clientX, e.clientY);
         return;
       }
       if (wasNavigating && recent && !pulled && jsScrolled && e.type !== 'pointercancel') startMomentum();

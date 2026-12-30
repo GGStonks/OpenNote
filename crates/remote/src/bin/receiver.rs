@@ -122,17 +122,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 );
                             }
                         }
-                        Packet::StrokeLiveAdd(s) => {
+                        Packet::StrokeLive(s) => {
                             if total_packets.is_multiple_of(120) {
                                 println!("[LiveStroke] id={} pts={}", s.stroke_id, s.points.len());
                             }
                         }
-                        Packet::StrokeCommit(c) => {
-                            println!(
-                                "[Commit] stroke_id={} page='{}' bbox={:?}",
-                                c.stroke_id, c.page_id, c.bbox
-                            );
-                        }
+                        Packet::StrokeEnd(e) => println!("[End] stroke_id={} dropped={}", e.stroke_id, e.dropped),
+                        Packet::Drawing(d) => println!("[Drawing] {} bytes", d.commands.len()),
                         Packet::LaserPointer(l) => {
                             if total_packets.is_multiple_of(120) {
                                 println!(
@@ -147,7 +143,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 d.raw_scene.len()
                             );
                         }
-                        Packet::Handshake(_) => {}
+                        Packet::Handshake(_) | Packet::Alive => {}
                     }
                 }
             }

@@ -5,7 +5,8 @@
 use bytes::{BufMut, Bytes, BytesMut};
 
 pub const MAGIC: u16 = 0x4F4E; // "ON" in LE: [0x4E, 0x4F]
-pub const PROTOCOL_VERSION: u8 = 0x01;
+/// 2 (3.2.5): the live line as the device draws it, the note sent page by page as it changes.
+pub const PROTOCOL_VERSION: u8 = 0x02;
 pub const HEADER_LEN: usize = 8;
 pub const MAX_PAYLOAD_LEN: usize = 16 * 1024 * 1024; // 16 MB
 
@@ -28,7 +29,7 @@ pub enum ProtocolError {
     TruncatedHeader(usize),
     #[error("Invalid magic: expected 0x4F4E, got 0x{0:04X}")]
     InvalidMagic(u16),
-    #[error("Invalid version: expected 1, got {0}")]
+    #[error("Invalid version: expected 2, got {0}")]
     InvalidVersion(u8),
     #[error("Unknown message type: 0x{0:02X}")]
     UnknownMsgType(u8),
@@ -40,8 +41,6 @@ pub enum ProtocolError {
     TrailingBytes(usize),
     #[error("Invalid UTF-8 in string field: {0}")]
     InvalidUtf8(String),
-    #[error("Point count mismatch: header says {expected}, buffer has {got}")]
-    InvalidPointCount { expected: usize, got: usize },
     #[error("Decompression failed: {0}")]
     DecompressError(String),
 }
@@ -51,10 +50,12 @@ pub enum ProtocolError {
 pub enum MsgType {
     Handshake = 0x01,
     Camera = 0x02,
-    StrokeLiveAdd = 0x03,
-    StrokeCommit = 0x04,
+    StrokeLive = 0x03,
+    StrokeEnd = 0x04,
     LaserPointer = 0x05,
     DocumentSync = 0x06,
+    Drawing = 0x07,
+    Alive = 0x08,
 }
 
 impl TryFrom<u8> for MsgType {
@@ -63,32 +64,13 @@ impl TryFrom<u8> for MsgType {
         match val {
             0x01 => Ok(MsgType::Handshake),
             0x02 => Ok(MsgType::Camera),
-            0x03 => Ok(MsgType::StrokeLiveAdd),
-            0x04 => Ok(MsgType::StrokeCommit),
+            0x03 => Ok(MsgType::StrokeLive),
+            0x04 => Ok(MsgType::StrokeEnd),
             0x05 => Ok(MsgType::LaserPointer),
             0x06 => Ok(MsgType::DocumentSync),
+            0x07 => Ok(MsgType::Drawing),
+            0x08 => Ok(MsgType::Alive),
             other => Err(ProtocolError::UnknownMsgType(other)),
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-pub enum ToolType {
-    Pen = 0,
-    Pencil = 1,
-    Highlighter = 2,
-    Eraser = 3,
-}
-
-impl From<u8> for ToolType {
-    fn from(val: u8) -> Self {
-        match val {
-            0 => ToolType::Pen,
-            1 => ToolType::Pencil,
-            2 => ToolType::Highlighter,
-            3 => ToolType::Eraser,
-            _ => ToolType::Pen,
         }
     }
 }
@@ -115,29 +97,37 @@ pub struct CameraPayload {
     pub flags: u32,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct PointData {
-    pub x: f32,
-    pub y: f32,
-    pub pressure: f32,
-    pub t_ms: f32,
-}
-
+/// The line being written, as the device draws it (crates/native live.rs `update`): its points from
+/// `base` on (surface px: x, y, radius), of which the first `fresh` are settled and the rest still
+/// changing. A viewer keeps `base + fresh` points and replaces the rest with each packet.
 #[derive(Clone, Debug, PartialEq)]
-pub struct StrokeLiveAddPayload {
+pub struct StrokeLivePayload {
     pub stroke_id: u32,
-    pub tool_type: ToolType,
+    /// The pen has left the glass: this is the finished line, whole.
+    pub lifted: bool,
+    /// 0xRRGGBBAA.
     pub color_rgba: u32,
-    pub base_width: f32,
-    pub points: Vec<PointData>,
+    pub base: u32,
+    pub fresh: u32,
+    pub points: Vec<[f32; 3]>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct StrokeCommitPayload {
+/// A live line (or the drawing, id `DRAWING_ID`) goes: at once (`dropped`), or once the viewer shows the note as it was last sent, which holds it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StrokeEndPayload {
     pub stroke_id: u32,
-    pub page_id: String,
-    pub stroke_key: u64,
-    pub bbox: [f32; 4],
+    pub dropped: bool,
+}
+pub const DRAWING_ID: u32 = 0;
+
+/// A shape, snapped stroke or lasso being drawn, whole: src/ink/inkRecorder.ts's commands, whose
+/// view units are `o + surface px * k`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DrawingPayload {
+    pub ox: f32,
+    pub oy: f32,
+    pub k: f32,
+    pub commands: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -157,10 +147,22 @@ pub struct DocumentSyncPayload {
 pub enum Packet {
     Handshake(HandshakePayload),
     Camera(CameraPayload),
-    StrokeLiveAdd(StrokeLiveAddPayload),
-    StrokeCommit(StrokeCommitPayload),
+    StrokeLive(StrokeLivePayload),
+    StrokeEnd(StrokeEndPayload),
     LaserPointer(LaserPointerPayload),
     DocumentSync(DocumentSyncPayload),
+    Drawing(DrawingPayload),
+    /// The connection lives (a still note sends nothing else).
+    Alive,
+}
+
+/// A packet's header: magic, version, kind, the payload's length.
+fn header(buf: &mut BytesMut, msg_type: u8, payload_len: usize) {
+    buf.reserve(HEADER_LEN + payload_len);
+    buf.put_u16_le(MAGIC);
+    buf.put_u8(PROTOCOL_VERSION);
+    buf.put_u8(msg_type);
+    buf.put_u32_le(payload_len as u32);
 }
 
 impl Packet {
@@ -168,10 +170,12 @@ impl Packet {
         match self {
             Packet::Handshake(_) => MsgType::Handshake,
             Packet::Camera(_) => MsgType::Camera,
-            Packet::StrokeLiveAdd(_) => MsgType::StrokeLiveAdd,
-            Packet::StrokeCommit(_) => MsgType::StrokeCommit,
+            Packet::StrokeLive(_) => MsgType::StrokeLive,
+            Packet::StrokeEnd(_) => MsgType::StrokeEnd,
             Packet::LaserPointer(_) => MsgType::LaserPointer,
             Packet::DocumentSync(_) => MsgType::DocumentSync,
+            Packet::Drawing(_) => MsgType::Drawing,
+            Packet::Alive => MsgType::Alive,
         }
     }
 
@@ -186,21 +190,13 @@ impl Packet {
 
         match self {
             Packet::Handshake(p) => {
-                buf.reserve(HEADER_LEN + 24);
-                buf.put_u16_le(MAGIC);
-                buf.put_u8(PROTOCOL_VERSION);
-                buf.put_u8(msg_type);
-                buf.put_u32_le(24);
+                header(buf, msg_type, 24);
                 buf.put_u32_le(p.client_version);
                 buf.put_f32_le(p.display_dpi);
                 buf.put_slice(&p.auth_token_hash);
             }
             Packet::Camera(p) => {
-                buf.reserve(HEADER_LEN + 28);
-                buf.put_u16_le(MAGIC);
-                buf.put_u8(PROTOCOL_VERSION);
-                buf.put_u8(msg_type);
-                buf.put_u32_le(28);
+                header(buf, msg_type, 28);
                 buf.put_u64_le(p.timestamp_us);
                 buf.put_f32_le(p.x);
                 buf.put_f32_le(p.y);
@@ -208,49 +204,32 @@ impl Packet {
                 buf.put_f32_le(p.rotation);
                 buf.put_u32_le(p.flags);
             }
-            Packet::StrokeLiveAdd(p) => {
-                let point_count = p.points.len() as u16;
-                let payload_len = 15 + (point_count as usize) * 16;
-                buf.reserve(HEADER_LEN + payload_len);
-                buf.put_u16_le(MAGIC);
-                buf.put_u8(PROTOCOL_VERSION);
-                buf.put_u8(msg_type);
-                buf.put_u32_le(payload_len as u32);
+            Packet::StrokeLive(p) => {
+                header(buf, msg_type, 17 + p.points.len() * 12);
                 buf.put_u32_le(p.stroke_id);
-                buf.put_u8(p.tool_type as u8);
+                buf.put_u8(p.lifted as u8);
                 buf.put_u32_le(p.color_rgba);
-                buf.put_f32_le(p.base_width);
-                buf.put_u16_le(point_count);
-                for pt in &p.points {
-                    buf.put_f32_le(pt.x);
-                    buf.put_f32_le(pt.y);
-                    buf.put_f32_le(pt.pressure);
-                    buf.put_f32_le(pt.t_ms);
+                buf.put_u32_le(p.base);
+                buf.put_u32_le(p.fresh);
+                for v in p.points.iter().flatten() {
+                    buf.put_f32_le(*v);
                 }
             }
-            Packet::StrokeCommit(p) => {
-                let page_bytes = p.page_id.as_bytes();
-                let page_id_len = page_bytes.len() as u16;
-                let payload_len = 30 + (page_id_len as usize);
-                buf.reserve(HEADER_LEN + payload_len);
-                buf.put_u16_le(MAGIC);
-                buf.put_u8(PROTOCOL_VERSION);
-                buf.put_u8(msg_type);
-                buf.put_u32_le(payload_len as u32);
+            Packet::StrokeEnd(p) => {
+                header(buf, msg_type, 5);
                 buf.put_u32_le(p.stroke_id);
-                buf.put_u16_le(page_id_len);
-                buf.put_slice(page_bytes);
-                buf.put_u64_le(p.stroke_key);
-                for b in &p.bbox {
-                    buf.put_f32_le(*b);
-                }
+                buf.put_u8(p.dropped as u8);
             }
+            Packet::Drawing(p) => {
+                header(buf, msg_type, 12 + p.commands.len());
+                buf.put_f32_le(p.ox);
+                buf.put_f32_le(p.oy);
+                buf.put_f32_le(p.k);
+                buf.put_slice(p.commands.as_bytes());
+            }
+            Packet::Alive => header(buf, msg_type, 0),
             Packet::LaserPointer(p) => {
-                buf.reserve(HEADER_LEN + 16);
-                buf.put_u16_le(MAGIC);
-                buf.put_u8(PROTOCOL_VERSION);
-                buf.put_u8(msg_type);
-                buf.put_u32_le(16);
+                header(buf, msg_type, 16);
                 buf.put_f32_le(p.x);
                 buf.put_f32_le(p.y);
                 buf.put_f32_le(p.intensity);
@@ -258,12 +237,7 @@ impl Packet {
             }
             Packet::DocumentSync(p) => {
                 let compressed = lz4_flex::compress_prepend_size(&p.raw_scene);
-                let payload_len = compressed.len();
-                buf.reserve(HEADER_LEN + payload_len);
-                buf.put_u16_le(MAGIC);
-                buf.put_u8(PROTOCOL_VERSION);
-                buf.put_u8(msg_type);
-                buf.put_u32_le(payload_len as u32);
+                header(buf, msg_type, compressed.len());
                 buf.put_slice(&compressed);
             }
         }
@@ -345,93 +319,57 @@ impl Packet {
                     flags,
                 }))
             }
-            MsgType::StrokeLiveAdd => {
-                if p.len() < 15 {
+            MsgType::StrokeLive => {
+                if p.len() < 17 || !(p.len() - 17).is_multiple_of(12) {
                     return Err(ProtocolError::TruncatedPayload {
-                        expected: 15,
+                        expected: 17,
                         got: p.len(),
                     });
                 }
-                let stroke_id = u32::from_le_bytes([p[0], p[1], p[2], p[3]]);
-                let tool_type = ToolType::from(p[4]);
-                let color_rgba = u32::from_le_bytes([p[5], p[6], p[7], p[8]]);
-                let base_width = f32::from_le_bytes([p[9], p[10], p[11], p[12]]);
-                let point_count = u16::from_le_bytes([p[13], p[14]]) as usize;
-                let expected_bytes = 15 + point_count * 16;
-                if p.len() != expected_bytes {
-                    return Err(ProtocolError::InvalidPointCount {
-                        expected: point_count,
-                        got: (p.len() - 15) / 16,
-                    });
-                }
-                let mut points = Vec::with_capacity(point_count);
-                for i in 0..point_count {
-                    let off = 15 + i * 16;
-                    let x = f32::from_le_bytes([p[off], p[off + 1], p[off + 2], p[off + 3]]);
-                    let y = f32::from_le_bytes([p[off + 4], p[off + 5], p[off + 6], p[off + 7]]);
-                    let pressure =
-                        f32::from_le_bytes([p[off + 8], p[off + 9], p[off + 10], p[off + 11]]);
-                    let t_ms =
-                        f32::from_le_bytes([p[off + 12], p[off + 13], p[off + 14], p[off + 15]]);
-                    points.push(PointData {
-                        x,
-                        y,
-                        pressure,
-                        t_ms,
-                    });
-                }
-                Ok(Packet::StrokeLiveAdd(StrokeLiveAddPayload {
-                    stroke_id,
-                    tool_type,
-                    color_rgba,
-                    base_width,
+                let u = |i: usize| u32::from_le_bytes([p[i], p[i + 1], p[i + 2], p[i + 3]]);
+                let points = (17..p.len())
+                    .step_by(12)
+                    .map(|i| [u(i), u(i + 4), u(i + 8)].map(f32::from_bits))
+                    .collect();
+                Ok(Packet::StrokeLive(StrokeLivePayload {
+                    stroke_id: u(0),
+                    lifted: p[4] != 0,
+                    color_rgba: u(5),
+                    base: u(9),
+                    fresh: u(13),
                     points,
                 }))
             }
-            MsgType::StrokeCommit => {
-                if p.len() < 30 {
+            MsgType::StrokeEnd => {
+                if p.len() != 5 {
                     return Err(ProtocolError::TruncatedPayload {
-                        expected: 30,
+                        expected: 5,
                         got: p.len(),
                     });
                 }
-                let stroke_id = u32::from_le_bytes([p[0], p[1], p[2], p[3]]);
-                let page_id_len = u16::from_le_bytes([p[4], p[5]]) as usize;
-                let expected_len = 30 + page_id_len;
-                if p.len() != expected_len {
-                    return Err(ProtocolError::TruncatedPayload {
-                        expected: expected_len,
-                        got: p.len(),
-                    });
-                }
-                let page_id_bytes = &p[6..6 + page_id_len];
-                let page_id = std::str::from_utf8(page_id_bytes)
-                    .map_err(|e| ProtocolError::InvalidUtf8(e.to_string()))?
-                    .to_string();
-                let off = 6 + page_id_len;
-                let stroke_key = u64::from_le_bytes([
-                    p[off],
-                    p[off + 1],
-                    p[off + 2],
-                    p[off + 3],
-                    p[off + 4],
-                    p[off + 5],
-                    p[off + 6],
-                    p[off + 7],
-                ]);
-                let bbox = [
-                    f32::from_le_bytes([p[off + 8], p[off + 9], p[off + 10], p[off + 11]]),
-                    f32::from_le_bytes([p[off + 12], p[off + 13], p[off + 14], p[off + 15]]),
-                    f32::from_le_bytes([p[off + 16], p[off + 17], p[off + 18], p[off + 19]]),
-                    f32::from_le_bytes([p[off + 20], p[off + 21], p[off + 22], p[off + 23]]),
-                ];
-                Ok(Packet::StrokeCommit(StrokeCommitPayload {
-                    stroke_id,
-                    page_id,
-                    stroke_key,
-                    bbox,
+                Ok(Packet::StrokeEnd(StrokeEndPayload {
+                    stroke_id: u32::from_le_bytes([p[0], p[1], p[2], p[3]]),
+                    dropped: p[4] != 0,
                 }))
             }
+            MsgType::Drawing => {
+                if p.len() < 12 {
+                    return Err(ProtocolError::TruncatedPayload {
+                        expected: 12,
+                        got: p.len(),
+                    });
+                }
+                let f = |i: usize| f32::from_le_bytes([p[i], p[i + 1], p[i + 2], p[i + 3]]);
+                Ok(Packet::Drawing(DrawingPayload {
+                    ox: f(0),
+                    oy: f(4),
+                    k: f(8),
+                    commands: std::str::from_utf8(&p[12..])
+                        .map_err(|e| ProtocolError::InvalidUtf8(e.to_string()))?
+                        .to_string(),
+                }))
+            }
+            MsgType::Alive => Ok(Packet::Alive),
             MsgType::LaserPointer => {
                 if p.len() != 16 {
                     return Err(ProtocolError::TruncatedPayload {
@@ -502,45 +440,22 @@ mod tests {
     }
 
     #[test]
-    fn roundtrip_stroke_live_add() {
-        let packet = Packet::StrokeLiveAdd(StrokeLiveAddPayload {
-            stroke_id: 42,
-            tool_type: ToolType::Pencil,
-            color_rgba: 0x1A2B3CFF,
-            base_width: 3.5,
-            points: vec![
-                PointData {
-                    x: 10.0,
-                    y: 20.0,
-                    pressure: 0.5,
-                    t_ms: 100.0,
-                },
-                PointData {
-                    x: 12.0,
-                    y: 22.0,
-                    pressure: 0.8,
-                    t_ms: 108.33,
-                },
-            ],
-        });
-        let encoded = packet.encode();
-        assert_eq!(encoded.len(), HEADER_LEN + 15 + 2 * 16);
-        let decoded = Packet::decode(&encoded).expect("decode live add");
-        assert_eq!(packet, decoded);
-    }
-
-    #[test]
-    fn roundtrip_stroke_commit() {
-        let packet = Packet::StrokeCommit(StrokeCommitPayload {
-            stroke_id: 42,
-            page_id: "page-uuid-123".to_string(),
-            stroke_key: 9876543210,
-            bbox: [10.0, 20.0, 150.0, 200.0],
-        });
-        let encoded = packet.encode();
-        assert_eq!(encoded.len(), HEADER_LEN + 30 + "page-uuid-123".len());
-        let decoded = Packet::decode(&encoded).expect("decode commit");
-        assert_eq!(packet, decoded);
+    fn roundtrip_live_line_its_end_and_a_drawing() {
+        for packet in [
+            Packet::StrokeLive(StrokeLivePayload {
+                stroke_id: 42,
+                lifted: false,
+                color_rgba: 0x1A2B3CFF,
+                base: 7,
+                fresh: 1,
+                points: vec![[10.0, 20.0, 0.5], [12.0, 22.0, 0.8]],
+            }),
+            Packet::StrokeEnd(StrokeEndPayload { stroke_id: DRAWING_ID, dropped: true }),
+            Packet::Drawing(DrawingPayload { ox: 1.0, oy: 2.0, k: 1.5, commands: "N,M,1,2,s".into() }),
+            Packet::Alive,
+        ] {
+            assert_eq!(Packet::decode(&packet.encode()), Ok(packet));
+        }
     }
 
     #[test]
@@ -572,7 +487,7 @@ mod tests {
     fn rejection_cases() {
         // Truncated header
         assert_eq!(
-            Packet::decode(&[0x4E, 0x4F, 0x01]),
+            Packet::decode(&[0x4E, 0x4F, 0x02]),
             Err(ProtocolError::TruncatedHeader(3))
         );
 
@@ -590,12 +505,12 @@ mod tests {
 
         // Unknown msg type
         assert_eq!(
-            Packet::decode(&[0x4E, 0x4F, 0x01, 0xFF, 0, 0, 0, 0]),
+            Packet::decode(&[0x4E, 0x4F, 0x02, 0xFF, 0, 0, 0, 0]),
             Err(ProtocolError::UnknownMsgType(0xFF))
         );
 
         // Oversized payload
-        let mut big = vec![0x4E, 0x4F, 0x01, 0x01];
+        let mut big = vec![0x4E, 0x4F, 0x02, 0x01];
         big.extend_from_slice(&(MAX_PAYLOAD_LEN as u32 + 1).to_le_bytes());
         assert_eq!(
             Packet::decode(&big),
@@ -603,7 +518,7 @@ mod tests {
         );
 
         // Truncated payload
-        let mut trunc = vec![0x4E, 0x4F, 0x01, 0x01, 24, 0, 0, 0];
+        let mut trunc = vec![0x4E, 0x4F, 0x02, 0x01, 24, 0, 0, 0];
         trunc.extend_from_slice(&[0u8; 10]); // only 10 bytes instead of 24
         assert_eq!(
             Packet::decode(&trunc),
@@ -626,15 +541,10 @@ mod tests {
         extra.push(0xAD);
         assert_eq!(Packet::decode(&extra), Err(ProtocolError::TrailingBytes(2)));
 
-        // Invalid UTF-8 in stroke commit
-        let mut bad_utf8 = vec![0x4E, 0x4F, 0x01, 0x04];
-        let p_len = 30 + 2; // page_id_len = 2
-        bad_utf8.extend_from_slice(&(p_len as u32).to_le_bytes());
-        bad_utf8.extend_from_slice(&1u32.to_le_bytes()); // stroke_id
-        bad_utf8.extend_from_slice(&2u16.to_le_bytes()); // page_id_len
-        bad_utf8.extend_from_slice(&[0xFF, 0xFE]); // invalid UTF-8
-        bad_utf8.extend_from_slice(&0u64.to_le_bytes()); // stroke_key
-        bad_utf8.extend_from_slice(&[0u8; 16]); // bbox
+        // Invalid UTF-8 in a drawing
+        let mut bad_utf8 = vec![0x4E, 0x4F, 0x02, 0x07, 14, 0, 0, 0];
+        bad_utf8.extend_from_slice(&[0u8; 12]);
+        bad_utf8.extend_from_slice(&[0xFF, 0xFE]);
         assert!(matches!(
             Packet::decode(&bad_utf8),
             Err(ProtocolError::InvalidUtf8(_))

@@ -6,7 +6,7 @@ import { FillType, LatexBlock, NoteDocument, NotePage, Rect, Stroke, newId, Line
 import { markMoved, strokeHitTest } from '../ink/strokeRenderer';
 import { setColourPicker } from '../services/eyedropper';
 import { useNoteEditor } from '../state/useNoteEditor';
-import { CanvasPage, ToolSettings, paperHex, paperIsDark } from './CanvasPage';
+import { CanvasPage, ToolSettings, paperHex, paperIsDark, readsOnDark } from './CanvasPage';
 import { Toolbar } from './Toolbar';
 import { PencilPalette, PencilTip } from './PencilTools';
 
@@ -17,7 +17,8 @@ import { MirrorPopover } from './MirrorPopover';
 import { useDockPrefs } from './ToolDock';
 import { setCanvasBehind, useGlass } from '../services/nativeGlass';
 import { ZoomFigure } from './ZoomFigure';
-import { mirrorClean, mirrorStatus, mirrorWake } from '../services/rustCore';
+import { mirrorClean, mirrorInk, mirrorStatus, mirrorWake, type MirrorStatus } from '../services/rustCore';
+import { NativeInk } from '../ink/nativeInk';
 import { selectionSvg } from '../services/svgExport';
 import { TextFormatBar } from './TextFormatBar';
 import { CommandPalette } from './CommandPalette';
@@ -272,8 +273,12 @@ export const Editor: React.FC<EditorProps> = ({ note, settings, setSettings, onS
   const [pencilAt, setPencilAt] = useState<{ x: number; y: number } | null>(null);
   const closePencil = useCallback(() => setPencilAt(null), []);
 
-  // White paper goes dark only when the user wants it and the interface is dark (PaperPicker's switch).
-  const adaptDarkPaper = settings.adaptDarkPaper && !!THEMES[settings.theme]?.dark;
+  // White paper goes dark only when the user wants it, the interface is dark (PaperPicker's switch)
+  // and the ink reads on it: decided as the note opens and at its first ink, not while writing.
+  const wantsDarkPaper = settings.adaptDarkPaper && !!THEMES[settings.theme]?.dark;
+  const written = doc.pages.some((p) => p.strokes.length > 0 || !!p.textBlocks?.length);
+  const blankPen = written ? '' : tools.penColor;
+  const adaptDarkPaper = useMemo(() => wantsDarkPaper && readsOnDark(docRef.current.pages, blankPen), [wantsDarkPaper, written, blankPen, doc.id]);
   const [isMirrorActive, setIsMirrorActive] = useState(false);
   const [mirrorOpen, setMirrorOpen] = useState(false);
   /** Bumped to open the toolbar's paper panel (the command palette's paper command). */
@@ -281,22 +286,14 @@ export const Editor: React.FC<EditorProps> = ({ note, settings, setSettings, onS
   useBack(mirrorOpen, () => setMirrorOpen(false));
 
   useEffect(() => {
+    // Asked once: afterwards only the cast popover starts or stops it (`castStatus`).
     let unmounted = false;
-    const checkMirror = async () => {
-      try {
-        const s = await mirrorStatus();
-        if (!unmounted) setIsMirrorActive(!!s.active);
-      } catch {
-        // ignore
-      }
-    };
-    checkMirror();
-    const interval = setInterval(checkMirror, 2000);
+    mirrorStatus().then((s) => !unmounted && setIsMirrorActive(!!s.active)).catch(() => undefined);
     return () => {
       unmounted = true;
-      clearInterval(interval);
     };
   }, []);
+  const castStatus = useCallback((s: MirrorStatus) => setIsMirrorActive(!!s.active), []);
   // The bars' glass: over the native canvas the canvas's, elsewhere CSS (services/nativeGlass.ts).
   const zoomPill = useRef<HTMLDivElement>(null);
   useGlass(zoomPill);
@@ -305,16 +302,18 @@ export const Editor: React.FC<EditorProps> = ({ note, settings, setSettings, onS
     setCanvasBehind(canvasBehind);
     return () => setCanvasBehind(false);
   }, [canvasBehind]);
-  // While casting the screen stays on (a locked device stops serving the PC), and coming back to the
-  // app from another one makes the cast reachable again.
+  // While casting the screen stays on (a locked device stops serving the PC), coming back to the app
+  // from another one makes the cast reachable again, and the ink being drawn goes to the PC too.
   useEffect(() => {
     if (!isMirrorActive) return;
     const awake = (on: boolean) => void keepAwake(on).catch(() => undefined);
     const back = () => document.visibilityState === 'visible' && mirrorWake();
     awake(true);
+    NativeInk.cast = mirrorInk;
     document.addEventListener('visibilitychange', back);
     return () => {
       awake(false);
+      NativeInk.cast = null;
       document.removeEventListener('visibilitychange', back);
     };
   }, [isMirrorActive]);
@@ -1460,10 +1459,10 @@ export const Editor: React.FC<EditorProps> = ({ note, settings, setSettings, onS
           data-cutout-clear
           data-no-pan
           data-viewport-hole
-          className="fixed z-50 top-[calc(0.75rem+var(--sa-top))] right-[calc(0.75rem+var(--sa-right))] flex items-center gap-1.5 min-h-[36px] rounded-full bg-black/55 text-white text-xs font-semibold px-3 backdrop-blur active:scale-95 transition pop-enter"
-          title="Exit Zen Mode (Tab)"
+          className="fixed z-50 top-[calc(0.75rem+var(--sa-top))] right-[calc(0.75rem+var(--sa-right))] flex items-center gap-1.5 min-h-[36px] rounded-full bg-black/55 text-white text-[13px] font-semibold px-3.5 active:scale-95 transition pop-enter"
+          title="Exit zen mode (Tab)"
         >
-          <EyeOff className="w-4 h-4" strokeWidth={1.75} /> Exit Zen
+          <EyeOff className="w-4 h-4" strokeWidth={1.75} /> Exit zen mode
         </button>
       )}
       <PencilTip tools={tools} />
@@ -1506,6 +1505,7 @@ export const Editor: React.FC<EditorProps> = ({ note, settings, setSettings, onS
           onDock={setDock}
           onOpenMirror={() => setMirrorOpen(true)}
           isMirrorActive={isMirrorActive}
+          onCastStatus={castStatus}
           openPaperSignal={paperSignal}
           cleanPresentation={cleanPresentation}
           onToggleCleanPresentation={setCleanPresentation}
@@ -1662,7 +1662,7 @@ export const Editor: React.FC<EditorProps> = ({ note, settings, setSettings, onS
           <div className="bg-white dark:bg-ui-panel px-6 py-5 rounded-3xl shadow-2xl flex flex-col items-center text-gray-900 dark:text-gray-100 max-w-xs text-center">
             <Loader2 className="w-7 h-7 text-blue-600 animate-spin mb-2" />
             <div className="font-bold text-sm">{busy.label}</div>
-            {busy.detail && <div className="text-xs text-gray-400 mt-1">{busy.detail}</div>}
+            {busy.detail && <div className="text-xs text-gray-500 dark:text-gray-400 mt-1">{busy.detail}</div>}
             <button
               className="mt-3 text-xs text-blue-600"
               onClick={cancelConversion}
@@ -1805,9 +1805,9 @@ export const Editor: React.FC<EditorProps> = ({ note, settings, setSettings, onS
           data-no-pan
           data-viewport-hole
         >
-          <div data-ui-panel className="glass-pill rounded-3xl p-4 shadow-2xl w-80 max-w-[calc(100vw-24px)] max-h-[calc(100dvh-6rem)] overflow-y-auto no-scrollbar overscroll-contain pop-enter">
+          <div data-ui-panel className="glass-panel rounded-3xl p-4 shadow-2xl w-80 max-w-[calc(100vw-24px)] max-h-[calc(100dvh-6rem)] overflow-y-auto no-scrollbar overscroll-contain pop-enter">
             <MirrorPopover
-              onClose={() => setMirrorOpen(false)}
+              onStatus={castStatus}
               cleanPresentation={cleanPresentation}
               onToggleCleanPresentation={setCleanPresentation}
             />

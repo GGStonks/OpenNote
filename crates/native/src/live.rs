@@ -125,11 +125,11 @@ impl Live {
     }
 
     /// The finished stroke's line as the page's `f` message carries it (strokeGeometry of the
-    /// stroke it saves, in view units: x, y, radius), for a pen of `pen_style` and stored `width`:
-    /// what the shell shows from the lift without waiting for the page (docs/native-editor.md S2).
-    pub fn finished(&self, pen_style: PenStyle, width: f64) -> Vec<[f64; 3]> {
+    /// stroke it saves, in view units: x, y, radius), for `tool` ("pen", "highlighter"), a pen of
+    /// `pen_style` and stored `width`: what the shell shows from the lift without waiting for the page (docs/native-editor.md S2).
+    pub fn finished(&self, tool: &str, pen_style: PenStyle, width: f64) -> Vec<[f64; 3]> {
         let s = Stroke {
-            tool: "pen".into(),
+            tool: tool.into(),
             width,
             opacity: 1.0,
             points: self.points.clone(),
@@ -146,6 +146,11 @@ impl Live {
                 [p.ox + q.x * p.k, p.oy + q.y * p.k, (w / 2.0) * p.k]
             })
             .collect()
+    }
+
+    /// The stroke's first point, page px.
+    pub fn first(&self) -> Option<[f64; 2]> {
+        self.points.first().map(|p| [p.x, p.y])
     }
 
     /// The line to draw, as a `u` message carries it: the settled points added since the last call

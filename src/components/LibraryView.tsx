@@ -1,7 +1,7 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
-  FileText, Plus, Search, MoreVertical, Trash2, Edit2, BookOpen, Settings as SettingsIcon,
+  FileText, Plus, Search, MoreHorizontal, Trash2, Edit2, BookOpen, Settings as SettingsIcon,
   Grid as GridIcon, List as ListIcon, Copy, FolderInput, Upload, Folder as FolderIcon, FolderPlus,
   ChevronRight, ChevronDown, Tag as TagIcon, SlidersHorizontal, Check, X, Hash,   Sparkles, Loader2, FolderDown, Share2, Download,
 } from 'lucide-react';
@@ -10,6 +10,8 @@ import { AppSettings } from '../settings';
 import { convertPdfBytesToLatex, PdfLatexProgress, PdfLatexResult } from '../services/pdfToLatex';
 import { HttpAbortError, ExportMode, exportFile, exportOffersBoth } from '../platform';
 import { NoteThumb } from './NoteThumb';
+import { CloseButton } from './CloseButton';
+import { Segmented } from './Segmented';
 import { OnScreen, useOnScreen } from './onScreen';
 import { Logo } from './Logo';
 import { printedSheets } from '../editor/sheets';
@@ -55,8 +57,8 @@ interface LibraryViewProps {
 /** What the "Move to…" sheet is moving. */
 type MoveTarget = { kind: 'note'; id: string } | { kind: 'folder'; id: string };
 
-const MENU = 'absolute bg-white dark:bg-ui-raised border border-gray-200 dark:border-gray-700 rounded-xl shadow-xl py-1 z-50 text-sm';
-const MENU_ITEM = 'w-full px-3 py-2 flex items-center gap-2 text-left hover:bg-gray-100 dark:hover:bg-ui-high text-gray-700 dark:text-gray-200';
+const MENU = 'absolute glass-panel rounded-[22px] p-1.5 z-50 text-[15px]';
+const MENU_ITEM = 'w-full min-h-[44px] px-3 py-2 flex items-center gap-3 rounded-2xl text-left hover:bg-black/5 active:bg-black/10 dark:hover:bg-white/10 text-gray-900 dark:text-gray-100';
 
 /** A date as it is said (Today, Yesterday, 22 Dec, 22 Dec 2025), always with the time. */
 const shortDate = (ms: number) => {
@@ -132,10 +134,9 @@ function useNarrow(): boolean {
 
 const TagChip: React.FC<{ tag: Tag; small?: boolean }> = ({ tag, small }) => (
   <span
-    className={`inline-flex items-center gap-1 rounded-full font-semibold truncate max-w-[9rem] ${small ? 'text-[10px] px-1.5 py-px' : 'text-xs px-2 py-0.5'}`}
-    style={{ backgroundColor: `${tag.color}22`, color: tag.color }}
+    className={`inline-flex items-center gap-1 rounded-full font-medium truncate max-w-[9rem] bg-[rgba(120,120,128,0.12)] dark:bg-[rgba(120,120,128,0.26)] text-gray-600 dark:text-gray-300 ${small ? 'text-xs px-2 py-0.5' : 'text-[13px] px-2.5 py-1'}`}
   >
-    <Hash className={small ? 'w-2.5 h-2.5' : 'w-3 h-3'} />
+    <Hash className="w-3 h-3 flex-shrink-0" style={{ color: tag.color }} />
     {tag.name}
   </span>
 );
@@ -335,7 +336,7 @@ export const LibraryView: React.FC<LibraryViewProps> = (p) => {
 
   const confirmDeleteNote = async (n: NoteDocument) => {
     setMenuNoteId(null);
-    if (await dialog.confirm(`Delete “${n.title}”? This cannot be undone.`, 'Delete Note', { destructive: true, confirmText: 'Delete' })) {
+    if (await dialog.confirm(`Delete “${n.title}”? This cannot be undone.`, 'Delete note', { destructive: true, confirmText: 'Delete' })) {
       p.onDeleteNote(n.id);
     }
   };
@@ -439,7 +440,7 @@ export const LibraryView: React.FC<LibraryViewProps> = (p) => {
           <button key={c} onClick={() => { p.onUpdateFolder(f.id, { color: c }); setMenuFolderId(null); }} className={`w-5 h-5 rounded-full ${f.color === c ? 'ring-2 ring-offset-1 ring-blue-500 dark:ring-offset-ui-raised' : ''}`} style={{ backgroundColor: c }} title="Folder colour" />
         ))}
       </div>
-      <button className={`${MENU_ITEM} !text-red-600`} onClick={() => confirmDeleteFolder(f)}><Trash2 className="w-4 h-4" /> Delete folder</button>
+      <button className={`${MENU_ITEM} !text-red-600 dark:!text-red-400`} onClick={() => confirmDeleteFolder(f)}><Trash2 className="w-4 h-4" /> Delete folder</button>
     </OnScreen>
   );
 
@@ -452,7 +453,7 @@ export const LibraryView: React.FC<LibraryViewProps> = (p) => {
         <div
           {...dragProps('folder', f.id)}
           {...dropProps(f.id)}
-          className={`group relative flex items-center rounded-xl pr-1 min-h-[40px] ${active ? 'bg-blue-600/10 dark:bg-blue-400/15' : 'hover:bg-black/5 dark:hover:bg-white/5'} ${dropFolder === f.id ? 'ring-2 ring-blue-500' : ''}`}
+          className={`group relative flex items-center rounded-2xl pr-1 min-h-[44px] ${active ? 'bg-[rgba(120,120,128,0.14)] dark:bg-[rgba(120,120,128,0.30)]' : 'hover:bg-black/5 dark:hover:bg-white/5'} ${dropFolder === f.id ? 'ring-2 ring-blue-500' : ''}`}
           style={{ paddingLeft: 4 + depth * 14 }}
         >
           <button
@@ -468,7 +469,7 @@ export const LibraryView: React.FC<LibraryViewProps> = (p) => {
               {nameInput(commitRenameFolder, () => setRenamingFolderId(null), 'Folder name')}
             </div>
           ) : (
-            <button onClick={() => selectFolder(f.id)} className={`flex-1 flex items-center gap-2 py-2 text-[15px] min-w-0 text-left ${active ? 'text-blue-700 dark:text-blue-300 font-semibold' : 'text-gray-800 dark:text-gray-200'}`}>
+            <button onClick={() => selectFolder(f.id)} className={`flex-1 flex items-center gap-2 py-2 text-[15px] min-w-0 text-left ${active ? 'text-gray-900 dark:text-white font-semibold' : 'text-gray-900 dark:text-gray-100'}`}>
               <FolderIcon className="w-4 h-4 flex-shrink-0" style={{ color: f.color ?? FOLDER_COLORS[0] }} fill={f.color ?? FOLDER_COLORS[0]} fillOpacity={0.18} />
               <span className="truncate flex-1">{f.name}</span>
               <span className="text-[13px] font-normal text-gray-500 dark:text-gray-400 tabular-nums">{folderCounts.get(f.id) || ''}</span>
@@ -479,7 +480,7 @@ export const LibraryView: React.FC<LibraryViewProps> = (p) => {
             className={`p-2 text-gray-500 hover:text-gray-800 dark:text-gray-400 dark:hover:text-gray-200 rounded-lg ${menuFolderId === f.id ? '' : 'opacity-60 group-hover:opacity-100'}`}
             title="Folder options"
           >
-            <MoreVertical className="w-3.5 h-3.5" />
+            <MoreHorizontal className="w-3.5 h-3.5" />
           </button>
           {menuFolderId === f.id && <FolderMenu f={f} />}
         </div>
@@ -507,20 +508,21 @@ export const LibraryView: React.FC<LibraryViewProps> = (p) => {
   const sectionHead = 'flex items-center justify-between pl-3 pr-1 mt-6 mb-1 text-[13px] font-semibold text-gray-500 dark:text-gray-400';
 
   const sidebar = (
-    <aside data-cutout-clear className="w-[calc(18rem+var(--sa-left))] pl-[var(--sa-left)] h-full bg-ui-side border-r border-black/[0.06] dark:border-white/[0.06] flex flex-col" onClick={closeMenus}>
+    <aside data-cutout-clear className="w-[calc(18.5rem+var(--sa-left))] pl-[calc(0.5rem+var(--sa-left))] py-2 pr-2 h-full" onClick={closeMenus}>
+      <div className="side-panel h-full rounded-[26px] overflow-hidden flex flex-col">
       {/* Room for the brand row (logo · name · version), which sits above the sidebar. */}
       <div className="flex-shrink-0 h-14 mt-[var(--sa-top)]" />
       <div className="px-3 flex-shrink-0">
         <div className="relative">
           <Search className="w-4 h-4 text-gray-500 dark:text-gray-400 absolute left-3 top-3" />
-          <input value={searchQuery} onChange={(e) => setSearchQuery(e.target.value)} placeholder="Search titles, text, LaTeX…" className="w-full bg-black/[0.05] dark:bg-white/[0.07] rounded-xl pl-9 pr-3 h-10 text-[15px] text-gray-900 dark:text-gray-100 placeholder:text-gray-500 dark:placeholder:text-gray-400 focus:outline-none focus:ring-2 focus:ring-blue-500 select-text" />
+          <input value={searchQuery} onChange={(e) => setSearchQuery(e.target.value)} placeholder="Search titles, text, LaTeX…" className="w-full bg-[rgba(120,120,128,0.12)] dark:bg-[rgba(120,120,128,0.24)] rounded-full pl-9 pr-3 h-10 text-[15px] text-gray-900 dark:text-gray-100 placeholder:text-gray-500 dark:placeholder:text-gray-400 focus:outline-none focus:ring-2 focus:ring-blue-500 select-text" />
         </div>
         <button
           onClick={() => selectFolder(null)}
           {...dropProps(null)}
-          className={`w-full flex items-center justify-between px-3 py-2 rounded-xl min-h-[40px] text-[15px] mt-3 ${current === null ? 'bg-blue-600/10 dark:bg-blue-400/15 text-blue-700 dark:text-blue-300 font-semibold' : 'text-gray-800 dark:text-gray-200 hover:bg-black/5 dark:hover:bg-white/5'} ${dropFolder === 'root' ? 'ring-2 ring-blue-500' : ''}`}
+          className={`w-full flex items-center justify-between px-3 py-2 rounded-2xl min-h-[44px] text-[15px] mt-3 text-gray-900 dark:text-gray-100 ${current === null ? 'bg-[rgba(120,120,128,0.14)] dark:bg-[rgba(120,120,128,0.30)] font-semibold' : ' hover:bg-black/5 dark:hover:bg-white/5'} ${dropFolder === 'root' ? 'ring-2 ring-blue-500' : ''}`}
         >
-          <span className="flex items-center gap-2.5"><BookOpen className="w-4 h-4" /> All notes</span>
+          <span className="flex items-center gap-2.5"><BookOpen className="w-[18px] h-[18px] text-blue-600 dark:text-blue-400" /> All notes</span>
           <span className="text-[13px] font-normal tabular-nums opacity-80">{notes.length}</span>
         </button>
       </div>
@@ -539,7 +541,7 @@ export const LibraryView: React.FC<LibraryViewProps> = (p) => {
             </div>
           )}
           {!folders.length && creatingIn !== 'root' && (
-            <button onClick={(e) => { e.stopPropagation(); startCreateFolder(null); }} className="w-full text-left px-3 py-2 text-xs text-gray-400 hover:text-blue-600">+ Create a folder</button>
+            <button onClick={(e) => { e.stopPropagation(); startCreateFolder(null); }} className="w-full text-left px-3 py-2 text-xs text-gray-500 dark:text-gray-400 hover:text-blue-600">+ Create a folder</button>
           )}
         </div>
 
@@ -551,7 +553,7 @@ export const LibraryView: React.FC<LibraryViewProps> = (p) => {
           {tags.map((t) => {
             const inFilter = prefs.tagMode === 'whitelist' ? prefs.whitelist.includes(t.id) : prefs.tagMode === 'blacklist' ? prefs.blacklist.includes(t.id) : false;
             return (
-              <div key={t.id} className={`group relative flex items-center rounded-xl pr-1 min-h-[40px] ${inFilter ? 'bg-blue-600/10 dark:bg-blue-400/15' : 'hover:bg-black/5 dark:hover:bg-white/5'}`}>
+              <div key={t.id} className={`group relative flex items-center rounded-2xl pr-1 min-h-[44px] ${inFilter ? 'bg-[rgba(120,120,128,0.14)] dark:bg-[rgba(120,120,128,0.30)]' : 'hover:bg-black/5 dark:hover:bg-white/5'}`}>
                 {renamingTagId === t.id ? (
                   <div className="flex-1 flex items-center gap-2 px-3 py-1 min-w-0">
                     <Hash className="w-4 h-4 flex-shrink-0" style={{ color: t.color }} />
@@ -566,7 +568,7 @@ export const LibraryView: React.FC<LibraryViewProps> = (p) => {
                   </button>
                 )}
                 <button onClick={(e) => { e.stopPropagation(); closeMenus(); setMenuTagId(menuTagId === t.id ? null : t.id); }} className={`p-2 text-gray-500 hover:text-gray-800 dark:text-gray-400 dark:hover:text-gray-200 rounded-lg ${menuTagId === t.id ? '' : 'opacity-60 group-hover:opacity-100'}`} title="Tag options">
-                  <MoreVertical className="w-3.5 h-3.5" />
+                  <MoreHorizontal className="w-3.5 h-3.5" />
                 </button>
                 {menuTagId === t.id && (
                   <OnScreen className={`${MENU} right-1 top-8 w-44`} onClick={(e) => e.stopPropagation()}>
@@ -576,7 +578,7 @@ export const LibraryView: React.FC<LibraryViewProps> = (p) => {
                         <button key={c} onClick={() => { p.onUpdateTag(t.id, { color: c }); setMenuTagId(null); }} className={`w-5 h-5 rounded-full ${t.color === c ? 'ring-2 ring-offset-1 ring-blue-500 dark:ring-offset-ui-raised' : ''}`} style={{ backgroundColor: c }} title="Tag colour" />
                       ))}
                     </div>
-                    <button className={`${MENU_ITEM} !text-red-600`} onClick={async () => {
+                    <button className={`${MENU_ITEM} !text-red-600 dark:!text-red-400`} onClick={async () => {
                       setMenuTagId(null);
                       if (await dialog.confirm(`Delete tag “${t.name}”? It is removed from ${tagCounts.get(t.id) ?? 0} note(s).`, 'Delete Tag', { destructive: true, confirmText: 'Delete' })) {
                         p.onDeleteTag(t.id);
@@ -594,9 +596,10 @@ export const LibraryView: React.FC<LibraryViewProps> = (p) => {
             </div>
           )}
           {!tags.length && !creatingTag && (
-            <button onClick={(e) => { e.stopPropagation(); setNameDraft(''); setCreatingTag(true); }} className="w-full text-left px-3 py-2 text-xs text-gray-400 hover:text-blue-600">+ Create a tag</button>
+            <button onClick={(e) => { e.stopPropagation(); setNameDraft(''); setCreatingTag(true); }} className="w-full text-left px-3 py-2 text-xs text-gray-500 dark:text-gray-400 hover:text-blue-600">+ Create a tag</button>
           )}
         </div>
+      </div>
       </div>
     </aside>
   );
@@ -609,7 +612,7 @@ export const LibraryView: React.FC<LibraryViewProps> = (p) => {
       <button onClick={() => { setMoveTarget({ kind: 'note', id: note.id }); setMenuNoteId(null); }} className={MENU_ITEM}><FolderInput className="w-4 h-4" /> Move to…</button>
       <button onClick={() => { setTagNoteId(note.id); setMenuNoteId(null); }} className={MENU_ITEM}><TagIcon className="w-4 h-4" /> Tags…</button>
       <button onClick={() => { p.onDuplicateNote(note.id); setMenuNoteId(null); }} className={MENU_ITEM}><Copy className="w-4 h-4" /> Duplicate</button>
-      <button onClick={() => confirmDeleteNote(note)} className={`${MENU_ITEM} !text-red-600`}><Trash2 className="w-4 h-4" /> Delete</button>
+      <button onClick={() => confirmDeleteNote(note)} className={`${MENU_ITEM} !text-red-600 dark:!text-red-400`}><Trash2 className="w-4 h-4" /> Delete</button>
     </AnchoredMenu>
   );
 
@@ -641,7 +644,7 @@ export const LibraryView: React.FC<LibraryViewProps> = (p) => {
         className="p-2 text-gray-500 hover:text-gray-800 dark:text-gray-400 dark:hover:text-gray-200 rounded-lg"
         aria-label={`Options of ${note.title}`}
       >
-        <MoreVertical className="w-4 h-4" />
+        <MoreHorizontal className="w-4 h-4" />
       </button>
       {menuNoteId === note.id && <NoteMenu note={note} anchor={menuAnchors.current.get(note.id) ?? null} />}
     </div>
@@ -705,15 +708,15 @@ export const LibraryView: React.FC<LibraryViewProps> = (p) => {
         <div className="flex items-center gap-3">
           <button
             onClick={p.onCreateNote}
-            className="flex items-center gap-2 px-4 py-2.5 rounded-2xl bg-blue-600 text-white font-semibold text-sm shadow-md shadow-blue-600/25 hover:bg-blue-700 active:scale-95 transition"
+            className="flex items-center gap-2 px-5 h-11 rounded-full bg-blue-600 text-white font-semibold text-[15px] hover:bg-blue-700 active:scale-95 transition"
           >
-            <Plus className="w-4 h-4" strokeWidth={2} /> New Note
+            <Plus className="w-4 h-4" strokeWidth={2} /> New note
           </button>
           <button
             onClick={() => importRef.current?.click()}
-            className="flex items-center gap-2 px-4 py-2.5 rounded-2xl border border-gray-200 dark:border-white/10 hover:bg-black/5 dark:hover:bg-white/10 text-gray-700 dark:text-gray-200 font-semibold text-sm active:scale-95 transition"
+            className="flex items-center gap-2 px-5 h-11 rounded-full desk-button text-gray-900 dark:text-gray-100 font-semibold text-[15px] active:scale-95 transition"
           >
-            <Upload className="w-4 h-4" strokeWidth={1.75} /> Import PDF / File
+            <Upload className="w-4 h-4" strokeWidth={1.75} /> Import a file
           </button>
         </div>
       </div>
@@ -747,7 +750,7 @@ export const LibraryView: React.FC<LibraryViewProps> = (p) => {
                 <div key={note.id} {...dragProps('note', note.id)} onClick={() => p.onOpenNote(note.id)} className="group relative min-w-0 cursor-pointer flex flex-col">
                   {/* The note's first page itself, standing on the title's line whatever its shape. */}
                   <div className="aspect-[17/22] w-full flex items-end">
-                    <div className="note-sheet w-full rounded-[5px] overflow-hidden">
+                    <div className="note-sheet w-full rounded-lg overflow-hidden">
                       <NoteThumb note={note} />
                     </div>
                   </div>
@@ -777,7 +780,7 @@ export const LibraryView: React.FC<LibraryViewProps> = (p) => {
             })}
           </div>
         ) : (
-          <div className="rounded-2xl bg-ui-panel overflow-hidden divide-y divide-black/[0.06] dark:divide-white/[0.06]">
+          <div className="rounded-[26px] bg-ui-panel overflow-hidden divide-y divide-black/[0.06] dark:divide-white/[0.06]">
             {visibleNotes.map((note) => {
               const folder = !current ? folderOfNote(note) : undefined;
               const nt = noteTags(note);
@@ -813,18 +816,18 @@ export const LibraryView: React.FC<LibraryViewProps> = (p) => {
   };
 
   const filterMenu = (
-    <OnScreen className={`${MENU} right-0 top-11 w-[19rem] max-w-[calc(100vw-1.5rem)] py-2 max-h-[calc(100dvh-7rem)] overflow-y-auto`} onClick={(e) => e.stopPropagation()}>
+    <OnScreen className={`${MENU} right-0 top-11 w-[21rem] max-w-[calc(100vw-1.5rem)] !p-2.5 max-h-[calc(100dvh-7rem)] overflow-y-auto`} onClick={(e) => e.stopPropagation()}>
       <div className="px-3 pb-1 text-[13px] font-semibold text-gray-500 dark:text-gray-400">Sort by</div>
-      {['Last modified', 'Created', 'Title'].map((group) => (
+      {['Modified', 'Created', 'Title'].map((group) => (
         <div key={group} className="px-3 py-1 flex items-center gap-2">
-          <span className="text-xs text-gray-500 dark:text-gray-400 w-24 flex-shrink-0">{group}</span>
-          <div className="flex-1 flex bg-gray-100 dark:bg-ui-high rounded-lg p-0.5">
-            {SORT_OPTIONS.filter((o) => o.group === group).map((o) => (
-              <button key={o.id} onClick={() => setPrefs({ sort: o.id })} className={`flex-1 px-1.5 py-1 rounded-md text-[11px] font-semibold whitespace-nowrap ${prefs.sort === o.id ? 'bg-white dark:bg-ui-raised text-blue-600 dark:text-blue-400 shadow-sm' : 'text-gray-500 dark:text-gray-400'}`}>
-                {o.label}
-              </button>
-            ))}
-          </div>
+          <span className="text-[13px] text-gray-900 dark:text-gray-100 w-20 flex-shrink-0">{group}</span>
+          <Segmented
+            className="flex-1"
+            label={group}
+            value={SORT_OPTIONS.some((o) => o.group === group && o.id === prefs.sort) ? prefs.sort : null}
+            options={SORT_OPTIONS.filter((o) => o.group === group).map((o) => [o.id, o.label] as const)}
+            onChange={(sort) => setPrefs({ sort })}
+          />
         </div>
       ))}
 
@@ -833,14 +836,13 @@ export const LibraryView: React.FC<LibraryViewProps> = (p) => {
         {filterOn && <button onClick={() => setPrefs({ tagMode: 'off' })} className="normal-case tracking-normal font-semibold text-blue-600 dark:text-blue-400">Turn off</button>}
       </div>
       <div className="px-3 py-1">
-        <div className="flex bg-gray-100 dark:bg-ui-high rounded-lg p-0.5">
-          {([['off', 'Off'], ['whitelist', 'Only with'], ['blacklist', 'Hide with']] as [TagMode, string][]).map(([m, l]) => (
-            <button key={m} onClick={() => setPrefs({ tagMode: m })} className={`flex-1 px-2 py-1 rounded-md text-xs font-semibold ${prefs.tagMode === m ? 'bg-white dark:bg-ui-raised text-blue-600 dark:text-blue-400 shadow-sm' : 'text-gray-500 dark:text-gray-400'}`}>
-              {l}
-            </button>
-          ))}
-        </div>
-        <p className="text-[11px] text-gray-400 mt-1.5">
+        <Segmented
+          label="Filter by tag"
+          value={prefs.tagMode}
+          options={[['off', 'Off'], ['whitelist', 'Only with'], ['blacklist', 'Hide with']] as const}
+          onChange={(tagMode: TagMode) => setPrefs({ tagMode })}
+        />
+        <p className="text-[11px] text-gray-500 dark:text-gray-400 mt-1.5">
           {prefs.tagMode === 'off' && 'Every note in this view is shown.'}
           {prefs.tagMode === 'whitelist' && 'Whitelist: only notes with the selected tags are shown.'}
           {prefs.tagMode === 'blacklist' && 'Blacklist: notes with any selected tag are hidden.'}
@@ -848,7 +850,7 @@ export const LibraryView: React.FC<LibraryViewProps> = (p) => {
       </div>
       {prefs.tagMode !== 'off' && (
         <div className="px-1.5 pt-1">
-          {tags.length === 0 && <p className="px-1.5 py-2 text-xs text-gray-400">No tags yet. Create them in the sidebar or from a note's ⋯ menu.</p>}
+          {tags.length === 0 && <p className="px-1.5 py-2 text-xs text-gray-500 dark:text-gray-400">No tags yet. Create them in the sidebar or from a note's ⋯ menu.</p>}
           {tags.map((t) => {
             const on = modeList.includes(t.id);
             return (
@@ -858,20 +860,20 @@ export const LibraryView: React.FC<LibraryViewProps> = (p) => {
                 </span>
                 <Hash className="w-3.5 h-3.5" style={{ color: t.color }} />
                 <span className="flex-1 text-left truncate">{t.name}</span>
-                <span className="text-xs text-gray-400">{tagCounts.get(t.id) ?? 0}</span>
+                <span className="text-xs text-gray-500 dark:text-gray-400">{tagCounts.get(t.id) ?? 0}</span>
               </button>
             );
           })}
           {prefs.tagMode === 'whitelist' && modeList.filter((t) => tagIds.has(t)).length > 1 && (
             <div className="flex items-center gap-2 px-1.5 pt-2 text-xs text-gray-500 dark:text-gray-400">
               <span>Notes need</span>
-              <div className="flex bg-gray-100 dark:bg-ui-high rounded-lg p-0.5">
-                {[false, true].map((all) => (
-                  <button key={String(all)} onClick={() => setPrefs({ matchAll: all })} className={`px-2 py-0.5 rounded-md font-semibold ${prefs.matchAll === all ? 'bg-white dark:bg-ui-raised text-blue-600 dark:text-blue-400 shadow-sm' : ''}`}>
-                    {all ? 'all tags' : 'any tag'}
-                  </button>
-                ))}
-              </div>
+              <Segmented
+                className="flex-1"
+                label="Notes need"
+                value={prefs.matchAll ? 'all' : 'any'}
+                options={[['any', 'any tag'], ['all', 'all tags']] as const}
+                onChange={(v) => setPrefs({ matchAll: v === 'all' })}
+              />
             </div>
           )}
         </div>
@@ -921,7 +923,7 @@ export const LibraryView: React.FC<LibraryViewProps> = (p) => {
   const [newTagName, setNewTagName] = useState('');
   const tagSheet = tagNote && (
     <Sheet title={`Tags of “${tagNote.title}”`} onClose={() => { setTagNoteId(null); setNewTagName(''); }}>
-      {tags.length === 0 && <p className="px-3 py-2 text-xs text-gray-400">No tags yet: create one below.</p>}
+      {tags.length === 0 && <p className="px-3 py-2 text-xs text-gray-500 dark:text-gray-400">No tags yet: create one below.</p>}
       {tags.map((t) => {
         const own = tagNote.tagIds ?? [];
         const on = own.includes(t.id);
@@ -960,7 +962,7 @@ export const LibraryView: React.FC<LibraryViewProps> = (p) => {
     <div className="relative h-full flex bg-ui-app text-gray-900 dark:text-gray-100 select-none overflow-hidden" onClick={closeMenus}>
       {/* Brand row: the logo toggles the sidebar and stays visible when the sidebar is closed. */}
       {/* The logo is centred in a header-high square (3.5rem) at the left edge, open or closed. */}
-      <div data-cutout-clear className={`absolute left-[var(--sa-left)] top-0 z-50 flex items-center pt-[var(--sa-top)] h-[calc(3.5rem+var(--sa-top))] ${sidebarShown ? 'w-72' : ''}`}>
+      <div data-cutout-clear className={`absolute left-[var(--sa-left)] top-0 z-50 flex items-center pt-[var(--sa-top)] h-[calc(3.5rem+var(--sa-top))] transition-transform duration-200 ease-out ${sidebarShown ? 'w-72 translate-x-2 translate-y-1.5' : ''}`}>
         <div className="w-14 h-14 flex-shrink-0 flex items-center justify-center">
           <button
             onClick={(e) => { e.stopPropagation(); setPrefs({ sidebarCollapsed: !collapsed }); }}
@@ -980,19 +982,19 @@ export const LibraryView: React.FC<LibraryViewProps> = (p) => {
       {narrow ? (
         sidebarShown && (
           <div className="fixed inset-0 z-40 flex" onClick={() => setPrefs({ sidebarCollapsed: true })}>
-            <div onClick={(e) => e.stopPropagation()} className="shadow-2xl h-full">{sidebar}</div>
+            <div onClick={(e) => e.stopPropagation()} className="h-full">{sidebar}</div>
             <div className="flex-1 bg-black/30" />
           </div>
         )
       ) : (
-        <div className={`flex-shrink-0 h-full overflow-hidden transition-[width] duration-200 ease-out ${sidebarShown ? 'w-[calc(18rem+var(--sa-left))]' : 'w-0'}`}>{sidebar}</div>
+        <div className={`flex-shrink-0 h-full overflow-hidden transition-[width] duration-200 ease-out ${sidebarShown ? 'w-[calc(18.5rem+var(--sa-left))]' : 'w-0'}`}>{sidebar}</div>
       )}
 
       <main className="flex-1 min-w-0 flex flex-col overflow-hidden bg-ui-app">
-        <header data-cutout-clear data-cutout-bar className={`flex items-center justify-between gap-2 pr-[calc(0.75rem+var(--sa-right))] sm:pr-[calc(1.5rem+var(--sa-right))] flex-shrink-0 pt-[var(--sa-top)] h-[calc(3.5rem+var(--sa-top))] ${!sidebarShown || narrow ? 'pl-[calc(3.75rem+var(--sa-left))]' : 'pl-4 sm:pl-6'}`}>
+        <header data-cutout-clear data-cutout-bar className={`flex items-center justify-between gap-2 pr-[calc(0.75rem+var(--sa-right))] sm:pr-[calc(1.5rem+var(--sa-right))] flex-shrink-0 pt-[var(--sa-top)] h-[calc(3.5rem+var(--sa-top))] ${!sidebarShown || narrow ? 'pl-[calc(3.75rem+var(--sa-left))]' : 'pl-4'}`}>
           <div className="flex items-center gap-2 min-w-0">
             {path.length > 1 && (
-              <div className="hidden sm:flex items-center gap-1 text-sm text-gray-400 min-w-0">
+              <div className="hidden sm:flex items-center gap-1 text-sm text-gray-500 dark:text-gray-400 min-w-0">
                 {path.slice(0, -1).map((f) => (
                   <React.Fragment key={f.id}>
                     <button onClick={() => p.onSelectFolder(f.id)} className="hover:text-blue-600 truncate max-w-[8rem]">{f.name}</button>
@@ -1001,8 +1003,8 @@ export const LibraryView: React.FC<LibraryViewProps> = (p) => {
                 ))}
               </div>
             )}
-            <h1 className="text-xl sm:text-2xl font-bold tracking-tight truncate">{viewTitle}</h1>
-            <span data-cutout-item className="text-[15px] text-gray-500 dark:text-gray-400 tabular-nums pt-0.5">{visibleNotes.length}</span>
+            <h1 className="text-[28px] sm:text-[34px] leading-tight font-bold tracking-[-0.02em] truncate">{viewTitle}</h1>
+            <span data-cutout-item className="text-[17px] text-gray-500 dark:text-gray-400 tabular-nums pt-1.5">{visibleNotes.length}</span>
           </div>
           <div className="flex items-center gap-2">
             {/* Search (the sidebar has its own: shown here only while the sidebar is hidden) */}
@@ -1013,31 +1015,34 @@ export const LibraryView: React.FC<LibraryViewProps> = (p) => {
                 onChange={(e) => setSearchQuery(e.target.value)}
                 placeholder="Search notes..."
                 aria-label="Search notes"
-                className="w-full pl-8 pr-3 h-9 rounded-xl bg-gray-100 dark:bg-ui-raised border border-gray-200/50 dark:border-white/5 text-xs text-gray-900 dark:text-gray-100 placeholder:text-gray-400 focus:outline-none focus:ring-2 focus:ring-blue-500/40 select-text"
+                className="w-full pl-9 pr-3 h-11 rounded-full desk-button text-[15px] text-gray-900 dark:text-gray-100 placeholder:text-gray-400 focus:outline-none focus:ring-2 focus:ring-blue-500/40 select-text"
               />
             </div>}
-            <div className="hidden sm:flex items-center h-10 bg-black/[0.05] dark:bg-white/[0.07] p-1 rounded-xl">
-              <button onClick={() => setPrefs({ viewMode: 'grid' })} className={`w-9 h-8 flex items-center justify-center rounded-lg ${prefs.viewMode === 'grid' ? 'bg-white dark:bg-ui-high text-gray-900 dark:text-white shadow-sm' : 'text-gray-500 dark:text-gray-400'}`} title="Grid"><GridIcon className="w-4 h-4" /></button>
-              <button onClick={() => setPrefs({ viewMode: 'list' })} className={`w-9 h-8 flex items-center justify-center rounded-lg ${prefs.viewMode === 'list' ? 'bg-white dark:bg-ui-high text-gray-900 dark:text-white shadow-sm' : 'text-gray-500 dark:text-gray-400'}`} title="List"><ListIcon className="w-4 h-4" /></button>
-            </div>
+            <Segmented
+              className="hidden sm:flex w-[104px] h-11 !p-1"
+              label="View"
+              value={prefs.viewMode}
+              options={[['grid', <GridIcon className="w-[18px] h-[18px]" strokeWidth={1.75} />, 'Grid'], ['list', <ListIcon className="w-[18px] h-[18px]" strokeWidth={1.75} />, 'List']] as const}
+              onChange={(viewMode) => setPrefs({ viewMode })}
+            />
             <button
               onClick={() => pdfLatexRef.current?.click()}
-              className="flex items-center justify-center gap-1.5 min-w-[40px] px-3 h-10 rounded-xl text-[13px] font-semibold bg-black/[0.05] dark:bg-white/[0.07] text-gray-700 dark:text-gray-200 hover:bg-black/[0.08] dark:hover:bg-white/[0.11] transition"
+              className="flex items-center justify-center gap-1.5 min-w-[44px] px-3 sm:px-4 h-11 rounded-full text-[15px] font-medium desk-button text-gray-900 dark:text-gray-100"
               title="Convert a PDF file to LaTeX (.tex) using Qwen4"
               aria-label="PDF to LaTeX via Qwen4"
             >
-              <Sparkles className="w-3.5 h-3.5" />
+              <Sparkles className="w-[18px] h-[18px]" strokeWidth={1.75} />
               <span className="hidden sm:inline">PDF → LaTeX</span>
             </button>
             <div className="relative" onClick={(e) => e.stopPropagation()}>
               <button
                 onClick={() => { const open = !filterOpen; closeMenus(); setFilterOpen(open); }}
-                className={`relative flex items-center justify-center gap-1.5 min-w-[40px] px-3 h-10 rounded-xl text-[13px] font-semibold ${filterOpen || filterOn ? 'bg-blue-50 dark:bg-blue-900/30 text-blue-600 dark:text-blue-400' : 'bg-black/[0.05] dark:bg-white/[0.07] text-gray-700 dark:text-gray-200 hover:bg-black/[0.08] dark:hover:bg-white/[0.11] transition'}`}
+                className={`relative flex items-center justify-center gap-1.5 min-w-[44px] px-3 sm:px-4 h-11 rounded-full text-[15px] font-medium desk-button ${filterOn ? 'text-blue-600 dark:text-blue-400' : 'text-gray-900 dark:text-gray-100'}`}
                 title="Sort and filter"
                 aria-label="Sort and filter"
                 aria-expanded={filterOpen}
               >
-                <SlidersHorizontal className="w-3.5 h-3.5" />
+                <SlidersHorizontal className="w-[18px] h-[18px]" strokeWidth={1.75} />
                 <span className="hidden sm:inline">{filterOn ? (prefs.tagMode === 'whitelist' ? 'Only tagged' : 'Hiding tags') : 'Sort & filter'}</span>
                 {filterOn && <span className="absolute -top-1 -right-1 w-2.5 h-2.5 rounded-full bg-blue-600 ring-2 ring-white dark:ring-ui-panel" />}
               </button>
@@ -1055,7 +1060,7 @@ export const LibraryView: React.FC<LibraryViewProps> = (p) => {
       <button
         onClick={(e) => { e.stopPropagation(); p.onOpenSettings(); }}
         data-cutout-clear
-        className={`absolute z-50 left-[calc(0.75rem+var(--sa-left))] bottom-[calc(0.75rem+var(--sa-bottom))] flex items-center gap-2.5 h-11 rounded-xl text-[15px] text-gray-800 dark:text-gray-200 transition ${sidebarShown ? 'w-[16.5rem] px-3 bg-ui-side hover:bg-gray-200/70 dark:hover:bg-ui-raised' : 'w-11 justify-center bg-ui-panel border border-black/[0.06] dark:border-white/10 shadow-sm active:scale-95'}`}
+        className={`absolute z-50 flex items-center gap-2.5 h-11 text-[15px] text-gray-900 dark:text-gray-100 ${sidebarShown ? 'left-[calc(1.25rem+var(--sa-left))] bottom-[calc(1.25rem+var(--sa-bottom))] w-64 px-3 rounded-2xl bg-ui-panel hover:bg-gray-100 dark:hover:bg-ui-raised' : 'left-[calc(1.25rem+var(--sa-left))] bottom-[calc(1.625rem+var(--sa-bottom))] w-11 justify-center rounded-full desk-button'}`}
         title="Settings"
       >
         <SettingsIcon className={sidebarShown ? 'w-4 h-4' : 'w-5 h-5'} />
@@ -1078,14 +1083,14 @@ export const LibraryView: React.FC<LibraryViewProps> = (p) => {
               <Upload className="w-4 h-4" />
               <span className="flex-1">
                 Import file…
-                <span className="block text-[11px] text-gray-400 font-normal">PDF, Notability (.note, .ntb), .opennote, images, .txt / .md / .tex</span>
+                <span className="block text-[11px] text-gray-500 dark:text-gray-400 font-normal">PDF, Notability (.note, .ntb), .opennote, images, .txt / .md / .tex</span>
               </span>
             </button>
             <button className={MENU_ITEM} onClick={() => { setFabMenu(false); pdfLatexRef.current?.click(); }}>
               <Sparkles className="w-4 h-4 text-gray-500 dark:text-gray-400" />
               <span className="flex-1">
                 PDF → LaTeX (Qwen4)…
-                <span className="block text-[11px] text-gray-400 font-normal">Convert a whole PDF into one .tex document</span>
+                <span className="block text-[11px] text-gray-500 dark:text-gray-400 font-normal">Convert a whole PDF into one .tex document</span>
               </span>
             </button>
             <button className={MENU_ITEM} onClick={() => { setFabMenu(false); startCreateFolder(current); if (collapsed) setPrefs({ sidebarCollapsed: false }); }}>
@@ -1099,11 +1104,11 @@ export const LibraryView: React.FC<LibraryViewProps> = (p) => {
           onPointerLeave={fabCancel}
           onPointerCancel={fabCancel}
           onContextMenu={(e) => { e.preventDefault(); fabCancel(); setFabMenu(true); }}
-          className={`w-14 h-14 rounded-full bg-blue-600 hover:bg-blue-700 text-white shadow-lg shadow-black/20 flex items-center justify-center active:scale-95 transition ${fabMenu ? 'rotate-45' : ''}`}
+          className={`w-14 h-14 rounded-full bg-blue-600 hover:bg-blue-700 text-white shadow-[0_6px_20px_rgba(0,0,0,0.18)] flex items-center justify-center active:scale-95 transition ${fabMenu ? 'rotate-45' : ''}`}
           title="New note (hold to import a file)"
           aria-label="New note"
         >
-          <Plus className="w-7 h-7" strokeWidth={2.4} />
+          <Plus className="w-7 h-7" strokeWidth={2} />
         </button>
         {/*
           Every file can be picked (no accept list): Android lets only the listed MIME types be
@@ -1235,10 +1240,10 @@ export const LibraryView: React.FC<LibraryViewProps> = (p) => {
 
       {/* Translucent full-window dropzone overlay */}
       {isDraggingFiles && (
-        <div className="fixed inset-0 z-[200] bg-blue-600/15 backdrop-blur-md border-4 border-dashed border-blue-500/70 rounded-3xl m-4 flex flex-col items-center justify-center pointer-events-none pop-enter select-none">
+        <div className="fixed inset-0 z-[200] bg-ui-app/90 border-4 border-dashed border-blue-500/70 rounded-[34px] m-4 flex flex-col items-center justify-center pointer-events-none pop-enter select-none">
           <Upload className="w-16 h-16 text-blue-600 mb-3" strokeWidth={1.75} />
-          <h3 className="text-xl font-bold text-gray-900 dark:text-gray-100">Drop PDF, .note, .docx, or Image to import</h3>
-          <p className="text-sm text-gray-500 dark:text-gray-400 mt-1">Automatic conversion and instant new note creation</p>
+          <h3 className="text-[22px] font-semibold text-gray-900 dark:text-gray-100">Drop to import</h3>
+          <p className="text-sm text-gray-500 dark:text-gray-400 mt-1">PDFs, Word documents, Notability notes and pictures become notes</p>
         </div>
       )}
     </div>
@@ -1249,13 +1254,13 @@ export const LibraryView: React.FC<LibraryViewProps> = (p) => {
 const Sheet: React.FC<{ title: string; onClose: () => void; children: React.ReactNode }> = ({ title, onClose, children }) => {
   useBack(true, onClose);
   return (
-    <div className="fixed inset-0 z-[60] bg-black/40 backdrop-blur-sm flex items-end sm:items-center justify-center sm:p-4" onClick={(e) => { e.stopPropagation(); onClose(); }}>
-      <div className="bg-white dark:bg-ui-panel w-full sm:max-w-sm rounded-t-3xl sm:rounded-3xl shadow-2xl border border-gray-200 dark:border-gray-800 max-h-[calc(100dvh-16px)] flex flex-col pb-[var(--sa-bottom)]" onClick={(e) => e.stopPropagation()}>
-        <div className="px-4 py-3 border-b border-gray-100 dark:border-gray-800 flex items-center justify-between gap-2">
-          <h3 className="font-bold text-sm truncate">{title}</h3>
-          <button onClick={onClose} className="p-1 text-gray-400 hover:text-gray-600 rounded-full"><X className="w-5 h-5" /></button>
+    <div className="fixed inset-0 z-[60] bg-black/40 flex items-end sm:items-center justify-center sm:p-4" onClick={(e) => { e.stopPropagation(); onClose(); }}>
+      <div className="bg-white dark:bg-ui-panel w-full sm:max-w-sm rounded-t-[34px] sm:rounded-[34px] shadow-2xl dark:ring-1 dark:ring-white/10 max-h-[calc(100dvh-16px)] flex flex-col pb-[var(--sa-bottom)]" onClick={(e) => e.stopPropagation()}>
+        <div className="px-5 pt-4 pb-2 flex items-center justify-between gap-2">
+          <h3 className="font-semibold text-[17px] truncate">{title}</h3>
+          <CloseButton onClick={onClose} />
         </div>
-        <div className="p-2 overflow-y-auto">{children}</div>
+        <div className="px-3 pb-4 overflow-y-auto">{children}</div>
       </div>
     </div>
   );

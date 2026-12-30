@@ -28,6 +28,9 @@
  *                                                 rh) and page size (w, h), nativePencil's clock
  *                                                 offset, the stroke's first sample's time, the
  *                                                 view transform, drawn width, variable width at all
+ *                                                 (2: a highlighter, which Rust has the canvas draw,
+ *                                                 crates/native highlight.rs: the shell gets no
+ *                                                 points; only with the library's `liveHighlighter`)
  *                                                 then, for a pen, its style and stored width: the
  *                                                 shell shows the finished line itself at the lift
  *                                                 (opennote_live_finished), before "f"; a "d" for
@@ -100,12 +103,15 @@ export interface InkStyle {
   color: string;
   width: number;
   variable: boolean;
+  /** Drawn see-through (a highlighter): in place of the colour's own alpha. */
+  alpha?: number;
 }
 
 /**
  * For a stroke made of the shell's own samples, where the shell computes the line itself (`r`):
  * how the page turns those samples into page px and times (CanvasPage toPoint), and whether the
  * pen can draw variable width (the shell follows the pressure once a sample had real force).
+ * `highlighter`: the Rust canvas draws the line (crates/native highlight.rs), the shell nothing.
  */
 export interface ShellLine {
   left: number;
@@ -117,6 +123,7 @@ export interface ShellLine {
   offset: number;
   start: number;
   variable: boolean;
+  highlighter?: boolean;
   /**
    * The pen's style and stored width: the shell makes the finished line itself at the lift
    * (crates/native `opennote_live_finished`, the page's `f` numbers) and shows it at once.
@@ -130,7 +137,7 @@ export interface ShellLine {
  * OpenNoteInkPlugin). Asked once per stroke (`NativeInk.rust`): a property on iOS, but on Android a
  * call into Java that the page waits for (0.7 ms on a Galaxy Tab A8).
  */
-function shellComputesLine(): boolean {
+export function shellComputesLine(): boolean {
   const w = window as unknown as { OpenNoteNative?: { rustInk?: boolean }; OpenNoteInk?: { rustInk?: boolean | (() => boolean) } };
   const android = w.OpenNoteInk?.rustInk;
   // Android's is a method of the plugin's JavaScript interface (it has the Rust library loaded).
@@ -259,6 +266,25 @@ export class NativeInk {
   private own = false;
   /** `shellComputesLine`, asked at this stroke's first update. */
   private rust?: boolean;
+  private tf: InkTransform | null = null;
+
+  /**
+   * While a cast is on (Editor), where its viewers' copy of the ink goes (rustCore `mirrorInk`): the
+   * same messages, so the PC shows what the device's ink layer shows. A stroke of the shell's own
+   * samples (`r`) Rust sends itself; of those only the end goes, as `e,r` / `c,r`.
+   */
+  static cast: ((m: string, tf: InkTransform) => void) | null = null;
+
+  /** `to`: the shell's layer and the cast, or one of them (the laser has a cast of its own; the page draws a highlighter itself). */
+  constructor(private readonly to: 'both' | 'shell' | 'cast' = 'both') {}
+
+  private post(m: string): void {
+    if (this.to !== 'cast') send!(m);
+    this.toCast(m);
+  }
+  private toCast(m: string): void {
+    if (this.to !== 'shell' && this.tf) NativeInk.cast?.(m, this.tf);
+  }
 
   static get available(): boolean {
     if (send === undefined) send = sender();
@@ -272,6 +298,7 @@ export class NativeInk {
    */
   update(stroke: SmoothLiveStroke, style: InkStyle, tf: InkTransform, shell?: ShellLine): void {
     if (this.done || !NativeInk.available) return;
+    this.tf = tf;
     const own = !!shell && (this.rust ??= shellComputesLine());
     // The shell's own line does not depend on the pressure seen so far (it decides that itself).
     const key = `${style.color}|${style.width}|${own ? 'shell' : style.variable}|${tf.ox}|${tf.oy}|${tf.k}`;
@@ -280,19 +307,21 @@ export class NativeInk {
       this.key = key;
       this.sent = 0;
       const [r, g, b, a] = rgba(style.color);
-      const head = [r, g, b, a, style.variable ? 1 : 0, f(tf.clip.x), f(tf.clip.y), f(tf.clip.w), f(tf.clip.h), this.id];
+      const head = [r, g, b, style.alpha ?? a, style.variable ? 1 : 0, f(tf.clip.x), f(tf.clip.y), f(tf.clip.w), f(tf.clip.h), this.id];
       if (own) {
         const s = shell!;
         // Exact numbers (String: the shortest form that reads back as the same double).
-        const exact = [s.left, s.top, s.w, s.rw, s.h, s.rh, s.offset, s.start, tf.ox, tf.oy, tf.k, style.width, s.variable ? 1 : 0].map(String);
+        const exact = [s.left, s.top, s.w, s.rw, s.h, s.rh, s.offset, s.start, tf.ox, tf.oy, tf.k, style.width, s.highlighter ? 2 : s.variable ? 1 : 0].map(String);
         // Then (older shells read 13 and leave the rest) the pen's style and stored width.
         if (s.penStyle && s.penWidth !== undefined) exact.push(s.penStyle, String(s.penWidth));
+        // The page's line so far (web events) or a drawing gives way to the shell's.
+        if (this.shown && !this.own) this.toCast('c');
         send!(['r', ...head, ...exact].join(','));
-      } else send!(['b', ...head].join(','));
+      } else this.post(['b', ...head].join(','));
       this.shown = true;
       this.scene = false;
       this.own = own;
-      NativeInk.showing = this;
+      if (this.to !== 'cast') NativeInk.showing = this;
     }
     // The shell draws its own line from its samples.
     if (this.own) return;
@@ -304,7 +333,7 @@ export class NativeInk {
     for (let i = this.sent; i < final.length; i++) push(final[i], finalW[i]);
     this.sent = final.length;
     rest.forEach((q, i) => push(q, restW[i]));
-    send!(out.join(','));
+    this.post(out.join(','));
   }
 
   /**
@@ -317,18 +346,23 @@ export class NativeInk {
     // final one (and its pen end). Shown from now, it is what the page draws when it takes over.
     const out = ['f', String(this.id)];
     g.pts.forEach((q, i) => out.push(f(tf.ox + q.x * tf.k), f(tf.oy + q.y * tf.k), f(((g.widths ? g.widths[i] : g.width) / 2) * tf.k)));
-    send!(out.join(','));
+    // Rust has sent the cast the shell's own stroke, finished, at the lift.
+    if (this.own) send!(out.join(','));
+    else this.post(out.join(','));
   }
 
   /** Shows a whole drawing (commands from inkRecorder's record), replacing the stroke or the last drawing. */
   drawing(commands: string, tf: InkTransform): void {
     if (this.done || !NativeInk.available) return;
+    this.tf = tf;
+    // The line drawn until now became this shape (Rust ends its own).
+    if (this.model && !this.own) this.toCast('c');
     this.model = null;
     this.key = '';
-    send!(`d,${f(tf.clip.x)},${f(tf.clip.y)},${f(tf.clip.w)},${f(tf.clip.h)}${commands ? ',' + commands : ''}`);
+    this.post(`d,${f(tf.clip.x)},${f(tf.clip.y)},${f(tf.clip.w)},${f(tf.clip.h)}${commands ? ',' + commands : ''}`);
     this.shown = true;
     this.scene = true;
-    NativeInk.showing = this;
+    if (this.to !== 'cast') NativeInk.showing = this;
   }
 
   /** The page now shows the finished stroke (or its replacement): the shell's layer is cleared. */
@@ -337,8 +371,10 @@ export class NativeInk {
     this.done = true;
     // A stroke is removed by its id, also when the next one is shown already; a drawing only while
     // it is the one shown.
-    if (this.shown && !this.scene && NativeInk.available) send!(`e,${this.id}`);
-    else if (this.shown && NativeInk.showing === this && NativeInk.available) send!('e');
+    if (this.shown && !this.scene && NativeInk.available) {
+      if (this.to !== 'cast') send!(`e,${this.id}`);
+      this.toCast(this.own ? 'e,r' : `e,${this.id}`);
+    } else if (this.shown && (NativeInk.showing === this || this.to === 'cast') && NativeInk.available) this.post('e');
     if (NativeInk.showing === this) NativeInk.showing = null;
   }
 
@@ -346,7 +382,10 @@ export class NativeInk {
   cancel(): void {
     if (this.done) return;
     this.done = true;
-    if (this.shown && NativeInk.showing === this && NativeInk.available) send!('c');
+    if (this.shown && (NativeInk.showing === this || this.to === 'cast') && NativeInk.available) {
+      if (this.to !== 'cast') send!('c');
+      this.toCast(this.own && !this.scene ? 'c,r' : 'c');
+    }
     if (NativeInk.showing === this) NativeInk.showing = null;
   }
 }

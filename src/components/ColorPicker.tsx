@@ -134,7 +134,7 @@ export const Spectrum: React.FC<{ value: string; onChange: (hex: string) => void
           onChange(n);
         });
       }}
-      className={`h-8 px-2.5 rounded-lg flex items-center gap-1.5 text-xs font-semibold flex-shrink-0 bg-black/5 dark:bg-white/10 active:scale-95 transition ${cls}`}
+      className={`h-9 px-3 rounded-full flex items-center gap-1.5 text-[13px] font-semibold flex-shrink-0 bg-black/5 dark:bg-white/10 active:scale-95 transition ${cls}`}
       title="Pick a colour from the page"
     >
       <Pipette className="w-4 h-4" />
@@ -181,7 +181,7 @@ export const Spectrum: React.FC<{ value: string; onChange: (hex: string) => void
             }}
             onBlur={() => setHex(value.toUpperCase())}
             spellCheck={false}
-            className="flex-1 min-w-0 font-mono text-sm px-2 py-1.5 rounded-lg border border-gray-200 dark:border-gray-600 bg-white dark:bg-ui-panel text-gray-900 dark:text-gray-100 select-text"
+            className="flex-1 min-w-0 font-mono text-sm h-9 px-3 rounded-[10px] bg-[rgba(118,118,128,0.12)] dark:bg-[rgba(118,118,128,0.24)] text-gray-900 dark:text-gray-100 select-text"
             aria-label="Hex colour"
           />
           <button
@@ -190,7 +190,7 @@ export const Spectrum: React.FC<{ value: string; onChange: (hex: string) => void
               setFavorites([c, ...favorites.filter((f) => f !== c)]);
             }}
             disabled={favorites.includes(value.toUpperCase())}
-            className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-amber-100 text-amber-800 disabled:opacity-40"
+            className="flex items-center gap-1 h-9 px-3 rounded-full text-[13px] font-semibold text-blue-600 dark:text-blue-400 bg-black/5 dark:bg-white/10 disabled:opacity-40"
             title="Add to favourites"
           >
             <Star className="w-3.5 h-3.5" /> Save
@@ -214,7 +214,7 @@ export const ColorPicker: React.FC<{ value: string; onChange: (hex: string) => v
     <div key={c} className="relative flex">
       <button
         onClick={() => (removable && editing ? setFavorites(favs.filter((f) => f !== c)) : onChange(c))}
-        className={`${dot} rounded-full border-2 shadow-sm transition ${cur === c.toUpperCase() ? 'border-blue-500 scale-110 ring-2 ring-blue-500/30' : 'border-black/10 dark:border-white/20'}`}
+        className={`${dot} rounded-full border-2 shadow-sm transition ${cur === c.toUpperCase() ? 'border-white dark:border-ui-panel ring-2 ring-blue-500' : 'border-black/10 dark:border-white/20'}`}
         style={{ backgroundColor: c }}
         title={removable && editing ? `Remove ${c}` : c}
       />
@@ -245,15 +245,15 @@ export const ColorPicker: React.FC<{ value: string; onChange: (hex: string) => v
         </div>
       </div>
       <div className="flex items-center justify-between mt-3 mb-1">
-        <span className="text-[13px] font-semibold text-gray-500 dark:text-gray-400 flex items-center gap-1"><Star className="w-3 h-3" /> Favourites</span>
+        <span className="text-[13px] font-semibold text-gray-500 dark:text-gray-400 flex items-center gap-1">Favourites</span>
         {favs.length > 0 && (
-          <button onClick={() => setEditing((v) => !v)} className="text-[11px] font-semibold text-blue-600">{editing ? 'Done' : 'Edit'}</button>
+          <button onClick={() => setEditing((v) => !v)} className="min-h-[32px] px-1 text-[13px] text-blue-600 dark:text-blue-400">{editing ? 'Done' : 'Edit'}</button>
         )}
       </div>
       {favs.length ? (
         <div className="flex flex-wrap gap-2">{favs.map((c) => swatch(c, true))}</div>
       ) : (
-        <p className="text-[11px] text-gray-400">Pick a colour with + and tap Save to keep it here.</p>
+        <p className="text-[13px] leading-snug text-gray-500 dark:text-gray-400">Pick a colour with + and tap Save to keep it here.</p>
       )}
       {custom && <Spectrum value={cur} onChange={onChange} />}
     </div>
