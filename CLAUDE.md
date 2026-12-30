@@ -140,7 +140,9 @@ crash, Android uses GLES on Malis before Valhall (Midgard, Bifrost: `mali_before
 canvas_service.rs; 3.0.8-3.0.9 put a Galaxy Tab A8's Mali-G52 on Vulkan: filled shapes black,
 strokes off their place while scrolling, the app ended a second after a note opened) and, until
 the next app version, after a run that ended while the canvas drew in front (`OpenNoteRustPlugin`
-`drawing` marker, cleared when the surface goes, so background kills do not count; that tablet's
+`drawing` marker, cleared when the app leaves the front or the surface goes, so neither background
+kills nor closing it from the recent apps count, nor does an update: the one to 3.2.3, installed
+with a note open, put an Oppo's Adreno 610 on GLES; that tablet's
 end left no exit record naming a native crash) or in a native crash (until 3.0.7 any abnormal
 end, the system's background kills included, switched it to GLES for good: most devices drew on
 the far slower GLES); the page draws the browser,
@@ -473,7 +475,12 @@ Smoothness lives in the camera, which the DOM and the canvas share; never in one
   nothing drawn on it sends the clear by itself (ink.rs): a Mali-G52 now and then lost the picture
   drawn next. The PC's GLES does not stand in for a device: run the tests on one, `cargo ndk -t
   arm64-v8a -P 24 test --no-run -p canvas`, the binaries pushed to /data/local/tmp and run there with
-  `WGPU_BACKEND=gl RUST_REF=<ink.json>` (43 tests on a Galaxy Tab A8, ~40 s, its screen locked too).
+  `WGPU_BACKEND=gl RUST_REF=<ink.json>` (its screen locked too), built with `--release`: an Adreno 610
+  refuses the debug context of a debug build. Until 2026-12-30 `WGPU_BACKEND` was not read (wgpu
+  without its `std` feature) and those runs used Vulkan: gpu.rs `pc_device_backend` reads it now.
+  A window on GLES is RGBA, never BGRA (host.rs `attach`): the Adreno reads BGRA back as zeros, so
+  the self-test refused the canvas and the page drew the note, its bars solid.
+  `crates/canvas/tests/window.rs` attaches to a real window on both backends (Android only).
 - A "hole" fill cuts the highlighters and fills under it in its own z-layer, never the paper or a
   picture: `Op::Group` … `GroupEnd` (scene.rs `cut_holes`) draws them in a texture of their own; a
   hole over nothing is not drawn at all. Until 2026-12-28 it erased the target, and showed the dark

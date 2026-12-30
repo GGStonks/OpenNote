@@ -343,15 +343,35 @@ public class OpenNoteRustPlugin extends Plugin {
     private static android.content.Context appContext;
 
     /**
-     * Kept while the canvas has a surface (on screen, the app in front), and cleared when the surface
-     * goes (the app sent to the background, where the system may kill it with no harm done). Still
-     * set at the next start, the last run ended while the canvas drew: GLES then. On a Galaxy Tab A8
-     * (3.0.8-3.0.9) the run ended a second after a note opened with no exit record naming a native
-     * crash, so the exit record alone never switched it.
+     * Kept while the canvas has a surface and the app is in front, and cleared when either ends (the
+     * system, or the user from the recent apps, may then end the app with no harm done: the surface
+     * goes a moment after the app has left the front). Still set at the next start, the last run
+     * ended while the canvas drew: GLES then. On a Galaxy Tab A8 (3.0.8-3.0.9) the run ended a second
+     * after a note opened with no exit record naming a native crash, so the exit record alone never
+     * switched it.
      */
-    private static void markDrawing(boolean on) {
-        if (appContext == null) return;
+    private static void markDrawing() {
+        boolean on = canvasAttached && inFront;
+        if (appContext == null || on == marked) return;
+        marked = on;
         appContext.getSharedPreferences(PREFS, android.content.Context.MODE_PRIVATE).edit().putBoolean("drawing", on).commit();
+    }
+    private static boolean inFront = true;
+    /** The marker as last written (load() has cleared the last run's). */
+    private static boolean marked = false;
+
+    @Override
+    protected void handleOnResume() {
+        super.handleOnResume();
+        inFront = true;
+        markDrawing();
+    }
+
+    @Override
+    protected void handleOnPause() {
+        super.handleOnPause();
+        inFront = false;
+        markDrawing();
     }
 
     static void onSurfaceChanged(Surface surface, int width, int height) {
@@ -377,7 +397,7 @@ public class OpenNoteRustPlugin extends Plugin {
             canvasAttached = canvasSurfaceCreated(surface, width, height);
             pendingSurface = null;
             if (canvasAttached) {
-                markDrawing(true);
+                markDrawing();
                 startFrameCallback();
             }
             return;
@@ -392,7 +412,7 @@ public class OpenNoteRustPlugin extends Plugin {
         // A frame callback still queued on the render thread finds no canvas and draws nothing.
         canvasSurfaceDestroyed();
         canvasAttached = false;
-        markDrawing(false);
+        markDrawing();
     }
 
     static void startFrameCallback() {
@@ -450,9 +470,13 @@ public class OpenNoteRustPlugin extends Plugin {
         if (nativeCanvasEnabled(getContext())) {
             android.content.SharedPreferences prefs = getContext().getSharedPreferences(PREFS, android.content.Context.MODE_PRIVATE);
             long version = appVersion();
-            if (prefs.getLong("gl_version", -1) != version) prefs.edit().remove("gl").putLong("gl_version", version).apply();
-            boolean endedDrawing = prefs.getBoolean("drawing", false);
-            if (endedDrawing) prefs.edit().remove("drawing").apply();
+            // An update ends the app wherever it is, a note open too: how the version before ended says
+            // nothing of this one (the update to 3.2.3 put an Adreno 610 on GLES, where it drew nothing).
+            boolean updated = prefs.getLong("gl_version", -1) != version;
+            if (updated) prefs.edit().remove("gl").putLong("gl_version", version).apply();
+            boolean endedDrawing = !updated && prefs.getBoolean("drawing", false);
+            prefs.edit().remove("drawing").apply();
+            if (updated) lastEnd = "";
             if (endedDrawing || (lastEnd.contains("android exit:") && lastEnd.contains("CRASH_NATIVE"))) prefs.edit().putBoolean("gl", true).apply();
             if (prefs.getBoolean("gl", false)) canvasPreferGl("the last run with the canvas ended while it drew (or in a native crash)");
         }

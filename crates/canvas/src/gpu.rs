@@ -938,7 +938,17 @@ pub fn pc_device() -> Result<(wgpu::Device, wgpu::Queue, String), String> {
 /// `WGPU_BACKEND=gl` runs the tests on GLES (on a tablet: `cargo ndk -t arm64-v8a test --no-run
 /// -p canvas`, the test binary from /data/local/tmp).
 pub fn pc_device_backend() -> Result<(wgpu::Device, wgpu::Queue, String, wgpu::Backend), String> {
-    let inst = wgpu::Instance::new(&wgpu::InstanceDescriptor::from_env_or_default());
+    // `WGPU_BACKEND` read here: wgpu built without its `std` feature reads no environment, and runs
+    // meant for GLES drew on Vulkan without a word.
+    let backends = match std::env::var("WGPU_BACKEND").as_deref() {
+        Ok("gl") => wgpu::Backends::GL,
+        Ok("vulkan") => wgpu::Backends::VULKAN,
+        _ => wgpu::Backends::all(),
+    };
+    let inst = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+        backends,
+        ..Default::default()
+    });
     let adapter = pollster::block_on(inst.request_adapter(&wgpu::RequestAdapterOptions::default()))
         .map_err(|e| format!("no GPU adapter: {e}"))?;
     let info = adapter.get_info();

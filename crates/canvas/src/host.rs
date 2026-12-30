@@ -239,11 +239,16 @@ impl CanvasHost {
         }
         let caps = surface.get_capabilities(&adapter);
         // 8-bit BGRA or RGBA as the page's canvas draws (blendable everywhere), else the first
-        // linear format offered, else the first: never one the surface does not list.
-        let preferred = [
+        // linear format offered, else the first: never one the surface does not list. RGBA first on
+        // GLES, which keeps both as RGBA: an Adreno 610 reads BGRA back as zeros, and the self-test
+        // below took that for a canvas that draws nothing.
+        let mut preferred = [
             wgpu::TextureFormat::Bgra8Unorm,
             wgpu::TextureFormat::Rgba8Unorm,
         ];
+        if info.backend == wgpu::Backend::Gl {
+            preferred.reverse();
+        }
         let format = preferred
             .into_iter()
             .find(|f| caps.formats.contains(f))
@@ -1299,7 +1304,11 @@ mod tests {
             wgpu::TextureFormat::Rgba8Unorm,
             wgpu::TextureFormat::Bgra8Unorm,
         ] {
-            let (device, queue, name, _) = pc_device_backend().expect("a GPU on the PC");
+            let (device, queue, name, backend) = pc_device_backend().expect("a GPU on the PC");
+            // No window on GLES is BGRA (`attach`): an Adreno cannot read that back.
+            if backend == wgpu::Backend::Gl && format == wgpu::TextureFormat::Bgra8Unorm {
+                continue;
+            }
             let mut canvas = GpuCanvas::new(device, queue, format);
             let empty = canvas.upload(&Scene::default());
             assert_eq!(self_test(&mut canvas, &empty), None, "{name} {format:?}");
