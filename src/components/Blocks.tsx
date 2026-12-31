@@ -493,6 +493,7 @@ export const TextBlockView = React.memo<TextBlockViewProps>(function TextBlockVi
       }
     };
     const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') return el.blur();
       if (e.key === 'Tab') {
         e.preventDefault();
         indentParagraphs(el, e.shiftKey ? -1 : 1);
@@ -521,13 +522,15 @@ export const TextBlockView = React.memo<TextBlockViewProps>(function TextBlockVi
     left: block.x, top: block.y, width: block.width, minHeight: block.height, fontSize: block.fontSize, color,
     ...(textCss(block) as React.CSSProperties), ...rotationStyle(block.rotation),
   };
+  // While it is written its frame stands clear of the words: on a line of small text the handles hid the first letter.
+  const clear = editing ? 9 / zoom : 1;
   // The handles keep their size on screen whatever the zoom.
   const handles = onResize
     ? RESIZE_HANDLES.map(({ x, y, cursor }) => (
         <div
           key={`${x},${y}`}
           className="absolute flex items-center justify-center"
-          style={{ ...handleBox(x, y, zoom, 1), cursor }}
+          style={{ ...handleBox(x, y, zoom, clear), cursor }}
           data-no-pan
           data-no-pan-strict
           data-text-resize={`${x},${y}`}
@@ -540,7 +543,7 @@ export const TextBlockView = React.memo<TextBlockViewProps>(function TextBlockVi
 
   if (editing) {
     return (
-      <div ref={boxRef} className="absolute z-30 outline outline-2 outline-blue-400 rounded" style={style} onPointerDown={(e) => e.stopPropagation()}>
+      <div ref={boxRef} className="absolute z-30 outline outline-2 outline-blue-400 rounded" style={{ ...style, outlineOffset: clear }} data-text-editing={block.id} onPointerDown={(e) => e.stopPropagation()}>
         <div
           ref={edRef}
           contentEditable

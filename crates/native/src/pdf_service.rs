@@ -265,14 +265,7 @@ pub fn pdf_image(meta: &str) -> Result<(String, Vec<u8>), String> {
             *c = ((u32::from(*c) * 255 + a / 2) / a).min(255) as u8;
         }
     }
-    let mut png = Vec::new();
-    image::codecs::png::PngEncoder::new_with_quality(
-        &mut png,
-        image::codecs::png::CompressionType::Fast,
-        image::codecs::png::FilterType::Adaptive,
-    )
-    .write_image(&lv.rgba, lv.w, lv.h, image::ExtendedColorType::Rgba8)
-    .map_err(|e| format!("png: {e}"))?;
+    let png = png(&lv.rgba, lv.w, lv.h)?;
     Ok((json!({ "ok": true, "width": lv.w, "height": lv.h }).to_string(), png))
 }
 
@@ -484,4 +477,17 @@ mod tests {
 
         let _ = pdf_forget(&json!({ "pdfId": "test-pdf-1" }).to_string());
     }
+}
+
+/// RGBA (not premultiplied) as a PNG, made fast rather than small.
+pub(crate) fn png(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    image::codecs::png::PngEncoder::new_with_quality(
+        &mut out,
+        image::codecs::png::CompressionType::Fast,
+        image::codecs::png::FilterType::Adaptive,
+    )
+    .write_image(rgba, width, height, image::ExtendedColorType::Rgba8)
+    .map_err(|e| format!("png: {e}"))?;
+    Ok(out)
 }

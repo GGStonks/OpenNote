@@ -546,6 +546,53 @@ fn with_doc<R>(f: impl FnOnce(&mut Doc) -> R) -> R {
     f(g.get_or_insert_with(Doc::default))
 }
 
+/// A stroke of a picture: by the page's key where this copy holds it, else whole.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Drawn {
+    Held(u64),
+    Whole(Box<StrokeMeta>),
+}
+
+#[derive(Deserialize)]
+struct InkPictureReq {
+    /// In their order.
+    strokes: Vec<Drawn>,
+    /// The part of the surface shown (its corner, page px), the picture's px per page px, its size.
+    x: f64,
+    y: f64,
+    scale: f64,
+    width: usize,
+    height: usize,
+}
+
+/// A page preview's ink (renderer `picture`) as a PNG, see-through where there is none. `missing`:
+/// this copy does not hold every stroke named, and the page sends them whole.
+pub fn ink_picture(meta: &str, data: &[u8]) -> Result<(String, Vec<u8>), String> {
+    let r: InkPictureReq = serde_json::from_str(meta).map_err(|e| format!("inkPicture request: {e}"))?;
+    if r.width == 0 || r.height == 0 || r.width * r.height > 4_000_000 || r.scale <= 0.0 {
+        return Err(format!("inkPicture: {} x {} at {}", r.width, r.height, r.scale));
+    }
+    let keys = r.strokes.iter().filter_map(|s| if let Drawn::Held(k) = s { Some(*k) } else { None }).collect();
+    let mut held = strokes_by_key(&keys);
+    if held.len() < keys.len() {
+        return Ok((json!({ "missing": keys.len() - held.len() }).to_string(), Vec::new()));
+    }
+    let mut pts = Points { data, at: 0 };
+    let mut strokes = Vec::with_capacity(r.strokes.len());
+    for s in r.strokes {
+        match s {
+            Drawn::Held(k) => strokes.extend(held.remove(&k)),
+            Drawn::Whole(m) => strokes.push(pts.stroke(*m)?.item),
+        }
+    }
+    let ops: Vec<renderer::RenderOp> =
+        crate::par::map(&strokes, DocStroke::len, |s| renderer::build_stroke_ops(&s.stroke())).into_iter().flatten().collect();
+    let view = renderer::picture::View { x: r.x, y: r.y, scale: r.scale, width: r.width, height: r.height };
+    let png = crate::pdf_service::png(&renderer::picture::draw(view, &ops), r.width as u32, r.height as u32)?;
+    Ok((json!({ "ok": true }).to_string(), png))
+}
+
 /// The strokes the page calls `keys` (rustCore.ts `itemKey`), those the copy has.
 pub(crate) fn strokes_by_key(keys: &HashSet<u64>) -> HashMap<u64, DocStroke> {
     if keys.is_empty() {
@@ -612,6 +659,9 @@ struct PageReq {
     /// Pages of other notes go (one note is open at a time), and the history with them.
     #[serde(default)]
     only: bool,
+    /// The page's next strokes, after those it was sent with: a long page comes in parts.
+    #[serde(default)]
+    more: bool,
 }
 
 /// `documentPage`: a page as it is now (on open, or when the copy lost track), its points in the
@@ -625,6 +675,11 @@ pub fn document_page(meta: &str, data: &[u8]) -> Result<(String, Vec<u8>), Strin
             if let Some(b) = d.behind() {
                 return b;
             }
+        }
+        if r.more {
+            let Some(held) = d.pages.get_mut(&page.id) else { return json!({ "missing": true }) };
+            held.strokes.extend(page.strokes);
+            return json!({ "strokes": held.strokes.len(), "dropped": 0 });
         }
         let mut dropped = 0;
         if r.only {
@@ -2211,6 +2266,21 @@ mod tests {
         // Points short of what the strokes announce: refused.
         let short = document_page(&json!({ "page": { "id": "q", "strokes": [stroke("z", 0.0, 0.0).0] } }).to_string(), &bytes(&[1.0; 6]));
         assert!(short.is_err());
+    }
+
+    #[test]
+    fn a_long_page_comes_in_parts() {
+        let _g = lock();
+        abc();
+        let (d, pts) = stroke("d", 10.0, 600.0);
+        let more = |id: &str| {
+            let r = document_page(&json!({ "more": true, "page": { "id": id, "strokes": [d.clone()] } }).to_string(), &bytes(&pts)).unwrap();
+            serde_json::from_str::<Value>(&r.0).unwrap()
+        };
+        assert_eq!(more("p")["strokes"], json!(4));
+        assert_eq!(ids(), ["a", "b", "c", "d"]);
+        // The page it belongs to is gone (another note opened): said, not made up.
+        assert_eq!(more("elsewhere")["missing"], json!(true));
     }
 
     #[test]

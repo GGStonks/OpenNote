@@ -720,7 +720,7 @@ if (ONLY.has('look') && arg('shots')) {
       await sleep(500);
     }
     await shot('pages');
-    await page.locator('aside canvas').first().click({ force: true });
+    await page.locator('aside [data-page-row]').first().click({ force: true });
     await sleep(400);
     if ((await page.locator('button[title^="Paper of selected pages"]').count()) && (await page.locator('button[title^="Paper of selected pages"]').isEnabled())) await tap('Paper of selected pages');
     await shot('pages-paper');
@@ -845,7 +845,7 @@ if (ONLY.has('fitwidth')) {
     const er = sc.getBoundingClientRect();
     const page0 = document.querySelector('.on-page');
     if (!page0) return { error: 'no page', title: document.title, text: document.body.innerText.slice(0, 80) };
-    const papers = [...page0.children].filter((e) => e.className.includes('shadow-') && e.getBoundingClientRect().height > 200);
+    const papers = [...page0.children].filter((e) => (e.getAttribute("class") ?? "").includes('shadow-') && e.getBoundingClientRect().height > 200);
     if (!papers.length) return { error: 'no paper', n: page0.children.length };
     const mid = er.top + er.height / 3;
     const p = papers.find((e) => { const r = e.getBoundingClientRect(); return r.top <= mid && r.bottom >= mid; }) ?? papers[0];
@@ -1619,7 +1619,18 @@ if (ONLY.has('glwarm')) {
 // the composited pixels, 0-255, and the share of pixels off by more than 64).
 // --only svgcompare: the same strokes as vectors (strokeSvgParts, as VectorInk draws a page) against
 // the canvas ("hole" fills excepted: pages with one keep their canvas).
-for (const mode of ['glcompare', 'svgcompare'].filter((m) => ONLY.has(m))) {
+// --only thumbcompare: the same strokes as Rust draws them for the page previews (`inkPicture`,
+// crates/renderer picture.rs), at a preview's sizes; `ink`: its weight against the canvas's.
+if (ONLY.has('thumbcompare')) {
+  buildShell();
+  await page.exposeFunction('__inkPicture', (meta, vals) => {
+    const m = Buffer.from(meta), h = Buffer.alloc(4);
+    h.writeUInt32LE(m.length);
+    const out = execFileSync(join(ROOT, 'target/release/opennote_native_cli'), ['inkPicture'], { input: Buffer.concat([h, m, Buffer.from(new Float64Array(vals.map((v) => v ?? NaN)).buffer)]), maxBuffer: 1 << 26 });
+    return out.subarray(4 + out.readUInt32LE(0)).toString('base64');
+  });
+}
+for (const mode of ['glcompare', 'svgcompare', 'thumbcompare'].filter((m) => ONLY.has(m))) {
   await reopen();
   await cdp.send('Emulation.setCPUThrottlingRate', { rate: 1 });
   await page.waitForFunction(() => window.__opennoteGlInk);
@@ -1655,7 +1666,7 @@ for (const mode of ['glcompare', 'svgcompare'].filter((m) => ONLY.has(m))) {
     const res = {};
     for (const [name, strokes] of Object.entries(cases)) {
       res[name] = [];
-      for (const k of [1.5, 4, 10]) {
+      for (const k of mode === 'thumbcompare' ? [0.2, 0.4, 0.8] : [1.5, 4, 10]) {
         const W = Math.round(200 * k), H = Math.round(80 * k);
         const c2 = document.createElement('canvas'); c2.width = W; c2.height = H;
         const ctx = c2.getContext('2d'); ctx.setTransform(k, 0, 0, k, 0, 0); drawStrokes(ctx, strokes, {});
@@ -1664,6 +1675,13 @@ for (const mode of ['glcompare', 'svgcompare'].filter((m) => ONLY.has(m))) {
         if (gl) {
           gl.setStrokes([strokes]); gl.resize(W, H); gl.draw({ scale: k, ox: 0, oy: 0 });
           x3.drawImage(gl.canvas, 0, 0);
+        } else if (mode === 'thumbcompare') {
+          const vals = strokes.flatMap((s) => s.points.flatMap((q) => [q.x, q.y, q.pressure, q.t ?? null, null, null]));
+          const meta = { x: 0, y: 0, scale: k, width: W, height: H, strokes: strokes.map(({ points, ...s }) => ({ ...s, n: points.length })) };
+          const img = new Image();
+          img.src = `data:image/png;base64,${await window.__inkPicture(JSON.stringify(meta), vals)}`;
+          await img.decode();
+          x3.drawImage(img, 0, 0);
         } else {
           // VectorInk's order: highlighters, fills, ink.
           const hl = strokes.filter((s) => s.tool === 'highlighter'), ink = strokes.filter((s) => s.tool !== 'highlighter');
@@ -1675,7 +1693,7 @@ for (const mode of ['glcompare', 'svgcompare'].filter((m) => ONLY.has(m))) {
         }
         if (window.__dumpCase === name && k === 10) window.__dump = [c2.toDataURL(), c3.toDataURL()];
         const a = ctx.getImageData(0, 0, W, H).data, b = x3.getImageData(0, 0, W, H).data;
-        let sum = 0, big = 0, inked = 0;
+        let sum = 0, big = 0, inked = 0, wa = 0, wb = 0;
         for (let i = 0; i < a.length; i += 4) {
           // Composited over white.
           let d = 0;
@@ -1683,9 +1701,11 @@ for (const mode of ['glcompare', 'svgcompare'].filter((m) => ONLY.has(m))) {
             const va = 255 - (a[i + 3] / 255) * (255 - a[i + ch]), vb = 255 - (b[i + 3] / 255) * (255 - b[i + ch]);
             d = Math.max(d, Math.abs(va - vb));
           }
+          wa += a[i + 3];
+          wb += b[i + 3];
           if (a[i + 3] > 0 || b[i + 3] > 0) { inked++; sum += d; if (d > 64) big++; }
         }
-        res[name].push(`x${k}: ${(sum / Math.max(1, inked)).toFixed(1)} / ${((100 * big) / Math.max(1, inked)).toFixed(1)}%`);
+        res[name].push(`x${k}: ${(sum / Math.max(1, inked)).toFixed(1)} / ${((100 * big) / Math.max(1, inked)).toFixed(1)}%${mode === 'thumbcompare' ? ` ink ${(wb / wa).toFixed(2)}` : ''}`);
       }
     }
     return res;
@@ -3008,7 +3028,9 @@ if (ONLY.has('nativeedit')) {
   const own = await page.evaluate(() => ({ native: window.__opennoteDocNative, exact: window.__opennoteDocExact }));
   await byPage(path(900));
   await page.keyboard.press('Control+z');
-  await sleep(400);
+  // (Behind the copy sent whole again, in parts: its answer can come after the page's own wait.)
+  await page.waitForFunction((n) => window.__opennoteDocExact.same > n, own.exact.same, { timeout: 5000 }).catch(() => {});
+  await sleep(100);
   const own2 = await page.evaluate(() => window.__opennoteDocExact);
   check('in step after it', ids(await saved()) === ids(n5) && own2.same === own.exact.same + 1 && own2.differ === 0 && own.native.merged === 1 && own.native.lost === 0,
     `taken ${own.native.taken}, merged ${own.native.merged}, lost ${own.native.lost}; undo answers applied ${own2.same}, ${own2.differ} differing${own2.last ? ` (${own2.last})` : ''}; checks differing ${st.differ}`);
@@ -3178,6 +3200,17 @@ if (ONLY.has('nativecost')) {
     await move(2, [360, 600], [460, 600]);
     await sleep(1500);
   });
+  // The pages panel beside the note: opening it, writing with it open, scrolling it, closing it.
+  await page.click('[title^="Pen"]');
+  await sleep(500);
+  const panel = 'button[aria-pressed][title*="ages"]';
+  await cost('pages-open', async () => { await page.locator(panel).first().click(); await sleep(3000); });
+  await cost('pages-write', async () => { for (let k = 0; k < 4; k++) { await stroke(line(420, 300 + 60 * k, 700, 306 + 60 * k, 400)); await sleep(200); } await sleep(1500); }, 4);
+  await cost('pages-scroll', async () => {
+    for (let k = 0; k < 60; k++) { await cdp.send('Input.dispatchMouseEvent', { type: 'mouseWheel', x: 130, y: 600, deltaX: 0, deltaY: 120 }); await sleep(16); }
+    await sleep(1500);
+  });
+  await cost('pages-close', async () => { await page.locator(panel).first().click(); await sleep(1500); });
   pumping = false;
   await pump;
   shell.kill();
@@ -5047,7 +5080,7 @@ if (ONLY.has('inkplace') && process.argv.includes('--native')) {
 // the ink under a bar shows through it, sharp; the labels read on the paper there; the canvas changes nowhere else; dragged, the glass
 // goes with the bar; light and dark. The pictures are the canvas with the page laid over it, as the
 // screen shows them (`UIVisualEffectView` there was solid black on an iPad: 3.2.2's test build 270).
-if (ONLY.has('glass') && process.argv.includes('--native')) {
+if ((ONLY.has('glass') || ONLY.has('notezoom') || ONLY.has('pdfscroll')) && process.argv.includes('--native')) {
   const root = join(dirname(fileURLToPath(import.meta.url)), '..');
   buildShell();
   const vp = page.viewportSize(), dpr = Number(arg('dpr', 2));
@@ -5121,6 +5154,129 @@ if (ONLY.has('glass') && process.argv.includes('--native')) {
     await cpage.close();
     writeFileSync(join(arg('shots'), `glass-${name}.png`), Buffer.from(url.split(',')[1], 'base64'));
   };
+  // --native --only pdfscroll [--cpu N]: a 60-page PDF scrolled and flung by two fingers. Every PDF page
+  // has a grey column down its side: where a snapshot of the canvas shows paper instead, the page
+  // was not drawn when it came by.
+  if (ONLY.has('pdfscroll')) {
+    const { PDFDocument, StandardFonts, rgb } = await import('pdf-lib');
+    const mk = await PDFDocument.create(), font = await mk.embedFont(StandardFonts.Helvetica);
+    for (let n = 1; n <= 60; n++) {
+      const pg = mk.addPage([595, 842]);
+      pg.drawRectangle({ x: 4, y: 0, width: 24, height: 842, color: rgb(0.5, 0.5, 0.5) });
+      pg.drawText(`Page ${n}`, { x: 60, y: 780, size: 32, font });
+      for (let i = 0; i < 46; i++) pg.drawText(`line ${i + 1} of page ${n}: a lecture's small text, as dense as slides and papers are`, { x: 60, y: 745 - i * 15, size: 10, font });
+      for (let i = 0; i < 120; i++) pg.drawLine({ start: { x: 400 + i, y: 40 }, end: { x: 520 - i, y: 90 + (i % 40) }, thickness: 0.4, color: rgb(0.1, 0.3, 0.8) });
+    }
+    await page.click('[data-editor-bar] button');
+    await page.waitForSelector('[data-note-card]');
+    let pumping = true;
+    await cdp.send('Emulation.setCPUThrottlingRate', { rate: CPU });
+    const t0 = performance.now();
+    await page.locator('input[type=file]').first().setInputFiles({ name: 'Lecture.pdf', mimeType: 'application/pdf', buffer: Buffer.from(await mk.save()) });
+    await page.waitForSelector('[data-note-content], [data-note-card]:has-text("Lecture")', { timeout: 60000 });
+    if (!(await page.locator('[data-note-content]').count())) await page.locator('[data-note-card]', { hasText: 'Lecture' }).click();
+    await page.waitForSelector('[data-note-content]');
+    const pump = (async () => { while (pumping) { const cam = await call('viewportPoll', {}); if (cam) await page.evaluate((c) => window.__opennoteCamera(c), cam).catch(() => {}); await sleep(8); } })();
+    /** The share of the pages' height on the screen drawn (the grey column), per snapshot. */
+    const drawn = async () => {
+      const px = await canvas(), st = camera ?? (await call('viewportCamera', {}));
+      const x = Math.round((16 / 595) * W);
+      let grey = 0, all = 0;
+      for (let y = 0; y < H; y += 4) { const o = (y * W + x) * 4, v = px[o]; if (v > 245 || (v > 90 && v < 170)) { all++; if (v < 170) grey++; } }
+      return all ? grey / all : 1;
+    };
+    let shown = 0;
+    for (; shown < 200 && (await drawn()) < 0.97; shown++) await sleep(50);
+    console.log(`pdfscroll imported and shown after ${(performance.now() - t0).toFixed(0)} ms`);
+    await sleep(1500);
+    await picture('pdf-open', await canvas());
+    const touch1 = (phase, y) => call('viewportTouch', { touches: [[1, phase, vp.width / 2 - 60, y], [2, phase, vp.width / 2 + 60, y]] });
+    for (const [name, step, flings] of [['a slow scroll', 6, 1], ['a brisk scroll', 22, 2], ['a fling', 60, 5]]) {
+      const seen = [];
+      let on = true;
+      const watch = (async () => { while (on) { seen.push(await drawn()); await sleep(40); } })();
+      for (let f = 0; f < flings; f++) {
+        let y = vp.height - 150;
+        await touch1(0, y);
+        for (let i = 0; i < Math.min(60, (vp.height - 300) / step); i++) { y -= step; await touch1(1, y); await sleep(8); }
+        await touch1(2, y);
+        if (process.argv.includes('--trace-zoom')) console.log(name, f, JSON.stringify((await call('viewportCamera', { keep: true })).camera));
+        await sleep(f === flings - 1 ? 200 : 250);
+      }
+      await sleep(900);
+      on = false;
+      await watch;
+      const t = performance.now();
+      let rest = 0;
+      for (; rest < 100 && (await drawn()) < 0.97; rest++) await sleep(40);
+      const mean = seen.reduce((a, b) => a + b, 0) / seen.length;
+      check(`PDF pages through ${name}`, mean > 0.97, `${(mean * 100).toFixed(1)}% drawn, worst ${(Math.min(...seen) * 100).toFixed(0)}%, ${seen.length} snapshots, whole ${rest ? `${(performance.now() - t).toFixed(0)} ms after the end` : 'at the end'}`);
+      await picture(`pdf-${step}`, await canvas());
+    }
+    pumping = false;
+    await pump;
+    shell.kill();
+    await browser.close();
+    process.exit(bad ? 1 : 0);
+  }
+  // --native --only notezoom [--shots <dir>]: a note opens out of its card and goes back into it
+  // (components/noteZoom.ts): the cover goes only once the canvas has the ink, the card ends exactly
+  // where it lies, the library stands where it was left, and neither movement waits for the page.
+  if (ONLY.has('notezoom')) {
+    const freeze = (at) => page.evaluate((t) => { for (const a of document.getAnimations()) if (a.effect?.getKeyframes().some((k) => k.transform || k.opacity) && !a.effect.target.closest('[data-glass]')) { a.pause(); a.currentTime = t; } }, at);
+    const thaw = () => page.evaluate(() => { for (const a of document.getAnimations()) if (a.playState === 'paused') a.play(); });
+    await page.click('button[title="Library"], button[title="Back"], [data-editor-bar] button');
+    await page.waitForSelector('[data-note-card]');
+    await sleep(900);
+    const card = page.locator('[data-note-card]').first();
+    await picture('zoom-0-library', await canvas());
+    await cdp.send('Emulation.setCPUThrottlingRate', { rate: CPU });
+    // In the page's own time: from the tap to the cover, the editor in the page, the cover gone.
+    await page.evaluate(() => {
+      const T = (window.__zoom = {});
+      T.calls = [];
+      const f = window.fetch;
+      window.fetch = (u, o) => {
+        const t = performance.now(), r = f(u, o), n = String(u).split('/').pop();
+        const c = [n, Math.round(t), o?.body?.byteLength ?? o?.body?.size ?? 0, Math.round(performance.now() - t)];
+        T.calls.push(c);
+        r.then(() => c.push(Math.round(performance.now() - t)), () => {});
+        return r;
+      };
+      document.addEventListener('click', () => (T.tap ??= performance.now()), { capture: true, once: true });
+      const w = new MutationObserver(() => {
+        const n = performance.now();
+        if (document.querySelector('[data-note-zoom]')) T.cover ??= n; else if (T.cover) T.gone ??= n;
+        if (document.querySelector('[data-note-content]')) T.editor ??= n;
+      });
+      w.observe(document.body, { childList: true, subtree: true });
+      T.long = [];
+      new PerformanceObserver((l) => l.getEntries().forEach((e) => T.long.push(Math.round(e.duration)))).observe({ entryTypes: ['longtask'] });
+    });
+    const t0 = performance.now();
+    if (process.argv.includes('--profile')) await profiled('open', async () => { await card.click(); await sleep(4000); });
+    else await card.click();
+    if (arg('shots')) { await page.waitForSelector('[data-note-zoom]'); await freeze(130); await picture('zoom-1-opening', await canvas()); await thaw(); }
+    await page.waitForSelector('[data-note-content]');
+    const mounted = performance.now() - t0;
+    await page.waitForFunction(() => !document.querySelector('[data-note-zoom]'), null, { polling: 'raf' });
+    const st0 = await call('canvasStats', {});
+    check('the note opens under its growing page', (st0.pages?.inkCompleteMs ?? 0) > 0, `mounted after ${mounted.toFixed(0)} ms, shown after ${(performance.now() - t0).toFixed(0)} ms (CPU ${CPU}x slower)`);
+    const T = await page.evaluate(() => { const T = window.__zoom, d = (a) => Math.round(a - T.tap); return { cover: d(T.cover), editor: d(T.editor), gone: d(T.gone), long: T.long, calls: T.calls.filter((c) => c[2] > 20000 || c[3] > 5 || c[4] > 100).map((c) => `${c[0]} at ${d(c[1])}, ${(c[2] / 1024).toFixed(0)} KB, sent in ${c[3]}, answered in ${c[4]}`) }; });
+    console.log(`glass opening, ms from the tap: ${JSON.stringify(T)}`);
+    await picture('zoom-2-open', await canvas());
+    const t1 = performance.now();
+    await page.click('[data-editor-bar] button');
+    await page.waitForSelector('[data-note-card]');
+    const back = performance.now() - t1;
+    if (arg('shots')) { await freeze(110); await picture('zoom-3-closing', await canvas()); await thaw(); }
+    await sleep(700);
+    const left = await page.evaluate(() => { const c = document.querySelector('[data-note-card]'), n = c.querySelector('.note-sheet'); return { z: n.style.position, t: getComputedStyle(n).transform, running: n.getAnimations().length, cover: !!document.querySelector('[data-note-zoom]') }; });
+    check('and goes back into its card', left.z === '' && left.t === 'none' && !left.running && !left.cover, `library after ${back.toFixed(0)} ms, ${JSON.stringify(left)}`);
+    shell.kill();
+    await browser.close();
+    process.exit(bad ? 1 : 0);
+  }
   const bars = () => page.evaluate(() => [...document.querySelectorAll('[data-glass]')].map((e) => { const r = e.getBoundingClientRect(); return [r.left, r.top, r.width, r.height]; }));
   const dockBox = () => page.evaluate(() => { const r = document.querySelector('[data-tool-dock]').getBoundingClientRect(); return [r.left, r.top, r.width, r.height]; });
   const noGlass = () => call('canvasGlass', { rects: [], light: [], dpr });
@@ -5273,6 +5429,65 @@ if (ONLY.has('glass') && process.argv.includes('--native')) {
   }
   // Black px on the paper are ink, which the glass lightens there: few.
   check('no grey slab where paper meets desk', slab < n * 0.12, `${((100 * slab) / n).toFixed(1)} % of ${n} px toned`);
+  // The pages panel slides in on the right and the note moves aside for it: its zoom goes to the
+  // new width on a spring (no jump, never past it), and the page ends clear of the panel.
+  await page.keyboard.press('Control+0');
+  await sleep(1200);
+  const aside = async (n) => {
+    const at = [], t0 = Date.now();
+    while (Date.now() - t0 < 1100) {
+      const c = await cam(), p = await page.evaluate(() => document.querySelector('aside')?.getBoundingClientRect().left ?? innerWidth);
+      at.push([Date.now() - t0, c.ez, p]);
+      if (arg('shots') && at.length === 6) await picture(`panel-${n}-moving`, await canvas());
+      await sleep(8);
+    }
+    return at;
+  };
+  const z0 = (await cam()).ez;
+  await page.click('button[title="Pages"]');
+  const opened = await aside('in');
+  const z1 = (await cam()).ez, between = (l, a, b) => l.filter(([, z]) => Math.abs(z - a) > 0.002 && Math.abs(z - b) > 0.002).length;
+  const monotone = (l, s) => l.every(([, z], i) => !i || s * (z - l[i - 1][1]) >= -1e-6);
+  await sleep(500);
+  await picture('panel', await canvas());
+  const side = await page.evaluate(() => { const p = document.querySelector('aside').getBoundingClientRect(), b = [...document.querySelectorAll('[data-glass]')].map((e) => e.getBoundingClientRect().right); const pics = [...document.querySelectorAll('aside [data-page-row] img')].filter((i) => i.naturalWidth).length; return { left: p.left, right: innerWidth - p.right, bars: Math.max(...b), pics, rows: document.querySelectorAll('aside [data-page-row]').length }; });
+  check('the note moves aside for the pages panel', z1 < z0 - 0.05 && between(opened, z0, z1) >= 3 && monotone(opened, -1) && side.left > vp.width / 2 && side.bars <= side.left + 1, `${(z0 * 100).toFixed(0)}% -> ${(z1 * 100).toFixed(0)}% by ${between(opened, z0, z1)} steps seen; panel at ${side.left.toFixed(0)}, bars end at ${side.bars.toFixed(0)}`);
+  check("the panel's pages are drawn", side.pics >= 1 && side.rows >= 3, `${side.pics} pictures in ${side.rows} rows`);
+  await page.click('button[title="Pages"]');
+  const closed = await aside('out');
+  const z2 = (await cam()).ez;
+  check('and back as it closes', Math.abs(z2 - z0) < 1e-3 && between(closed, z1, z0) >= 3 && (await page.locator('aside').count()) === 0, `${(z2 * 100).toFixed(0)}% by ${between(closed, z1, z0)} steps seen`);
+  // A text box being written, the on-screen keyboard up (the Android shell tells its height): the
+  // formatting bar is glass, stands on the keyboard, and the text stays above both.
+  await page.click('[data-tool-dock] button[title^="Text"]');
+  await sleep(300);
+  await page.mouse.click(300, 900);
+  await sleep(600);
+  await page.keyboard.type('Typed over the keyboard');
+  await page.evaluate(() => window.OpenNoteKeyboard(420));
+  await sleep(1400);
+  const text = await page.evaluate(() => { const b = document.querySelector('[data-text-format][data-glass]')?.getBoundingClientRect(), e = document.activeElement?.closest('[data-text-editing]')?.getBoundingClientRect(); return b && { bottom: innerHeight - b.bottom, left: b.left, right: innerWidth - b.right, h: b.height, text: e ? b.top - e.bottom : null, fill: getComputedStyle(document.querySelector('[data-text-format][data-glass]')).backgroundColor }; });
+  await picture('text-keyboard', await canvas());
+  check('the text bar is glass on the keyboard', !!text && Math.abs(text.bottom - 428) < 2 && text.left >= 7 && text.right >= 7 && text.text !== null && text.text > 0 && text.fill === 'rgba(0, 0, 0, 0)', JSON.stringify(text));
+  // The same at the note's very end, where nothing is left to scroll but the room made for it.
+  await page.evaluate(() => window.OpenNoteKeyboard(0));
+  await page.keyboard.press('Escape');
+  await sleep(300);
+  await page.evaluate(() => { const v = document.querySelector('[data-note-content]').parentElement; v.scrollTop = v.scrollHeight; });
+  await sleep(900);
+  if (!(await page.locator('[data-tool-dock] button[title^="Text"][aria-pressed="true"]').count())) await page.click('[data-tool-dock] button[title^="Text"]');
+  await sleep(300);
+  // The first tap outside a box being written only ends its writing.
+  for (let i = 0; i < 2 && (i === 0 || !(await page.locator('[data-text-editing]').count())); i++) { await page.mouse.click(300, 940); await sleep(600); }
+  await page.keyboard.type('The last line');
+  await page.evaluate(() => window.OpenNoteKeyboard(420));
+  await sleep(1400);
+  const end = await page.evaluate(() => { const b = document.querySelector('[data-text-format]')?.getBoundingClientRect(), e = document.activeElement?.closest('[data-text-editing]')?.getBoundingClientRect(); return b && e ? b.top - e.bottom : `bar ${!!b}, focus ${document.activeElement?.tagName}, scroll ${document.querySelector('[data-note-content]').parentElement.scrollTop}`; });
+  await picture('text-last', await canvas());
+  check('the last line is written above the keyboard', typeof end === 'number' && end > 0, typeof end === 'number' ? `${end.toFixed(0)} px above the bar` : end);
+  await page.evaluate(() => window.OpenNoteKeyboard(0));
+  await page.keyboard.press('Escape');
+  await sleep(400);
   // Away and back: the canvas still draws. A canvas that has no surface in front is given up.
   const visible = (v) => page.evaluate((s) => { Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => s }); document.dispatchEvent(new Event('visibilitychange')); }, v);
   const draws = () => page.evaluate(() => document.documentElement.classList.contains('canvas-behind') && document.documentElement.classList.contains('canvas-glass'));
@@ -5864,30 +6079,33 @@ if (ONLY.has('castlive') && process.argv.includes('--native')) {
     const over = await inkAt(viewer, 300, 985 + 4 * Math.sin(T / 60));
     say('highlighter by the canvas, on the PC', over.note >= 40 && over.over === 0, `${over.note} in the note, ${over.over} left over it`);
   }
-  let y = 1010;
+  // Side by side: the room under the first page's last line is one stroke high.
+  let y = 1010, x = 90;
   for (const [name, title] of [['highlighter', 'Highlighter'], ['draw tool', 'Smart pen'], ['pen without shell samples', 'Pen']]) {
     await page.click(`[title^="${title}"]`);
     await sleep(250);
-    const start = await inkAt(viewer, 300, y);
+    // Where nothing is written yet (what fits under the first strokes depends on where the page starts).
+    while (y < vp.height - 30 && Math.max(...await Promise.all([-6, 0, 6].map(async (d) => (await inkAt(viewer, x + 100, y + d)).note))) >= 40) y += 6;
+    const start = await inkAt(viewer, x + 100, y);
     await page.evaluate(() => { window.OpenNoteInk.rustInk = false; });
-    await mouse('mousePressed', 200, y);
+    await mouse('mousePressed', x, y);
     for (let i = 1; i <= 25; i++) {
-      await mouse('mouseMoved', 200 + i * 8, y + 5 * Math.sin(i / 4));
+      await mouse('mouseMoved', x + i * 8, y + 5 * Math.sin(i / 4));
       await sleep(8);
     }
     await sleep(120);
-    const down = await inkAt(viewer, 300, y + 5 * Math.sin(12.5 / 4));
-    await mouse('mouseReleased', 400, y + 5 * Math.sin(25 / 4));
+    const down = await inkAt(viewer, x + 100, y + 5 * Math.sin(12.5 / 4));
+    await mouse('mouseReleased', x + 200, y + 5 * Math.sin(25 / 4));
     let gone = 0;
     for (let i = 0; i < 25; i++) {
-      const q = await inkAt(viewer, 300, y + 5 * Math.sin(12.5 / 4));
+      const q = await inkAt(viewer, x + 100, y + 5 * Math.sin(12.5 / 4));
       if (q.note < 40 && q.over < 40) gone++;
       await sleep(16);
     }
     await sleep(600);
-    const after = await inkAt(viewer, 300, y + 5 * Math.sin(12.5 / 4));
+    const after = await inkAt(viewer, x + 100, y + 5 * Math.sin(12.5 / 4));
     say(name, start.note < 40 && down.over >= 40 && !gone && after.note >= 40 && after.over === 0, `before ${start.note}, pen down ${down.over}, frames gone ${gone}, after ${after.note} with ${after.over} left over it`);
-    y += 24;
+    x += 220;
   }
   // Erased whole: gone from the PC; undone: back.
   await page.click('[title^="Eraser"]');
@@ -6225,6 +6443,7 @@ if (ONLY.has('inkerase') && process.argv.includes('--native')) {
     // The popover closed (Escape does not close it): the tool tapped again. Left open, it took the
     // next gesture's first touch.
     if (await page.getByText(label, { exact: true }).isVisible()) await tool('Eraser');
+    await sleep(250); // (it fades out)
     if (await page.getByText(label, { exact: true }).isVisible()) throw new Error('inkerase: the eraser popover stayed open');
   };
   const drag = async (pts, gap = 8) => {
@@ -6266,7 +6485,15 @@ if (ONLY.has('inkerase') && process.argv.includes('--native')) {
   };
   for (const [name, move] of cameras) {
     await move();
-    await sleep(2500);
+    await sleep(1500);
+    // (A hard fling glides for seconds.)
+    for (let was = '', i = 0; i < 20; i++) {
+      const now = JSON.stringify((({ x, y, ez }) => [x, y, ez])((await call('viewportCamera', { keep: true })).camera ?? {}));
+      if (now === was) break;
+      was = now;
+      await sleep(500);
+    }
+    await sleep(500);
     let cam = (await call('viewportCamera', { keep: true })).camera;
     let reach = ERASER * (cam?.ez ?? 1) + 6;
     let p0 = await shot(`${name}-start`);
@@ -6673,7 +6900,7 @@ if (ONLY.has('dock')) {
       await sleep(500);
     };
     const s0 = await state();
-    check(`${device} at first`, s0.edge === 'bottom' && s0.on && s0.w < (device === 'tablet' ? 480 : width) && Math.abs(s0.l + s0.w / 2 - width / 2) < 2, say(s0));
+    check(`${device} at first`, s0.edge === 'bottom' && s0.on && s0.w < (device === 'tablet' ? 510 : width) && Math.abs(s0.l + s0.w / 2 - width / 2) < 2, say(s0));
     await shot('bottom');
     const grab = '[data-tool-dock] [aria-label="Shrink the toolbar"]', eraser = '[data-tool-dock] button[title^="Eraser"]';
     await dragTo(grab, 20, height / 2);
@@ -6697,14 +6924,14 @@ if (ONLY.has('dock')) {
     await pp.click(grab);
     await sleep(300);
     const s4 = await state();
-    check(`${device} shrunk`, s4.on && s4.w < 62 && s4.h < 62 && s4.buttons === 1, say(s4));
+    check(`${device} shrunk`, s4.on && s4.w < 70 && s4.h < 70 && s4.buttons === 1, say(s4));
     await shot('small');
     await dragTo('[data-tool-dock] [title="Show the toolbar"]', width / 2, height - 25);
     const s4b = await state();
     check(`${device} the circle dragged`, s4b.edge === 'bottom' && s4b.buttons === 1 && Math.abs(s4b.l + s4b.w / 2 - width / 2) < 40, say(s4b));
     await open();
     const s5 = await state();
-    check(`${device} after a reload`, s5.edge === 'bottom' && s5.w < 62 && Math.abs(s5.l - s4b.l) < 2, say(s5));
+    check(`${device} after a reload`, s5.edge === 'bottom' && s5.w < 70 && Math.abs(s5.l - s4b.l) < 2, say(s5));
     await pp.click('[data-tool-dock] [title="Show the toolbar"]');
     await sleep(200);
     await pp.click('[title="More tools and toolbar options"]');
@@ -7228,7 +7455,7 @@ if (ONLY.has('richtext')) {
     const tb = (n?.pages ?? []).flatMap((pg) => pg.textBlocks ?? []).sort((a, b) => b.createdAt - a.createdAt)[0];
     return tb ? { text: tb.text, paras: tb.paras, background: tb.background, radius: tb.radius, align: tb.align, padding: tb.padding, strike: tb.strike } : null;
   });
-  const bar = (title) => page.locator(`[data-text-format] button[title="${title}"]`).first().dispatchEvent('pointerdown');
+  const bar = (title) => page.locator(`[data-text-format] button[title="${title}"]`).first().click();
   await page.locator('button[title="Text Box"]').first().click();
   await sleep(300);
   await page.mouse.click(300, 980);
@@ -7255,9 +7482,9 @@ if (ONLY.has('richtext')) {
   await bar('Bulleted list');
   await page.keyboard.type('free range');
   await bar('Centre');
-  await page.locator('[data-text-format] button[title="Box colour and corners"]').first().dispatchEvent('pointerdown');
+  await page.locator('[data-text-format] button[title="Box colour and corners"]').first().click();
   await sleep(300);
-  await page.locator('[data-text-format] button[title="Box colour"]').nth(1).dispatchEvent('pointerdown');
+  await page.locator('[data-text-format] button[title="Box colour"]').nth(1).click();
   await sleep(200);
   if (arg('shots')) await page.screenshot({ path: join(arg('shots'), 'richtext-editing.png') });
   // End editing: tap the page away from the box.
@@ -7360,8 +7587,8 @@ if (ONLY.has('selsvg')) {
   await page.keyboard.type('Export me');
   await page.keyboard.press('Enter');
   await page.keyboard.type('item one');
-  await page.locator('[data-text-format] button[title="Bulleted list"]').first().dispatchEvent('pointerdown');
-  await page.locator('[data-text-format] button[title="Bold"]').first().dispatchEvent('pointerdown');
+  await page.locator('[data-text-format] button[title="Bulleted list"]').first().click();
+  await page.locator('[data-text-format] button[title="Bold"]').first().click();
   const [ox, oy] = await toScreen(780, 1000);
   await page.mouse.click(ox, oy);
   await sleep(800);

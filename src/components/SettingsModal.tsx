@@ -125,7 +125,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose: c
   };
 
   return (
-    <div className="fixed inset-0 bg-black/40 z-[60] flex items-end sm:items-center justify-center sm:p-4 overscroll-contain" data-no-pan data-viewport-hole>
+    <div className="scrim fixed inset-0 bg-black/40 z-[60] flex items-end sm:items-center justify-center sm:p-4 overscroll-contain" data-no-pan data-viewport-hole>
       <div role="dialog" aria-modal="true" aria-label="Settings" className="bg-ui-app rounded-t-[34px] sm:rounded-[34px] w-full sm:max-w-xl shadow-2xl dark:ring-1 dark:ring-white/10 overflow-hidden max-h-[calc(100dvh-16px)] flex flex-col">
         <div className="flex-shrink-0 px-4 h-[68px] flex items-center justify-between">
           <button onClick={onClose} title="Cancel" aria-label="Cancel" className="w-11 h-11 rounded-full flex items-center justify-center desk-button text-gray-900 dark:text-gray-100">

@@ -141,7 +141,7 @@ pub fn call(method: &str, meta: &str, data: &[u8]) -> Result<(String, Vec<u8>), 
         "geometry" => geometry(meta, data),
         "liveReplay" => live_replay(meta),
         "liveShell" => live_shell(meta),
-        "renderThumbnail" => render_thumbnail(meta),
+        "inkPicture" => document_service::ink_picture(meta, data),
         "canvasRender" => canvas_service::canvas_render(meta),
         "canvasScene" => canvas_service::canvas_scene(meta),
         "canvasSceneBin" => canvas_service::canvas_scene_bin(meta, data),
@@ -338,66 +338,6 @@ fn live_shell(meta: &str) -> Result<(String, Vec<u8>), String> {
     Ok((json!({ "points": n }).to_string(), Vec::new()))
 }
 
-#[derive(Deserialize)]
-struct RenderThumbReq {
-    width: usize,
-    height: usize,
-    #[serde(rename = "paperStyle")]
-    paper_style: Option<String>,
-    #[serde(rename = "paperColor")]
-    paper_color: Option<String>,
-    strokes: Vec<Stroke>,
-}
-
-fn render_thumbnail(meta: &str) -> Result<(String, Vec<u8>), String> {
-    let t0 = clock_ms();
-    let req: RenderThumbReq =
-        serde_json::from_str(meta).map_err(|e| format!("renderThumbnail request: {e}"))?;
-    if req.width == 0 || req.height == 0 {
-        return Err("invalid dimensions".into());
-    }
-
-    let p_style = match req.paper_style.as_deref() {
-        Some("ruled") => Some(model::PaperStyle::Ruled),
-        Some("lines") => Some(model::PaperStyle::Lines),
-        Some("grid") => Some(model::PaperStyle::Grid),
-        Some("graph") => Some(model::PaperStyle::Graph),
-        Some("dots") => Some(model::PaperStyle::Dots),
-        Some("blank") | None => Some(model::PaperStyle::Blank),
-        _ => Some(model::PaperStyle::Ruled),
-    };
-
-    let p_color = req
-        .paper_color
-        .map(|c| {
-            if c.starts_with('#') {
-                model::PaperColor::Hex(c)
-            } else {
-                model::PaperColor::Name(c)
-            }
-        })
-        .unwrap_or_else(|| model::PaperColor::Name("white".to_string()));
-
-    let mut buf = renderer::PixelBuffer::new(req.width, req.height);
-    let scale = (req.width as f64 / 816.0).min(req.height as f64 / 1056.0);
-    let renderer = renderer::Renderer::new(scale, 0.0, 0.0);
-
-    let mut ops = Vec::new();
-    for s in &req.strokes {
-        ops.extend(renderer::builder::build_stroke_ops(s));
-    }
-
-    renderer.render_scene(&mut buf, &ops, p_style, Some(&p_color));
-
-    let reply_meta = json!({
-        "width": req.width,
-        "height": req.height,
-        "ms": clock_ms() - t0,
-    });
-
-    Ok((reply_meta.to_string(), buf.data))
-}
-
 fn select_in_rect(meta: &str) -> Result<(String, Vec<u8>), String> {
     #[derive(Deserialize)]
     struct Req {
@@ -498,7 +438,7 @@ fn text_render(meta: &str) -> Result<(String, Vec<u8>), String> {
 /// `text` feature: the page asks before handing Rust its text boxes).
 fn info() -> String {
     #[allow(unused_mut)]
-    let mut methods = vec!["info", "liveHighlighter", "geometry", "liveReplay", "renderThumbnail", "canvasRender", "canvasScene", "canvasSceneBin", "canvasFrame", "canvasSelection", "canvasOverlay", "shellErase", "canvasImage", "canvasImageStatus", "canvasStats", "canvasForget", "canvasBudget", "viewportLayout", "viewportSet", "viewportCamera", "viewportTouch", "viewportPen", "viewportShown", "viewportTrace", "documentPage", "documentNote", "documentChange", "documentSelect", "documentStatus", "documentEraseCheck", "documentErase", "documentTake", "documentTransform", "documentTransformCheck", "documentSnapCheck", "documentDrawCheck", "documentDraw", "documentSnap", "documentPen", "documentHandle", "fontCensus", "pdfRegister", "pdfPicture", "pdfImage", "pdfForget", "mathPicture", "editorConfig", "editorTouch", "editorKey", "editorUndo", "editorRedo", "editorState", "storeOpen", "storeListNotes", "storeGetNote", "storeSaveNote", "storeDeleteNote", "storeSaveFolders", "storeSaveTags", "storePutFile", "storeGetFile", "storeOpenNoteInCanvas", "storeSaveActive", "selectInRect", "selectInLasso", "selectionBounds", "transformPageItems", "shapeHandles", "moveShapeHandle", "snapStroke", "uiThemeTokens", "uiLayoutCompute", "uiFormatPill"];
+    let mut methods = vec!["info", "liveHighlighter", "geometry", "liveReplay", "inkPicture", "canvasRender", "canvasScene", "canvasSceneBin", "canvasFrame", "canvasSelection", "canvasOverlay", "shellErase", "canvasImage", "canvasImageStatus", "canvasStats", "canvasForget", "canvasBudget", "viewportLayout", "viewportSet", "viewportCamera", "viewportTouch", "viewportPen", "viewportShown", "viewportTrace", "documentPage", "documentNote", "documentChange", "documentSelect", "documentStatus", "documentEraseCheck", "documentErase", "documentTake", "documentTransform", "documentTransformCheck", "documentSnapCheck", "documentDrawCheck", "documentDraw", "documentSnap", "documentPen", "documentHandle", "fontCensus", "pdfRegister", "pdfPicture", "pdfImage", "pdfForget", "mathPicture", "editorConfig", "editorTouch", "editorKey", "editorUndo", "editorRedo", "editorState", "storeOpen", "storeListNotes", "storeGetNote", "storeSaveNote", "storeDeleteNote", "storeSaveFolders", "storeSaveTags", "storePutFile", "storeGetFile", "storeOpenNoteInCanvas", "storeSaveActive", "selectInRect", "selectInLasso", "selectionBounds", "transformPageItems", "shapeHandles", "moveShapeHandle", "snapStroke", "uiThemeTokens", "uiLayoutCompute", "uiFormatPill"];
     #[cfg(feature = "text")]
     methods.extend(["textPicture", "textCheck", "textHit", "textCaret", "textEdit"]);
     json!({ "version": VERSION, "methods": methods }).to_string()

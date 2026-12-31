@@ -56,7 +56,8 @@ entry point from a JVM). On 2026-11-12 the headless emulator (`on20x9`, swiftsha
 crashed as this build started (qemu itself, exit 139): the Android side is checked from the JVM. On
 2026-12-30 it ran the app and its native canvas (`-no-window -gpu swiftshader_indirect
 -no-snapshot-save`): touches with `input touchscreen|stylus swipe`; its first use of the live canvas
-stalls the UI thread ~1.5 s (shader compilation in software), which no device does.
+stalls the UI thread ~1.5 s (shader compilation in software), which no device does. On 2026-12-31 it
+crashed (exit 139) each time the pages panel opened over the canvas: `-gpu host -no-snapshot` does not.
 
 ## Native live ink
 
@@ -231,6 +232,11 @@ Smoothness lives in the camera, which the DOM and the canvas share; never in one
   first (3.2.0 left such PDF pages blank). Rust holds the 4 PDFs used last (`PDFS_HELD`), none once
   the note closes. `--native --only nativepdf [--shots <dir>]` (fit, zoomed and preview against
   pdf.js's drawing, annotations, exactly one page left to pdf.js).
+  Every PDF page's picture is in the scene from the start (pdfBases.ts), and the canvas has it drawn
+  as it comes near (canvas textures.rs `prepare`: a screen ahead, what left the view dropped, a
+  page first as a draft a third the size): asked for by PdfBackground alone, near the page's own
+  view, which stays behind while fingers move the note, a hard fling showed 39% of the pages and
+  blanks up to 2.7 s after it. `--native --only pdfscroll` (60 pages: 100% through each).
   Text boxes, formulas and TikZ are the canvas's too (services/blockPictures.ts): each block near
   the view is written as the SVG export writes it (`layerSvg`), drawn into a PNG at the zoom the
   view rests at and placed in its z-order as a picture (`blk:` ids, turned as the block); the page
@@ -417,6 +423,11 @@ Smoothness lives in the camera, which the DOM and the canvas share; never in one
   Android sends 0 (not known: `getTouchMajor` is not measured on the devices). On the page a wide or
   cancelled touch is no finger tap (useViewport): two of a palm's contacts undid the last stroke
   (`--only palmtap`). `a_hand_resting_to_write_leaves_the_page_still_and_fingers_move_it`.
+- Two fingers' samples come one after the other: between those of one moment a fast scroll's spread
+  is off by a whole step, taken for a pinch until 3.2.5 (each hard two-finger fling zoomed out by a
+  tenth). A pinch engages once the other finger's sample, or the same one's next, shows it too
+  (`Pinch::seen`). Both lifting at once keep their speed (`lifted`): the flick stopped dead. In the page's
+  gestures too. `two_fingers_flung_together_do_not_zoom`.
 - Three fingers or more (a palm, the three-finger redo tap, the system's gestures) leave the
   content still: no pan, no glide (crates/viewport `moved` and useViewport's onMove alike;
   `three_fingers_or_more_leave_the_page_still`). A gesture whose camera moved less than
@@ -656,12 +667,14 @@ show the iPad's compositing cost).
   what is drawn or saved can run side by side (four at a time on this PC; eight hit time limits);
   those that time frames (rustcamera, cameracoherence, nativecanvas, the plain bench) run alone.
   `--native --only rustcamera` needs a real GPU (the AMD line below): in software Chromium stops
-  answering at its deepest zooms (3.2.2 as well). Its "zoom out" misses the page's zoom by
-  0.001-0.002 in most runs, 3.2.2 included: compare with the release before chasing.
+  answering at its deepest zooms (3.2.2 as well). Its zooms are the page's own exactly since
+  3.2.6 (`Viewport::real`: a pinch begins from where the fingers really are); "zoom in"'s place (2 px)
+  and "pan"'s DOM (a page that does not follow) still fail, as does `cameracoherence`'s verdict, in
+  3.2.5 as well: compare with the release before chasing.
   Extra scenarios: `--only canvasmem` (canvas backing memory per zoom; keep every canvas under
   WebKit's GPU limit, 5120x2880 px), `--only stress` (40 zoom/scroll rounds: nothing may pile up),
   and with `--shots <dir>`: `selshots` (an enlarged selection, zoomed in), `dragshots` (resizing a
-  selection, zoomed in), `selbar` (the lasso's bar: SelectionBar.tsx, a 44 px glass pill of six
+  selection, zoomed in), `selbar` (the lasso's bar: SelectionBar.tsx, a 52 px glass pill of six
   buttons at most, 12 px above the selection's frame and rotate handle or below it, clear of the
   top bars and the dock, faded out with no touches while the view moves or the selection is
   dragged, placed again 140 ms after it rests; tablet and phone), `liveshots` (a stroke while the pen is down and after: they must match).
@@ -723,8 +736,8 @@ show the iPad's compositing cost).
   baseline (a release's worktree) and the change measured alike.
 - `--only tapshots [--steps 0,4,7]`: a held selection (GPU ink) against the page's ink at several zooms;
   each GPU drag / pinch logs `gl-geometry` (canvas, buffer, scale) to the crash report.
-- Android's web view gives the scroll view real 8 px scrollbars (the styled `::-webkit-scrollbar` in
-  index.css), headless Chromium overlay ones: there the scroll view's box is 8 px larger than its
+- Android's web view gives scroll views real 8 px scrollbars (the styled `::-webkit-scrollbar` in
+  index.css; none on the note for a finger since 3.2.6, `.note-scroll`), headless Chromium overlay ones: there the scroll view's box is 8 px larger than its
   clientWidth / clientHeight. Anything drawn over it is sized and placed from its own box (the GPU
   canvases drew for the scroll view's box into a canvas of its client size: ink 0.6% smaller while
   dragged or pinched). `BENCH_GUTTER=1` (tapshots) reproduces the scrollbars.
@@ -818,8 +831,14 @@ show the iPad's compositing cost).
   PencilKit's palette); kept per device in localStorage `opennote_dock_v1`. A drag is heard on the
   window (a fast first step already leaves the bar). `--only dock [--shots <dir>]`. Bars along the bottom (paste, zoom) stand above a
   bottom dock (Editor `dockLift`); the selection bar floats by the selection (`--only selbar`).
-  While the pages panel stands beside the note (from `md`), the editor's root carries `--pages-w`: the
-  top bar and the dock keep clear of it (they lay under it), the title shrinking first.
+  The pages panel (PageManager.tsx) stands on the right, beside the note from `md` up, and the note
+  moves aside: the editor's root carries `--pages-w` (the bars keep clear of it), and the camera
+  glides to the narrower fit (viewport `ease_from`, `smooth` in `viewportSet`; a rotation does not
+  glide). Only the rows near its window are in the DOM, and its previews are pictures drawn by Rust
+  (`inkPicture`, crates/renderer picture.rs; the open note's strokes go by key): until 3.2.5 it built
+  every page and drew each on the main thread, 1.4 s of it at CPU 4x. `--native --only nativecost`
+  (parts `pages-open`, `-write`, `-scroll`, `-close`), `--only thumbcompare` (Rust's previews
+  against the page's own drawing), `--native --only glass` (the note moving aside).
   Menus, popovers and the pages panel are `.glass-panel` (opaque: handwriting showed through the
   glass), bars and docks `.glass-pill`. On/off settings are `components/Switch.tsx`; headings are in
   sentence case, blue is the one accent. The library shows notes as sheets of paper (`.note-sheet`,
@@ -944,6 +963,26 @@ show the iPad's compositing cost).
   any display change (rotation, cutout overlays on API 35). Android 10 (the owner's Oppo A53s):
   AVD `a53s` (720x1600, API 29, the "tall" cutout overlay); its WebView is Chrome 74, so test with
   `npx vite build --target chrome74` + `npx cap sync android` + assembleDebug (never release that).
+- Movement (all by transform and opacity, so the compositor's; `prefers-reduced-motion` honoured):
+  `elastic.ts` is the one spring of the glass (`useElastic(ref)`: a bar gives under the finger, leans
+  after it and springs back); `GlassSlider.tsx` every slider; `popMotion.ts` how menus, dialogs and
+  sheets come and go: a menu (`OnScreen`) grows out of the tap, a scrim carries the class `scrim`,
+  and one React took out is put back for the 0.2 s it takes to leave (`data-leaving`): nothing to do
+  in each. An animation keeps the element's own transform (a menu centred by `translate` jumped half its
+  width), one made again in its place does not move, and `fitOnScreen` measures past the opening and
+  the dock's glide (`data-rest`): measured mid-way, a phone's menu ended half off the screen. `noteZoom.ts`: a note grows out of its card and goes back into it; its cover goes once the
+  canvas has the ink. `--native --only notezoom [--shots <dir>]` (it prints the opening's long tasks).
+- A long page goes to Rust's copy in parts (rustCore `docSendWhole`, `more`): its blocks at once,
+  its strokes once the note's ink is drawn. One call of 21 MB held the main thread 0.67 s (CPU 4x)
+  as the bench note opened, and everything asked of Rust after it. Text pictures wait for the
+  blocks only (`docBlocks`), all else for the whole.
+- The content has room above the first page for the bars (Editor `top`, `BAR_ROOM`): a note's first
+  line, a PDF's title, lay under them. A jump to a page puts its top below them too.
+- The on-screen keyboard's height is `services/keyboard.ts` (`window.OpenNoteKeyboard(px)`: MainActivity
+  sends it with the insets; elsewhere the visual viewport). The text bar stands on it, as iOS's
+  input accessory, and the line being written is scrolled above both, the last page's too (room
+  under the content meanwhile). `--native --only glass`. With the Text tool a finger places and opens
+  boxes also where fingers only scroll (CanvasPage `fingerTap`); the device's back ends the writing first.
 - The device's back (Android button or gesture) goes back one step: whatever can be closed
   registers with `useBack(active, close)` (src/services/backStack.ts) while shown, MainActivity
   asks `window.OpenNoteBack()`, which closes the newest (menus, popovers, dialogs, sheets, the pages

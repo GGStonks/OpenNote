@@ -1,5 +1,6 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Loader2 } from 'lucide-react';
+import { growFrom, shrinkInto } from './components/noteZoom';
 import { LibraryView } from './components/LibraryView';
 import { Editor } from './components/Editor';
 import { SettingsModal } from './components/SettingsModal';
@@ -355,6 +356,15 @@ export const App: React.FC = () => {
     if (hasNativeCanvas() && !nativeCanvasShown) void rustSetCanvasFrame({ clear: deskRgba(), pages: [] });
   }, [nativeCanvasShown]);
 
+  // A note grows out of its card and goes back into it (components/noteZoom.ts).
+  const libraryRef = useRef<HTMLDivElement>(null);
+  const lastNoteRef = useRef<string | null>(null);
+  useLayoutEffect(() => {
+    const last = lastNoteRef.current;
+    lastNoteRef.current = openNoteId;
+    if (last && !openNoteId && libraryRef.current) shrinkInto(libraryRef.current, last);
+  }, [openNoteId]);
+
   if (notes === null) {
     // The start-up logo, where and as large as the launch screens draw it (index.html, Android's
     // launch_icon.xml: 128 px in the middle of the screen), with the spinner below it.
@@ -382,12 +392,13 @@ export const App: React.FC = () => {
         </ErrorBoundary>
       ) : (
         <LibraryView
+          rootRef={libraryRef}
           notes={notes}
           folders={folders}
           tags={tags}
           selectedFolderId={selectedFolderId}
           onSelectFolder={setSelectedFolderId}
-          onOpenNote={setOpenNoteId}
+          onOpenNote={(id, card) => void growFrom(card, () => setOpenNoteId(id))}
           onCreateNote={createNote}
           onDeleteNote={removeNote}
           onDuplicateNote={duplicateNote}

@@ -85,8 +85,8 @@ export const UpdatePrompt: React.FC<{ enabled: boolean; autoOta?: boolean }> = (
   if (phase.kind === 'offer') {
     const mb = phase.rel.asset.size ? ` (${(phase.rel.asset.size / 1048576).toFixed(1)} MB)` : '';
     return (
-      <div data-no-pan data-viewport-hole className="fixed inset-0 z-[900] bg-black/40 flex items-center justify-center p-4" onClick={() => setPhase({ kind: 'idle' })}>
-        <div className="glass-panel rounded-[34px] w-full max-w-[340px] p-4 pop-enter" onClick={(e) => e.stopPropagation()}>
+      <div data-no-pan data-viewport-hole className="scrim fixed inset-0 z-[900] bg-black/40 flex items-center justify-center p-4" onClick={() => setPhase({ kind: 'idle' })}>
+        <div className="glass-panel rounded-[34px] w-full max-w-[340px] p-4" onClick={(e) => e.stopPropagation()}>
           <div className="px-2 pt-2 mb-1.5">
             <div className="font-semibold text-[17px] leading-snug text-gray-900 dark:text-gray-100">OpenNote {phase.rel.version} is available</div>
             <div className="text-[13px] text-gray-500 dark:text-gray-400">You have {__APP_VERSION__}</div>

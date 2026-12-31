@@ -417,12 +417,6 @@ export function sheetSlice(surface: NotePage, box: SheetBox): NotePage {
   };
 }
 
-/** The same, moved to the page's own frame (0,0 = its top-left corner): thumbnails. */
-export function sheetView(surface: NotePage, box: SheetBox): NotePage {
-  const s = sheetSlice(surface, box);
-  return { ...s, ...translate({ strokes: s.strokes, latexBlocks: s.latexBlocks, textBlocks: s.textBlocks ?? [], imageBlocks: s.imageBlocks ?? [] }, -box.left, -box.top) };
-}
-
 /** Pen strokes a page owns ("Page → LaTeX"). */
 export function sheetStrokes(d: NoteDocument, layout: SurfaceLayout, k: number): Stroke[] {
   return ownership(d.pages[0], layout)[k]?.strokes ?? [];

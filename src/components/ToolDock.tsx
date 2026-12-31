@@ -1,6 +1,7 @@
 import React, { RefObject, useCallback, useLayoutEffect, useRef, useState } from 'react';
 import { PALM_RADIUS } from '../editor/viewportMath';
 import { haptic } from '../platform';
+import { BOUNCY, Springs, useElastic } from './elastic';
 import { BARS_MOVED, syncGlass, useGlass } from '../services/nativeGlass';
 
 export type DockEdge = 'bottom' | 'left' | 'right';
@@ -68,29 +69,38 @@ export const DockFrame: React.FC<{
 }> = ({ dockRef, prefs, onPrefs, onDragStart, children }) => {
   const area = useRef<HTMLDivElement>(null);
   const from = useRef<DOMRect | null>(null);
-  const drag = useRef<{ id: number; x: number; y: number; on: boolean; hold: boolean; pull: boolean; stop: () => void } | null>(null);
+  /** The finger's speed as it let go (px a second). */
+  const thrown = useRef<number[]>([0, 0]);
+  const drag = useRef<{ at: number; dx: number; dy: number; id: number; x: number; y: number; on: boolean; hold: boolean; pull: boolean; stop: () => void } | null>(null);
   useGlass(dockRef);
+  useElastic(dockRef, baseTransform(prefs));
 
   // Let go: it glides from where the finger left it to its new place.
   useLayoutEffect(() => {
     const el = dockRef.current, a = from.current;
     from.current = null;
     const rest = () => {
+      delete el?.dataset.gliding;
+      delete el?.dataset.rest;
       syncGlass();
       window.dispatchEvent(new Event(BARS_MOVED));
     };
     if (!el || !a) return rest();
     const b = el.getBoundingClientRect(), base = baseTransform(prefs);
     const dx = a.left + a.width / 2 - b.left - b.width / 2, dy = a.top + a.height / 2 - b.top - b.height / 2;
-    const still = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-    if (still || !el.animate) return rest();
-    const glide = el.animate([{ transform: `translate(${dx}px, ${dy}px) ${base}` }, { transform: base }], { duration: 320, easing: 'cubic-bezier(0.22, 1, 0.36, 1)' });
-    const follow = () => {
+    // Where it comes to rest: a menu opened meanwhile is placed for there (onScreen.tsx).
+    el.dataset.rest = base;
+    // It springs there from the finger's own speed, as glass let go does.
+    const glide = new Springs([dx, dy], ([x, y]) => {
+      el.style.transform = `translate(${x.toFixed(2)}px, ${y.toFixed(2)}px) ${base}`;
       syncGlass();
-      if (glide.playState === 'running') requestAnimationFrame(follow);
+    }, rest, 0.2);
+    glide.to([0, 0], BOUNCY, thrown.current);
+    return () => {
+      glide.stop();
+      delete el.dataset.rest;
+      el.style.transform = base;
     };
-    follow();
-    glide.onfinish = glide.oncancel = rest;
   }, [prefs, dockRef]);
 
   useLayoutEffect(() => () => drag.current?.stop(), []);
@@ -112,7 +122,8 @@ export const DockFrame: React.FC<{
       window.removeEventListener('pointerup', end);
       window.removeEventListener('pointercancel', end);
     };
-    drag.current = { id: e.pointerId, x: e.clientX, y: e.clientY, on: false, hold: !grabber, pull: e.pointerType !== 'pen', stop };
+    thrown.current = [0, 0];
+    drag.current = { at: performance.now(), dx: 0, dy: 0, id: e.pointerId, x: e.clientX, y: e.clientY, on: false, hold: !grabber, pull: e.pointerType !== 'pen', stop };
     window.addEventListener('pointermove', move);
     window.addEventListener('pointerup', end);
     window.addEventListener('pointercancel', end);
@@ -148,6 +159,11 @@ export const DockFrame: React.FC<{
       }
       begin();
     }
+    // Its speed over the last tenth of a second or so.
+    const now = performance.now(), dt = Math.max(1, now - d.at) / 1000, k = Math.min(1, dt / 0.06);
+    const most = (v: number) => Math.max(-2400, Math.min(2400, v));
+    thrown.current = [most(thrown.current[0] + ((dx - d.dx) / dt - thrown.current[0]) * k), most(thrown.current[1] + ((dy - d.dy) / dt - thrown.current[1]) * k)];
+    Object.assign(d, { at: now, dx, dy });
     el.style.transform = `translate(${dx}px, ${dy}px) ${baseTransform(prefs)}`;
     syncGlass();
   };
@@ -157,7 +173,10 @@ export const DockFrame: React.FC<{
     d.stop();
     drag.current = null;
     if (!d.on || !el) return;
+    if (performance.now() - d.at > 80) thrown.current = [0, 0];
+    // Until it rests the bar's own give (useElastic) keeps off.
     delete el.dataset.loose;
+    el.dataset.gliding = '';
     // The click that ends a drag is no tap on a tool.
     const eat = (ev: Event) => { ev.stopPropagation(); ev.preventDefault(); };
     window.addEventListener('click', eat, { capture: true, once: true });
@@ -179,7 +198,7 @@ export const DockFrame: React.FC<{
   return (
     <div
       ref={area}
-      className="fixed z-40 pointer-events-none top-[calc(4.5rem+var(--sa-top))] bottom-[calc(0.875rem+var(--sa-bottom))] left-[calc(0.75rem+var(--sa-left)+var(--pages-w,0px))] right-[calc(0.75rem+var(--sa-right))]"
+      className="fixed z-40 pointer-events-none top-[calc(4.5rem+var(--sa-top))] bottom-[calc(0.875rem+var(--sa-bottom))] left-[calc(0.75rem+var(--sa-left))] right-[calc(0.75rem+var(--sa-right)+var(--pages-w,0px))]"
     >
       <div
         ref={dockRef}
@@ -212,7 +231,7 @@ export const DockGrabber: React.FC<{ vertical: boolean; onMinimise: () => void }
     data-dock-grabber
     title="Drag to move the toolbar, tap to shrink it"
     aria-label="Shrink the toolbar"
-    className={`flex-shrink-0 flex items-center justify-center rounded-full text-gray-500 dark:text-gray-400 ${vertical ? 'h-7 w-10 sm:h-9 sm:w-[46px]' : 'w-7 h-10 sm:w-9 sm:h-[46px]'}`}
+    className={`flex-shrink-0 flex items-center justify-center rounded-full text-gray-500 dark:text-gray-400 ${vertical ? 'h-7 w-10 sm:h-9 sm:w-[52px]' : 'w-7 h-10 sm:w-9 sm:h-[52px]'}`}
   >
     <span className={`rounded-full bg-current opacity-60 ${vertical ? 'h-[5px] w-[22px]' : 'w-[5px] h-[22px]'}`} />
   </button>

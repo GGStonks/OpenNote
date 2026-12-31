@@ -1,10 +1,11 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { CloseButton } from './CloseButton';
 import { BTN_SECONDARY } from './look';
-import { Bookmark, CheckCircle2, Circle, ClipboardCopy, ClipboardPaste, CopyPlus, GripVertical, Palette, Plus, Scissors, Trash2, ChevronDown, Check } from 'lucide-react';
+import { Bookmark, CheckCircle2, Circle, ClipboardCopy, ClipboardPaste, CopyPlus, GripVertical, MoreHorizontal, Palette, Plus, Scissors, Trash2 } from 'lucide-react';
 import { NoteDocument, NotePage } from '../types';
 import { SetupPatch, hasOwnSetup } from '../editor/pageSetup';
-import { SheetBox, SurfaceLayout, sheetView } from '../editor/sheets';
+import { SheetBox, SurfaceLayout, sheetSlice } from '../editor/sheets';
+import { useBack } from '../services/backStack';
 import { PageThumb } from './NoteThumb';
 import { PaperPicker, PaperValues } from './PaperPicker';
 
@@ -26,10 +27,19 @@ interface PageManagerProps {
   onBookmark: (ids: ReadonlySet<string>, on: boolean) => void;
   onAddPage: () => void;
   onClose: () => void;
+  /** Closed, on its way off the screen. */
+  leaving: boolean;
 }
 
-const THUMB_W = 148;
-const THUMB_MAX_H = 192;
+const THUMB_W = 176;
+const THUMB_MAX_H = 228;
+/** Under a page's picture: its number. Between rows. */
+const LABEL_H = 24;
+const ROW_GAP = 14;
+/** The list's padding. */
+const LIST_PAD = 14;
+/** Rows kept ready beyond the list's edges (px): a flick shows pages, not blanks. */
+const AHEAD = 320;
 const THUMB_THROTTLE_MS = 350;
 
 function useThrottled<T>(value: T, ms: number): T {
@@ -61,25 +71,41 @@ function useIsMobile(): boolean {
   return mobile;
 }
 
-const LiveThumb: React.FC<{ surface: NotePage; box: SheetBox; root: Element | null; maxW?: number }> = ({ surface, box, root, maxW = THUMB_W }) => {
-  const page = useMemo(() => sheetView(surface, box), [surface, box]);
-  const scale = Math.min(maxW / box.width, THUMB_MAX_H / box.height);
+/** The page's scale in the panel. */
+const thumbScale = (box: SheetBox, maxW: number) => Math.min(maxW / box.width, THUMB_MAX_H / box.height);
+
+const same = <T,>(a: readonly T[] | undefined, b: readonly T[] | undefined) => a === b || (!!a && !!b && a.length === b.length && a.every((x, i) => x === b[i]));
+
+/**
+ * One page of the open note. `near`: what the note holds around the rows shown. The page is the one
+ * drawn before while nothing on it changed: a stroke elsewhere draws nothing here again.
+ */
+const LiveThumb: React.FC<{ near: NotePage; box: SheetBox; root: Element | null; maxW: number }> = ({ near, box, root, maxW }) => {
+  const held = useRef<NotePage | null>(null);
+  const page = useMemo(() => {
+    const now = sheetSlice(near, box), was = held.current;
+    if (was && same(was.strokes, now.strokes) && same(was.latexBlocks, now.latexBlocks) && same(was.textBlocks, now.textBlocks) && same(was.imageBlocks, now.imageBlocks)) return was;
+    return (held.current = now);
+  }, [near, box]);
+  const offset = useMemo(() => ({ x: -box.left, y: -box.top }), [box.left, box.top]);
   return (
     <PageThumb
       page={page}
+      offset={offset}
       width={box.width}
       height={box.height}
       paperStyle={box.paperStyle}
       paperColor={box.paperColor}
       patternColor={box.patternColor}
       pdf={box.pdf}
-      scale={scale}
+      scale={thumbScale(box, maxW)}
       root={root}
     />
   );
 };
 
-const BAR_BTN = 'flex-1 min-w-0 h-11 flex items-center justify-center rounded-full transition active:scale-90 disabled:opacity-30 disabled:active:scale-100 hover:bg-black/5 dark:hover:bg-white/10';
+const BAR_BTN = 'flex-1 min-w-0 h-[52px] flex flex-col items-center justify-center gap-0.5 rounded-[14px] text-[11px] font-medium transition active:scale-95 disabled:opacity-35 disabled:active:scale-100 hover:bg-black/5 dark:hover:bg-white/10';
+const MENU_ROW = 'w-full h-11 px-4 flex items-center justify-between gap-3 text-[15px] text-left disabled:opacity-35 active:bg-black/5 dark:active:bg-white/10';
 
 export const PageManager: React.FC<PageManagerProps> = (p) => {
   const { doc, layout, selected, setSelected } = p;
@@ -89,22 +115,76 @@ export const PageManager: React.FC<PageManagerProps> = (p) => {
   const [selectMode, setSelectMode] = useState(false);
   const [onlyMarked, setOnlyMarked] = useState(false);
   const [paperOpen, setPaperOpen] = useState(false);
+  const [moreOpen, setMoreOpen] = useState(false);
+  useBack(moreOpen, () => setMoreOpen(false));
   const listRef = useRef<HTMLDivElement>(null);
   const [listEl, setListEl] = useState<HTMLDivElement | null>(null);
-  const items = useRef(new Map<string, HTMLDivElement>());
   const anchor = useRef<string | null>(null);
 
   const setups = layout.sheets;
   const count = selected.size;
 
-  useEffect(() => {
-    const id = pages[p.currentPage]?.id;
-    const el = id ? items.current.get(id) : null;
+  // Where each page's row is, worked out rather than laid out: only the rows near the list's window
+  // are in the DOM. A long note's pages all there made each stroke and each scroll the browser's
+  // work for every one of them.
+  const maxW = isMobile ? 150 : THUMB_W;
+  const cols = isMobile ? 2 : 1;
+  const rows = useMemo(() => {
+    const at: { i: number; top: number; h: number; col: number }[] = [];
+    let y = 0, line: number[] = [];
+    const flush = () => {
+      if (!line.length) return;
+      const h = Math.max(...line.map((i) => setups[i].height * thumbScale(setups[i], maxW))) + LABEL_H;
+      line.forEach((i, col) => at.push({ i, top: y, h, col }));
+      y += h + ROW_GAP;
+      line = [];
+    };
+    pages.forEach((pg, i) => {
+      if (!setups[i] || (onlyMarked && !pg.bookmarked)) return;
+      line.push(i);
+      if (line.length === cols) flush();
+    });
+    flush();
+    return { at, height: y };
+  }, [pages, setups, onlyMarked, maxW, cols]);
+  /** The rows shown: from, to (indices in `rows.at`). */
+  const [range, setRange] = useState<[number, number]>([0, 0]);
+  const measure = () => {
     const list = listRef.current;
-    if (!el || !list) return;
-    const r = el.getBoundingClientRect(), l = list.getBoundingClientRect();
-    if (r.top < l.top || r.bottom > l.bottom) list.scrollTop += r.top - l.top - l.height / 2 + r.height / 2;
-  }, [p.currentPage]);
+    if (!list) return;
+    const y0 = list.scrollTop - AHEAD, y1 = list.scrollTop + list.clientHeight + AHEAD;
+    // The first row ending below the window's top; rows go down the list in order.
+    let a = 0, b = rows.at.length;
+    while (a < b) {
+      const m = (a + b) >> 1;
+      if (rows.at[m].top + rows.at[m].h < y0) a = m + 1;
+      else b = m;
+    }
+    let end = a;
+    while (end < rows.at.length && rows.at[end].top <= y1) end++;
+    setRange((r) => (r[0] === a && r[1] === end ? r : [a, end]));
+  };
+  useLayoutEffect(() => {
+    const row = rows.at.find((r) => r.i === p.currentPage), list = listRef.current;
+    if (row && list && (row.top < list.scrollTop || row.top + row.h > list.scrollTop + list.clientHeight)) list.scrollTop = row.top - (list.clientHeight - row.h) / 2;
+    measure();
+  }, [p.currentPage]); // eslint-disable-line react-hooks/exhaustive-deps
+  useLayoutEffect(measure, [rows, listEl]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => {
+    if (!listEl) return;
+    const ro = new ResizeObserver(() => measureRef.current());
+    ro.observe(listEl);
+    return () => ro.disconnect();
+  }, [listEl]);
+  const measureRef = useRef(measure);
+  measureRef.current = measure;
+  const shown = rows.at.slice(range[0], range[1]);
+  const near = useMemo(() => {
+    const boxes = shown.map((r) => setups[r.i]);
+    if (!boxes.length) return null;
+    const top = Math.min(...boxes.map((b) => b.top)), bottom = Math.max(...boxes.map((b) => b.top + b.height));
+    return sheetSlice(surface, { ...boxes[0], top, height: bottom - top });
+  }, [surface, rows, range]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     if (!count) setPaperOpen(false);
@@ -135,18 +215,15 @@ export const PageManager: React.FC<PageManagerProps> = (p) => {
 
   // ---------------------------------------------------------------------------- drag & drop
   const [drag, setDrag] = useState<{ ids: ReadonlySet<string>; x: number; y: number; to: number } | null>(null);
-  const dragRef = useRef<{ ids: ReadonlySet<string>; pointerId: number; startY: number; started: boolean; to: number; x: number; y: number } | null>(null);
+  const dragRef = useRef<{ id: string; ids: ReadonlySet<string>; pointerId: number; startY: number; started: boolean; to: number; x: number; y: number } | null>(null);
   const autoScroll = useRef<number | null>(null);
   const autoScrollAt = useRef<number | null>(null);
 
   const dropIndex = (clientY: number) => {
-    for (let i = 0; i < pages.length; i++) {
-      const el = items.current.get(pages[i].id);
-      if (!el) continue;
-      const r = el.getBoundingClientRect();
-      if (clientY < r.top + r.height / 2) return i;
-    }
-    return pages.length;
+    const list = listRef.current;
+    if (!list) return pages.length;
+    const y = clientY - list.getBoundingClientRect().top + list.scrollTop - LIST_PAD;
+    return rows.at.find((r) => y < r.top + r.h / 2)?.i ?? pages.length;
   };
 
   const stopAutoScroll = () => {
@@ -175,7 +252,7 @@ export const PageManager: React.FC<PageManagerProps> = (p) => {
   const beginDrag = (e: React.PointerEvent, id: string, immediate: boolean) => {
     if (e.pointerType === 'mouse' && e.button !== 0) return;
     const ids = selected.has(id) ? selected : new Set([id]);
-    dragRef.current = { ids, pointerId: e.pointerId, startY: e.clientY, started: false, to: -1, x: e.clientX, y: e.clientY };
+    dragRef.current = { id, ids, pointerId: e.pointerId, startY: e.clientY, started: false, to: -1, x: e.clientX, y: e.clientY };
     if (immediate) {
       e.preventDefault();
       e.stopPropagation();
@@ -218,6 +295,7 @@ export const PageManager: React.FC<PageManagerProps> = (p) => {
     }, 50);
   };
 
+  const allMarked = count > 0 && pages.every((pg) => !selected.has(pg.id) || pg.bookmarked);
   const anyOwn = (doc.sheets ?? []).some((s) => selected.has(s.id) && hasOwnSetup(s));
   const paperValue: PaperValues = {
     paperStyle: setups.find((s) => selected.has(s.id))?.paperStyle ?? doc.paperStyle,
@@ -230,11 +308,11 @@ export const PageManager: React.FC<PageManagerProps> = (p) => {
   const dragLabel = drag ? (drag.ids.size > 1 ? `${drag.ids.size} pages` : `Page ${pages.findIndex((pg) => drag.ids.has(pg.id)) + 1}`) : '';
 
   const containerClasses = isMobile
-    ? 'fixed bottom-0 left-0 right-0 max-h-[72vh] glass-panel rounded-t-[34px] shadow-2xl z-50 flex flex-col pop-enter overflow-hidden text-gray-900 dark:text-gray-100'
-    : 'h-[calc(100%-24px)] my-3 ml-3 w-64 glass-panel rounded-[28px] overflow-hidden flex flex-col select-none text-gray-900 dark:text-gray-100';
+    ? 'fixed bottom-0 left-0 right-0 max-h-[72vh] glass-panel rounded-t-[34px] shadow-2xl z-50 flex flex-col overflow-hidden text-gray-900 dark:text-gray-100'
+    : 'h-[calc(100%-24px)] my-3 mr-3 w-72 glass-panel rounded-[28px] overflow-hidden flex flex-col select-none text-gray-900 dark:text-gray-100';
 
   return (
-    <aside data-cutout-clear className={containerClasses} data-no-pan>
+    <aside data-cutout-clear className={`${containerClasses} ${isMobile ? 'sheet' : 'panel'}-${p.leaving ? 'leave' : 'enter'}`} data-no-pan data-viewport-hole>
       {/* Mobile top pill drag handle */}
       {isMobile && (
         <div className="w-9 h-[5px] bg-gray-300 dark:bg-white/25 rounded-full mx-auto mt-2 flex-shrink-0" />
@@ -279,34 +357,35 @@ export const PageManager: React.FC<PageManagerProps> = (p) => {
         </div>
       )}
 
-      {/* Pages List / Grid */}
+      {/* The pages: only the rows near the list's window are in the DOM (`rows`). */}
       <div
         ref={(el) => {
           listRef.current = el;
           if (el !== listEl) setListEl(el);
         }}
-        className={`flex-1 overflow-y-auto overscroll-contain p-3 no-scrollbar ${
-          isMobile ? 'grid grid-cols-2 gap-3' : 'space-y-3'
-        }`}
-        style={{ touchAction: drag ? 'none' : 'pan-y' }}
+        onScroll={measure}
+        className="flex-1 min-h-0 overflow-y-auto overscroll-contain no-scrollbar"
+        style={{ touchAction: drag ? 'none' : 'pan-y', padding: LIST_PAD }}
       >
-        {pages.map((pg, i) => {
-          if (onlyMarked && !pg.bookmarked) return null;
-          const setup = setups[i];
-          const isSel = selected.has(pg.id);
-          const isCur = i === p.currentPage;
-          const moving = drag?.ids.has(pg.id);
-
-          return (
-            <React.Fragment key={pg.id}>
-              {drag && drag.to === i && <div key="drop" className="h-1 -mt-0.5 mb-1.5 rounded-full bg-blue-500 col-span-2" />}
+        <div className="relative" style={{ height: rows.height }}>
+          {drag && (
+            <div
+              className="absolute inset-x-2 h-1 rounded-full bg-blue-500 z-10"
+              style={{ top: (rows.at.find((r) => r.i >= drag.to)?.top ?? rows.height) - ROW_GAP / 2 - 2 }}
+            />
+          )}
+          {/* The row held by a drag stays: it has the pointer. */}
+          {rows.at.map((r, k) => {
+            const pg = pages[r.i];
+            if ((k < range[0] || k >= range[1]) && dragRef.current?.id !== pg.id) return null;
+            const i = r.i, setup = setups[i];
+            const isSel = selected.has(pg.id), isCur = i === p.currentPage;
+            return (
               <div
-                key="page"
-                ref={(el) => {
-                  if (el) items.current.set(pg.id, el);
-                  else items.current.delete(pg.id);
-                }}
-                className={`relative flex flex-col items-center transition-all ${moving ? 'opacity-40' : ''}`}
+                key={pg.id}
+                data-page-row={i}
+                className={`absolute flex flex-col items-center ${drag?.ids.has(pg.id) ? 'opacity-40' : ''}`}
+                style={{ top: r.top, height: r.h, width: `${100 / cols}%`, left: `${(100 * r.col) / cols}%` }}
                 onPointerDown={(e) => e.pointerType === 'mouse' && beginDrag(e, pg.id, false)}
                 onPointerMove={moveDrag}
                 onPointerUp={(e) => endDrag(e)}
@@ -314,27 +393,23 @@ export const PageManager: React.FC<PageManagerProps> = (p) => {
                 onClick={(e) => !suppressClick.current && onTap(e, i)}
               >
                 <div
-                  className={`relative rounded-lg overflow-hidden shadow-sm cursor-pointer transition-shadow ${
-                    isSel
-                      ? 'ring-[3px] ring-blue-500'
-                      : isCur
-                      ? 'ring-2 ring-blue-400 dark:ring-blue-600'
-                      : 'ring-1 ring-black/10 dark:ring-white/10'
+                  className={`relative rounded-[10px] overflow-hidden cursor-pointer ${
+                    isSel ? 'ring-[3px] ring-blue-500' : isCur ? 'ring-2 ring-blue-400 dark:ring-blue-600' : 'ring-1 ring-black/10 dark:ring-white/10'
                   }`}
                 >
-                  <LiveThumb surface={surface} box={setup} root={listEl} maxW={isMobile ? 140 : THUMB_W} />
+                  {near && <LiveThumb near={near} box={setup} root={listEl} maxW={maxW} />}
                   {pg.bookmarked && (
                     <svg className="absolute right-2 top-0 pointer-events-none" width="12" height="18" viewBox="0 0 22 34">
                       <path d="M0 0h22v34l-11-8-11 8z" fill="#E5484D" />
                     </svg>
                   )}
                   {(selectMode || count > 1) && (
-                    <span className="absolute right-1.5 bottom-1.5 text-blue-600 bg-white rounded-full shadow-sm">
-                      {isSel ? <CheckCircle2 className="w-5 h-5" strokeWidth={1.75} /> : <Circle className="w-5 h-5 text-gray-400" strokeWidth={1.75} />}
+                    <span className="absolute right-1.5 bottom-1.5 text-blue-600 bg-white rounded-full">
+                      {isSel ? <CheckCircle2 className="w-6 h-6" strokeWidth={1.75} /> : <Circle className="w-6 h-6 text-gray-400" strokeWidth={1.75} />}
                     </span>
                   )}
                   <span
-                    className="absolute left-0 top-0 p-1.5 text-[#636366] bg-white/90 rounded-br-xl cursor-grab active:cursor-grabbing"
+                    className="absolute left-0 top-0 p-2.5 text-[#636366] bg-white/90 rounded-br-[14px] cursor-grab active:cursor-grabbing"
                     style={{ touchAction: 'none' }}
                     title="Drag to reorder page"
                     onPointerDown={(e) => beginDrag(e, pg.id, true)}
@@ -346,26 +421,19 @@ export const PageManager: React.FC<PageManagerProps> = (p) => {
                     <GripVertical className="w-4 h-4" strokeWidth={1.75} />
                   </span>
                 </div>
-                <div className={`text-[11px] mt-1.5 tabular-nums ${isCur ? 'font-semibold text-blue-600 dark:text-blue-400' : 'text-gray-500 dark:text-gray-400'}`}>
+                <div className={`text-[13px] leading-[18px] mt-1.5 tabular-nums whitespace-nowrap ${isCur ? 'font-semibold text-blue-600 dark:text-blue-400' : 'text-gray-500 dark:text-gray-400'}`}>
                   {i + 1}
                   {setup.orientation === 'landscape' || setup.size !== 'letter' ? (
                     <span className="font-normal opacity-70"> · {setup.size.toUpperCase()}{setup.orientation === 'landscape' ? ' ↔' : ''}</span>
                   ) : null}
                 </div>
               </div>
-            </React.Fragment>
-          );
-        })}
-        {drag && drag.to === pages.length && <div className="h-1 rounded-full bg-blue-500 mb-3 col-span-2" />}
+            );
+          })}
+        </div>
 
-        {/* Add page button */}
-        <button
-          onClick={p.onAddPage}
-          className={`${BTN_SECONDARY} !text-blue-600 dark:!text-blue-400 ${
-            isMobile ? 'col-span-2' : 'w-full'
-          }`}
-        >
-          <Plus className="w-4 h-4" strokeWidth={1.75} /> Add page
+        <button onClick={p.onAddPage} className={`${BTN_SECONDARY} w-full !text-blue-600 dark:!text-blue-400`}>
+          <Plus className="w-5 h-5" strokeWidth={1.75} /> Add page
         </button>
       </div>
 
@@ -389,34 +457,43 @@ export const PageManager: React.FC<PageManagerProps> = (p) => {
         </div>
       )}
 
-      {/* Bottom Actions Bar */}
-      <div className="flex items-center justify-between px-2 py-2 border-t border-gray-200/60 dark:border-white/10 pb-[calc(8px+var(--sa-bottom))]">
+      {/* What to do with the chosen pages: said in words, the clipboard behind More. */}
+      <div className="relative flex items-stretch px-2 pt-1.5 border-t border-gray-200/60 dark:border-white/10 pb-[calc(8px+var(--sa-bottom))]">
         <button disabled={!count} onClick={() => setPaperOpen(!paperOpen)} className={`${BAR_BTN} ${paperOpen ? 'glass-chosen' : ''}`} title="Paper of selected pages">
-          <Palette className="w-5 h-5" strokeWidth={1.75} />
+          <Palette className="w-[22px] h-[22px]" strokeWidth={1.75} />
+          Paper
         </button>
-        <button
-          disabled={!count}
-          onClick={() => p.onBookmark(selected, !pages.filter((pg) => selected.has(pg.id)).every((pg) => pg.bookmarked))}
-          className={BAR_BTN}
-          title={count && pages.filter((pg) => selected.has(pg.id)).every((pg) => pg.bookmarked) ? 'Remove bookmark' : 'Bookmark'}
-        >
-          <Bookmark className="w-5 h-5" strokeWidth={1.75} fill={count && pages.filter((pg) => selected.has(pg.id)).every((pg) => pg.bookmarked) ? 'currentColor' : 'none'} />
-        </button>
-        <button disabled={!count} onClick={() => p.onDuplicate(selected)} className={BAR_BTN} title="Duplicate">
-          <CopyPlus className="w-5 h-5" strokeWidth={1.75} />
-        </button>
-        <button disabled={!count} onClick={() => p.onCopy(selected)} className={BAR_BTN} title="Copy pages">
-          <ClipboardCopy className="w-5 h-5" strokeWidth={1.75} />
-        </button>
-        <button disabled={!count} onClick={() => p.onCut(selected)} className={BAR_BTN} title="Cut pages">
-          <Scissors className="w-5 h-5" strokeWidth={1.75} />
-        </button>
-        <button disabled={!p.canPaste} onClick={p.onPaste} className={BAR_BTN} title="Paste pages after selection">
-          <ClipboardPaste className="w-5 h-5" strokeWidth={1.75} />
+        <button disabled={!count} onClick={() => p.onBookmark(selected, !allMarked)} className={BAR_BTN} title={allMarked ? 'Remove bookmark' : 'Bookmark'}>
+          <Bookmark className="w-[22px] h-[22px]" strokeWidth={1.75} fill={allMarked ? 'currentColor' : 'none'} />
+          Bookmark
         </button>
         <button disabled={!count} onClick={() => p.onDelete(selected)} className={`${BAR_BTN} text-red-600 dark:text-red-400`} title="Delete pages">
-          <Trash2 className="w-5 h-5" strokeWidth={1.75} />
+          <Trash2 className="w-[22px] h-[22px]" strokeWidth={1.75} />
+          Delete
         </button>
+        <button onClick={() => setMoreOpen(!moreOpen)} aria-expanded={moreOpen} className={`${BAR_BTN} ${moreOpen ? 'glass-chosen' : ''}`} title="More">
+          <MoreHorizontal className="w-[22px] h-[22px]" strokeWidth={1.75} />
+          More
+        </button>
+        {moreOpen && (
+          <>
+            <div className="fixed inset-0 z-10" onClick={() => setMoreOpen(false)} />
+            <div className="absolute z-20 right-2 bottom-full mb-2 w-52 glass-panel rounded-[22px] py-1.5 pop-enter origin-bottom-right" onClick={() => setMoreOpen(false)}>
+              <button disabled={!count} onClick={() => p.onDuplicate(selected)} className={MENU_ROW}>
+                Duplicate <CopyPlus className="w-5 h-5" strokeWidth={1.75} />
+              </button>
+              <button disabled={!count} onClick={() => p.onCopy(selected)} className={MENU_ROW}>
+                Copy <ClipboardCopy className="w-5 h-5" strokeWidth={1.75} />
+              </button>
+              <button disabled={!count} onClick={() => p.onCut(selected)} className={MENU_ROW}>
+                Cut <Scissors className="w-5 h-5" strokeWidth={1.75} />
+              </button>
+              <button disabled={!p.canPaste} onClick={p.onPaste} className={MENU_ROW}>
+                Paste after <ClipboardPaste className="w-5 h-5" strokeWidth={1.75} />
+              </button>
+            </div>
+          </>
+        )}
       </div>
 
       {drag && (

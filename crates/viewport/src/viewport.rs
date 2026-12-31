@@ -207,6 +207,9 @@ struct Pinch {
     /// The fingers' own factor (spread / d0), past the limits too: shown rubber-banded.
     kr: f64,
     rebased_at: Option<f64>,
+    /// The finger whose sample first showed the spread changed, and when: the other's of the same
+    /// moment may be next (two fingers flung together are a sample apart in between).
+    seen: Option<(i64, f64)>,
 }
 
 /// useViewport `tap`.
@@ -270,6 +273,8 @@ pub struct Viewport {
     fit: Option<FitMode>,
     // The gesture (useViewport's refs).
     pointers: Vec<(i64, P)>,
+    /// Where each of them last really was (`pointers` holds resampled places between samples).
+    real: Vec<(i64, P)>,
     last: Option<(P, f64)>,
     velocity: P,
     history: Vec<(P, f64)>,
@@ -318,6 +323,9 @@ pub struct Viewport {
     pub resampled: bool,
     /// Timestamp (ms) of the most recent finger-count transition (e.g. 2->1).
     transition_at: Option<f64>,
+    /// The scroll two fingers made up to the first one's lift: both lifting at once (a flick), the
+    /// other has no movement of its own to fling with.
+    lifted: Option<Vec<(P, f64)>>,
     /// The pen is on the glass (`pen`): the camera stays where it is and takes no finger.
     pinned: bool,
 }
@@ -339,6 +347,7 @@ impl Viewport {
             sub: P::default(),
             fit: Some(FitMode::Width),
             pointers: Vec::new(),
+            real: Vec::new(),
             last: None,
             velocity: P::default(),
             history: Vec::new(),
@@ -370,6 +379,7 @@ impl Viewport {
             last_pinch: None,
             resampled: false,
             transition_at: None,
+            lifted: None,
             pinned: false,
         };
         v.recompute();
@@ -460,6 +470,22 @@ impl Viewport {
             f64::INFINITY,
         );
         self.recompute();
+    }
+
+    /// The content's corner on screen and its scale as the last frame showed them.
+    pub fn shown_at(&self) -> [f64; 3] {
+        [self.cam.x, self.cam.y, self.cam.ez]
+    }
+
+    /// The view just set is reached from `from` on the release's spring, instead of at once: the
+    /// note moves aside as a panel opens, or to another zoom.
+    pub fn ease_from(&mut self, [x, y, ez]: [f64; 3], t: f64) {
+        let now = t * 1000.0;
+        if self.blocked() || !self.has_layout || ez <= 0.0 {
+            return;
+        }
+        self.settle_from(P { x, y }, ez, now);
+        self.recompute_at(now);
     }
 
     /// useViewport `zoomToRect`: a rectangle of the content (x, y, width, height) fitted, centred.
@@ -655,6 +681,7 @@ impl Viewport {
         self.pinned = true;
         let moved = self.navigating || self.two || self.moving() || self.over != P::default();
         self.pointers.clear();
+        self.real.clear();
         self.last = None;
         self.history.clear();
         self.velocity = P::default();
@@ -752,6 +779,7 @@ impl Viewport {
             }
         }
         self.pointers.push((id, p));
+        self.real.push((id, p));
         if self.pointers.len() >= 2 {
             // A second finger always scrolls and zooms.
             self.navigating = true;
@@ -773,6 +801,11 @@ impl Viewport {
             return;
         };
         slot.1 = p;
+        if !self.resampled {
+            if let Some(slot) = self.real.iter_mut().find(|(i, _)| *i == id) {
+                slot.1 = p;
+            }
+        }
         if let Some(t) = self.tap.as_mut() {
             if !t.moved {
                 if let Some((_, o)) = t.origins.iter().find(|(i, _)| *i == id) {
@@ -797,10 +830,18 @@ impl Viewport {
         }
         self.js_scrolled = true;
         if self.pointers.len() == 2 && self.pinch.is_some() {
-            let spread = self.spread();
             let mut pz = self.pinch.expect("pinch");
+            // From where the fingers really are: one a sample ahead of the other's resampled place
+            // began the pinch from a spread the fingers never had.
+            let spread = if pz.engaged { self.spread() } else { spread_of(&self.real) };
             let s = spread / pz.d0;
-            if !pz.engaged && !self.resampled && (s - 1.0).abs() > PINCH_START {
+            let spread_changed = !pz.engaged && !self.resampled && (s - 1.0).abs() > PINCH_START;
+            let sure = pz.seen.is_some_and(|(i, at)| i != id || now > at);
+            if !self.resampled {
+                pz.seen = if spread_changed { pz.seen.or(Some((id, now))) } else { None };
+                self.pinch = Some(pz);
+            }
+            if spread_changed && sure {
                 // The pinch starts here, about the point between the fingers; movement not
                 // scrolled yet is dropped.
                 self.pending = P::default();
@@ -860,6 +901,12 @@ impl Viewport {
             return;
         };
         self.pointers.remove(i);
+        self.real.retain(|(p, _)| *p != id);
+        if self.pointers.len() == 1 {
+            let scrolled = self.pinch.is_some_and(|p| !p.engaged)
+                && self.last.is_some_and(|(_, t)| now - t < RELEASE_RECENT_MS);
+            self.lifted = (scrolled && !cancelled).then(|| self.history.clone());
+        }
         if self.pointers.len() < 2 {
             self.two = false;
             self.end_pinch(now);
@@ -877,6 +924,11 @@ impl Viewport {
         self.release_pull(now, true);
         let stretched = (self.over.x != 0.0, self.over.y != 0.0);
         self.release_stretch(now);
+        let lifted = self.lifted.take().filter(|h| in_transition_window && h.len() >= 3 && self.history.len() < 3);
+        let both = lifted.is_some();
+        if let Some(h) = lifted {
+            self.history = h;
+        }
         let h: Vec<(f64, f64, f64)> = self.history.iter().map(|(p, t)| (p.x, p.y, *t)).collect();
         let (vx, vy) = release_velocity_weighted(&h);
         self.velocity = P { x: vx, y: vy };
@@ -901,7 +953,7 @@ impl Viewport {
             }
         }
         let speed = self.velocity.x.hypot(self.velocity.y);
-        let suppress_fling = in_transition_window && (speed < 0.5 || h.len() < 3);
+        let suppress_fling = !both && in_transition_window && (speed < 0.5 || h.len() < 3);
         if was_navigating && recent && !pulled && self.js_scrolled && !cancelled && !suppress_fling
         {
             self.start_momentum(now);
@@ -917,12 +969,8 @@ impl Viewport {
         P { x: x / n, y: y / n }
     }
 
-    /// The distance between the first two fingers (in the order they came down).
     fn spread(&self) -> f64 {
-        match (self.pointers.first(), self.pointers.get(1)) {
-            (Some((_, a)), Some((_, b))) => (a.x - b.x).hypot(a.y - b.y),
-            _ => 0.0,
-        }
+        spread_of(&self.pointers)
     }
 
     fn reset_track(&mut self, now: f64) {
@@ -943,6 +991,7 @@ impl Viewport {
             k: 1.0,
             kr: 1.0,
             rebased_at: None,
+            seen: None,
         });
     }
 
@@ -1022,14 +1071,13 @@ impl Viewport {
             self.set_view_inner(z, Some(a), f64::INFINITY);
         }
         self.last_pinch = Some((p.z0, self.zoom));
+        self.settle_from(from, from_ez, now);
+    }
+
+    fn settle_from(&mut self, from: P, ez: f64, now: f64) {
         let to = self.placed_corner();
-        let far = (from.x - to.x).abs().max((from.y - to.y).abs()) > 0.25
-            || (from_ez / self.zoom - 1.0).abs() > 1e-4;
-        self.settle = far.then_some(Settle {
-            from,
-            ez: from_ez,
-            t0: now,
-        });
+        let far = (from.x - to.x).abs().max((from.y - to.y).abs()) > 0.25 || (ez / self.zoom - 1.0).abs() > 1e-4;
+        self.settle = far.then_some(Settle { from, ez, t0: now });
     }
 
     fn flush_scroll(&mut self) {
@@ -1474,5 +1522,13 @@ impl Viewport {
                 ..next
             };
         }
+    }
+}
+
+/// The distance between the first two fingers (in the order they came down).
+fn spread_of(fingers: &[(i64, P)]) -> f64 {
+    match (fingers.first(), fingers.get(1)) {
+        (Some((_, a)), Some((_, b))) => (a.x - b.x).hypot(a.y - b.y),
+        _ => 0.0,
     }
 }

@@ -5,6 +5,7 @@ import {
 import { FillType, LineStyle } from '../types';
 import { LINE_STYLES, LineStyleIcon } from './LineStyles';
 import { FILL_OPTIONS, FillSwatch } from './Toolbar';
+import { useElastic } from './elastic';
 import { OnScreen, SCREEN_MARGIN, safeInsets } from './onScreen';
 import { useBack } from '../services/backStack';
 import { GestureBus } from '../editor/gestures';
@@ -104,7 +105,7 @@ function placeBar(w: number, h: number): Place {
   return { x, y: Math.max(y0, y1 - h), below: false };
 }
 
-const BTN = 'w-9 h-9 min-w-[36px] min-h-[36px] flex flex-shrink-0 items-center justify-center rounded-full glass-press';
+const BTN = 'w-11 h-11 [&>svg]:w-5 [&>svg]:h-5 flex flex-shrink-0 items-center justify-center rounded-full glass-press';
 const IDLE = 'text-gray-700 dark:text-gray-200 hover:bg-black/5 dark:hover:bg-white/10';
 const ROW = 'w-full flex items-center gap-2.5 px-3 h-10 rounded-full text-sm font-medium text-left glass-press hover:bg-black/5 dark:hover:bg-white/10';
 
@@ -117,6 +118,7 @@ export const SelectionBar: React.FC<{
   selectionKey: unknown;
   actions: SelectionActions;
 }> = ({ hasInk, gestures, scroller, selectionKey, actions }) => {
+  const pillRef = useRef<HTMLDivElement>(null);
   const barRef = useRef<HTMLDivElement | null>(null);
   const [menu, setMenu] = useState<Menu>(null);
   const [below, setBelow] = useState(false);
@@ -189,6 +191,9 @@ export const SelectionBar: React.FC<{
     fn();
   };
   const toggle = (m: Menu) => () => setMenu((cur) => (cur === m ? null : m));
+  // It gives under the finger as the other bars do (elastic.ts).
+  useElastic(pillRef);
+
   const menuSide = below ? 'top-full mt-2' : 'bottom-full mb-2';
 
   return (
@@ -201,7 +206,7 @@ export const SelectionBar: React.FC<{
       className="selection-bar fixed left-0 top-0 z-40"
       style={{ transform: 'translate3d(-9999px, 0, 0)' }}
     >
-      <div className="relative glass-pill rounded-full h-11 px-1 flex items-center gap-1 text-gray-900 dark:text-gray-100">
+      <div ref={pillRef} className="relative glass-pill rounded-full h-[52px] px-1 flex items-center gap-0.5 text-gray-900 dark:text-gray-100">
         {hasInk && (
           <button onClick={toggle('convert')} className={`${BTN} ${menu === 'convert' ? 'glass-chosen' : IDLE}`} title="Convert" aria-label="Convert" aria-expanded={menu === 'convert'}>
             <Sparkles className="w-5 h-5" strokeWidth={1.75} />

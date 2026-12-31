@@ -206,6 +206,9 @@ pub struct TraceRec {
     pub fingers: usize,
 }
 
+/// A fit this soon after the view's new size (ms) is that change's.
+const RESIZED_MS: f64 = 400.0;
+
 struct View {
     vp: Viewport,
     /// The gesture being recorded, and those the page has not read yet.
@@ -215,6 +218,9 @@ struct View {
     gestures: u64,
     /// The display's best rate (the shell's), for the record.
     hz: f64,
+    /// What was shown (corner, scale) before the view's size last changed, and when (ms): a fit
+    /// asked for with `smooth` starts there.
+    resized: Option<([f64; 3], f64)>,
     /// What the shell's push last delivered.
     pushed_seq: u64,
     /// Whether the camera last pushed was moving (a page that does not follow hears once of it).
@@ -291,6 +297,7 @@ fn with_view<R>(f: impl FnOnce(&mut View) -> R) -> R {
         queue: VecDeque::with_capacity(QUEUE),
         held: Vec::with_capacity(FINGERS),
         contacts: Vec::with_capacity(FINGERS),
+        resized: None,
         fingers: Vec::with_capacity(FINGERS),
         hist: [CamRec::default(); HISTORY],
         hist_n: 0,
@@ -1155,6 +1162,9 @@ pub fn viewport_layout(meta: &str) -> Result<(String, Vec<u8>), String> {
     let out = with_view(|v| {
         let was = owned(v);
         flush(v);
+        if was && !v.vp.busy() && v.vp.layout().view != req.layout.view {
+            v.resized = Some((v.vp.shown_at(), clock_ms()));
+        }
         v.vp.set_layout(req.layout);
         if !owned(v) {
             v.held.clear();
@@ -1180,9 +1190,14 @@ pub fn viewport_layout(meta: &str) -> Result<(String, Vec<u8>), String> {
 enum SetReq {
     FitWidth {
         target: Option<[f64; 2]>,
+        /// Reached on the spring from what was shown before (a panel opened beside the note).
+        #[serde(default)]
+        smooth: bool,
     },
     ZoomToRect {
         rect: [f64; 4],
+        #[serde(default)]
+        smooth: bool,
     },
     Restore {
         view: SavedView,
@@ -1190,6 +1205,8 @@ enum SetReq {
     },
     ZoomBy {
         f: f64,
+        #[serde(default)]
+        smooth: bool,
     },
     ZoomAt {
         f: f64,
@@ -1234,13 +1251,20 @@ pub fn viewport_set(meta: &str) -> Result<(String, Vec<u8>), String> {
         let reset_drawn = match req {
             SetReq::ScrollTo { smooth, .. } => !smooth,
             SetReq::Pull { animate, .. } => !animate,
+            SetReq::FitWidth { smooth, .. } | SetReq::ZoomToRect { smooth, .. } | SetReq::ZoomBy { smooth, .. } => !smooth,
             _ => true,
         };
+        let eased = matches!(
+            req,
+            SetReq::FitWidth { smooth: true, .. } | SetReq::ZoomToRect { smooth: true, .. } | SetReq::ZoomBy { smooth: true, .. }
+        );
+        // What the last frame showed: before a new size of the view, when that has just come.
+        let from = v.resized.take().filter(|(_, at)| t * 1000.0 - at < RESIZED_MS).map_or(vp.shown_at(), |(c, _)| c);
         match req {
-            SetReq::FitWidth { target } => vp.fit_width(pair(target)),
-            SetReq::ZoomToRect { rect } => vp.zoom_to_rect(rect),
+            SetReq::FitWidth { target, .. } => vp.fit_width(pair(target)),
+            SetReq::ZoomToRect { rect, .. } => vp.zoom_to_rect(rect),
             SetReq::Restore { view, target } => vp.restore(view, pair(target)),
-            SetReq::ZoomBy { f } => vp.zoom_by(f),
+            SetReq::ZoomBy { f, .. } => vp.zoom_by(f),
             SetReq::ZoomAt { f, sx, sy } => vp.zoom_at(f, sx, sy),
             SetReq::SetView { z, anchor, floor } => vp.set_view(
                 z,
@@ -1251,6 +1275,9 @@ pub fn viewport_set(meta: &str) -> Result<(String, Vec<u8>), String> {
             SetReq::ScrollTo { y, smooth } => vp.scroll_to(y, smooth, t),
             SetReq::Pull { d, animate } => vp.page_pull(d, animate, t),
             SetReq::Stop => vp.stop(),
+        }
+        if eased {
+            vp.ease_from(from, t);
         }
         if reset_drawn {
             v.reset_drawn();

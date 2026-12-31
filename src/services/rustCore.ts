@@ -453,10 +453,11 @@ class DocPoints {
     return meta;
   }
 
-  page(p: NotePage): Record<string, unknown> {
+  /** `strokes`: the page's first ones, when it goes in parts. */
+  page(p: NotePage, strokes: readonly Stroke[] = p.strokes): Record<string, unknown> {
     return {
       ...p,
-      strokes: p.strokes.map((s) => this.stroke(s)),
+      strokes: strokes.map((s) => this.stroke(s)),
       latexBlocks: p.latexBlocks.map(withKey),
       textBlocks: (p.textBlocks ?? []).map(withKey),
       imageBlocks: (p.imageBlocks ?? []).map(docImage),
@@ -560,27 +561,73 @@ export function docDigest(p: NotePage): string {
   return [one(p.strokes), one(p.latexBlocks), one(p.textBlocks ?? []), one(p.imageBlocks ?? [])].join('|');
 }
 
-async function docSendWhole(pages: readonly NotePage[], only: boolean): Promise<void> {
+/** Points sent in one part of a page (6 f64 each: 0.5 MB): what a slow tablet hands over within a frame. */
+const PART_POINTS = 11_000;
+/** Parts a page is sent in at most: a note of thousands of pages in larger ones. */
+const PARTS_MOST = 64;
+/** The strokes of a page just opened wait this long: its ink is drawn first. */
+const OPENING_MS = 600;
+/** Counts notes opened and closed: one closed while its strokes go stops sending them. */
+let docOpenings = 0;
+/** The page whose blocks Rust has while its strokes are still on their way (rustTextPicture). */
+let docBlocks: { page: NotePage; sent: Promise<void> } | null = null;
+
+const pointCount = (s: Stroke): number =>
+  (Object.getOwnPropertyDescriptor(s, 'points')?.get ? (packedPoints.get(s)?.length ?? 0) / PACKED_STRIDE : s.points.length);
+
+/** `p`'s strokes in runs of about as many points; a short page's all in one. */
+function parts(p: NotePage): Stroke[][] {
+  const counts = p.strokes.map(pointCount);
+  const most = Math.max(PART_POINTS, counts.reduce((a, b) => a + b, 0) / PARTS_MOST);
+  const out: Stroke[][] = [[]];
+  let n = 0;
+  p.strokes.forEach((s, i) => {
+    if (n && n + counts[i] > most) {
+      out.push([]);
+      n = 0;
+    }
+    out[out.length - 1].push(s);
+    n += counts[i];
+  });
+  return out;
+}
+
+/** `opening`: the note is opening: its blocks go at once, a long page's strokes once its ink is drawn. */
+async function docSendWhole(pages: readonly NotePage[], only: boolean, opening = false): Promise<void> {
   let first = only;
+  const note = docOpenings;
   for (const p of pages) {
     const t0 = performance.now();
-    const pts = new DocPoints();
-    const meta = { page: pts.page(p), only: first };
-    const data = pts.bytes();
-    // The page's own work (its main thread): the fields and points made ready (the fields' JSON
-    // is made in rustCall).
-    const encodeMs = Math.round((performance.now() - t0) * 10) / 10;
-    const reply = (await rustCall('documentPage', meta, data)).meta;
-    if (reply.dropped) crashLog.event('doc-native', { dropped: reply.dropped });
-    if (reply.native) {
-      for (const q of pages) docHeld.set(q.id, q);
-      return takeNative(true);
+    const list = parts(p);
+    if (opening && list.length > 1) list.unshift([]);
+    let encodeMs = 0, longest = 0, bytes = 0;
+    for (let i = 0; i < list.length; i++) {
+      if (i) await new Promise((r) => setTimeout(r, opening && i === 1 ? OPENING_MS : 4));
+      if (note !== docOpenings) return;
+      const t = performance.now();
+      const pts = new DocPoints();
+      const page = i ? { id: p.id, strokes: list[i].map((s) => pts.stroke(s)) } : pts.page(p, list[0]);
+      const data = pts.bytes();
+      // The page's own work (its main thread): the fields and points made ready, and handed over.
+      encodeMs += performance.now() - t;
+      const sent = rustCall('documentPage', { page, only: first, more: i > 0 }, data);
+      longest = Math.max(longest, performance.now() - t);
+      if (!i) docBlocks = { page: p, sent: sent.then(() => {}, () => {}) };
+      bytes += data.length;
+      first = false;
+      const reply = (await sent).meta;
+      if (reply.dropped) crashLog.event('doc-native', { dropped: reply.dropped });
+      if (reply.native) {
+        for (const q of pages) docHeld.set(q.id, q);
+        return takeNative(true);
+      }
+      if (reply.missing) throw new Error('the page went while it was being sent');
     }
     docHeld.set(p.id, p);
     for (const s of p.strokes) docStrokes.add(s);
-    first = false;
-    // What sending a page whole costs (on open): its strokes and points, the time to the reply.
-    const cost = { strokes: p.strokes.length, points: data.length / 48, bytes: data.length, encodeMs, ms: Math.round(performance.now() - t0) };
+    // What sending a page whole costs (on open): its strokes and points, the time to the last reply.
+    const round = (x: number) => Math.round(x * 10) / 10;
+    const cost = { strokes: p.strokes.length, points: bytes / 48, bytes, parts: list.length, encodeMs: round(encodeMs), longestMs: round(longest), ms: Math.round(performance.now() - t0) };
     crashLog.event('doc-page', cost);
     (window as unknown as { __opennoteDocPage?: unknown }).__opennoteDocPage = cost;
   }
@@ -728,6 +775,7 @@ export function documentStart(pages: readonly NotePage[], check = false): void {
   fontCensusOnce();
   void rustMethods();
   docOn = true;
+  docOpenings++;
   docCheckWhole = check;
   docPending = null;
   docHeld.clear();
@@ -735,11 +783,13 @@ export function documentStart(pages: readonly NotePage[], check = false): void {
   docNote = null;
   const list = [...pages];
   void docQueue(async () => {
-    await docSendWhole(list, true);
     // The note's fields and pages (sheets), so its history covers the whole note. Read here, not
-    // when called: the canvas starts the copy in its effect, before the editor's own has run.
-    const doc = docSource?.();
-    if (doc && list.every((p) => doc.pages.includes(docHeld.get(p.id)!))) await docSendNote(doc);
+    // when called: the canvas starts the copy in its effect, before the editor's own has run. As it
+    // opened: an edit made while its strokes go is a change of its own, queued behind this.
+    const opened = docSource?.();
+    await docSendWhole(list, true, true);
+    const doc = [opened, docSource?.()].find((d) => d && list.every((p) => d.pages.includes(docHeld.get(p.id)!)));
+    if (doc) await docSendNote(doc);
   });
 }
 
@@ -1065,6 +1115,8 @@ export function documentSnap(pageId: string, stroke: Stroke, points: Point[], wi
 /** The note closed: Rust's copy is no longer followed. */
 export function documentStop(): void {
   docOn = false;
+  docOpenings++;
+  docBlocks = null;
   docPending = null;
   docHeld.clear();
   docNote = null;
@@ -1462,6 +1514,36 @@ function forgetPdf(fileId: string): void {
   void registered?.then((ok) => (ok && !pdfRegs.has(fileId) ? rustCall('pdfForget', { pdfId: fileId }) : undefined)).catch(() => undefined);
 }
 
+/** The part of a page's surface a picture shows: its corner (page px), px per page px, its size. */
+export interface InkView {
+  x: number;
+  y: number;
+  scale: number;
+  width: number;
+  height: number;
+}
+
+/**
+ * Strokes drawn by Rust off the main thread as a PNG, see-through where there is no ink (the page
+ * previews: crates/renderer picture.rs); null where there is no library. The open note's strokes
+ * go by their keys, from Rust's copy of it.
+ */
+export async function rustInkPicture(strokes: Stroke[], view: InkView): Promise<Blob | null> {
+  if (!(await rustMethods()).has('inkPicture')) return null;
+  try {
+    const ask = (held: (s: Stroke) => boolean) => {
+      const pts = new DocPoints();
+      const list = strokes.map((s) => (held(s) ? itemKey(s) : pts.stroke(s)));
+      return rustCall('inkPicture', { ...view, strokes: list }, pts.bytes());
+    };
+    let { meta, data } = await ask((s) => docStrokes.has(s));
+    if (meta.missing) ({ meta, data } = await ask(() => false));
+    return meta.ok === true ? new Blob([data as BlobPart], { type: 'image/png' }) : null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * A PDF page `width` px wide as a PNG data URL, see-through where the PDF draws nothing, drawn by
  * Rust off the main thread; null where it cannot (no library, a password, a page only pdf.js draws).
@@ -1486,9 +1568,12 @@ export async function rustPdfImage(fileId: string, page: number, width: number):
  */
 export async function rustTextPicture(page: NotePage, block: TextBlock, ink: string, box: [number, number, number, number], fonts: Record<string, string>): Promise<string | null> {
   if (!docOn || !(await rustMethods()).has('textPicture')) return null;
-  docFlush();
-  await docTail;
-  if (docHeld.get(page.id) !== page) return null;
+  if (docBlocks?.page === page) await docBlocks.sent;
+  else {
+    docFlush();
+    await docTail;
+    if (docHeld.get(page.id) !== page) return null;
+  }
   return drawnByRust(`${RUST_TEXT}${nextRustText++}`, 'textPicture', { pageId: page.id, id: block.id, ink, box, fonts });
 }
 
@@ -2161,10 +2246,11 @@ export interface RustViewportLayout {
 }
 
 export type RustViewportOp =
-  | { op: 'fitWidth'; target?: [number, number] | null }
-  | { op: 'zoomToRect'; rect: [number, number, number, number] }
+  // `smooth`: reached on the release's spring from what is shown.
+  | { op: 'fitWidth'; target?: [number, number] | null; smooth?: boolean }
+  | { op: 'zoomToRect'; rect: [number, number, number, number]; smooth?: boolean }
   | { op: 'restore'; view: { zoom: number; cx: number; cy: number; fit: 'width' | 'page' | null }; target?: [number, number] | null }
-  | { op: 'zoomBy'; f: number }
+  | { op: 'zoomBy'; f: number; smooth?: boolean }
   | { op: 'zoomAt'; f: number; sx: number; sy: number }
   | { op: 'scroll'; sl: number; st: number; dsl: number; dst: number }
   | { op: 'scrollTo'; y: number; smooth: boolean }

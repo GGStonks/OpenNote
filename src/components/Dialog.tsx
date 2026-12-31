@@ -150,7 +150,7 @@ export const DialogContainer: React.FC = () => {
   return (
     <div
       data-viewport-hole
-      className="fixed inset-0 z-[10000] bg-black/40 flex items-center justify-center p-4 select-none"
+      className="scrim fixed inset-0 z-[10000] bg-black/40 flex items-center justify-center p-4 select-none"
       onClick={() => dialog.close()}
       data-no-pan
     >
@@ -158,7 +158,7 @@ export const DialogContainer: React.FC = () => {
         role={active.kind === 'prompt' ? 'dialog' : 'alertdialog'}
         aria-modal="true"
         aria-label={active.title ?? active.message}
-        className="glass-panel rounded-[34px] w-full max-w-[340px] p-4 pop-enter flex flex-col gap-4 text-gray-900 dark:text-gray-100"
+        className="glass-panel rounded-[34px] w-full max-w-[340px] p-4 flex flex-col gap-4 text-gray-900 dark:text-gray-100"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="px-2 pt-2">

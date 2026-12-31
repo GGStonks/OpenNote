@@ -2,53 +2,21 @@ use opennote_native::call;
 use serde_json::json;
 
 #[test]
-fn test_render_thumbnail_through_bridge() {
-    let req_meta = json!({
-        "width": 100,
-        "height": 130,
-        "paperStyle": "ruled",
-        "paperColor": "white",
-        "strokes": [
-            {
-                "id": "s1",
-                "tool": "pen",
-                "color": "#000000",
-                "width": 4.0,
-                "opacity": 1.0,
-                "points": [
-                    { "x": 10.0, "y": 20.0, "pressure": 0.5 },
-                    { "x": 50.0, "y": 60.0, "pressure": 0.7 },
-                    { "x": 90.0, "y": 100.0, "pressure": 0.5 }
-                ]
-            }
-        ]
-    });
-
-    let (reply_meta_str, reply_data) = call("renderThumbnail", &req_meta.to_string(), &[])
-        .expect("renderThumbnail should succeed");
-    let reply_meta: serde_json::Value =
-        serde_json::from_str(&reply_meta_str).expect("reply meta should be valid JSON");
-
-    assert_eq!(reply_meta["width"].as_u64(), Some(100));
-    assert_eq!(reply_meta["height"].as_u64(), Some(130));
-    assert!(reply_meta["ms"].as_f64().is_some());
-
-    // 100 x 130 x 4 bytes RGBA
-    assert_eq!(reply_data.len(), 100 * 130 * 4);
-
-    // Verify paper background is white (first pixel should be 255, 255, 255, 255)
-    assert_eq!(&reply_data[0..4], &[255, 255, 255, 255]);
-
-    // Verify there are drawn stroke pixels (non-white, non-transparent pixels)
-    let has_stroke_pixels = reply_data
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .any(|p| p[0] < 50 && p[1] < 50 && p[2] < 50 && p[3] > 200);
-    assert!(
-        has_stroke_pixels,
-        "stroke pixels should be present in thumbnail output"
-    );
+fn a_preview_is_a_see_through_png_of_the_strokes_sent() {
+    let pts: Vec<f64> = (0..20).flat_map(|i| [110.0 + 4.0 * i as f64, 220.0, 0.5, 8.0 * i as f64, f64::NAN, f64::NAN]).collect();
+    let data: Vec<u8> = pts.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let req = json!({ "x": 100.0, "y": 200.0, "scale": 0.5, "width": 60, "height": 40,
+        "strokes": [{ "id": "s", "tool": "pen", "color": "#ff0000", "width": 6.0, "opacity": 1.0, "n": 20, "v": 7 }] });
+    let (meta, png) = call("inkPicture", &req.to_string(), &data).expect("drawn");
+    assert_eq!(meta, json!({ "ok": true }).to_string());
+    let px = image::load_from_memory(&png).expect("a PNG").to_rgba8();
+    assert_eq!(px.dimensions(), (60, 40));
+    // The line runs from (5, 10) to (43, 10): red there, nothing below it.
+    assert!(px.get_pixel(20, 10)[0] > 200 && px.get_pixel(20, 10)[3] > 200, "{:?}", px.get_pixel(20, 10));
+    assert_eq!(px.get_pixel(20, 30)[3], 0);
+    // Strokes this copy was never given: the page is told, and sends them whole.
+    let req = json!({ "x": 0.0, "y": 0.0, "scale": 1.0, "width": 10, "height": 10, "strokes": [987_654_321u64] });
+    assert_eq!(call("inkPicture", &req.to_string(), &[]).expect("answered").0, json!({ "missing": 1 }).to_string());
 }
 
 #[test]

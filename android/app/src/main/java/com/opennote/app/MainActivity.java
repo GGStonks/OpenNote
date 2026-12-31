@@ -76,8 +76,11 @@ public class MainActivity extends BridgeActivity {
             cut.append(']');
             insetsCss = String.format(java.util.Locale.ROOT,
                 "(function(s){s.setProperty('--sa-top','%.1fpx');s.setProperty('--sa-right','%.1fpx');s.setProperty('--sa-bottom','%.1fpx');s.setProperty('--sa-left','%.1fpx')})(document.documentElement.style);"
-                    + "window.OpenNoteCutout=%s;window.dispatchEvent(new Event('opennote-cutout'))",
-                bars.top / d, bars.right / d, bars.bottom / d, bars.left / d, cut);
+                    + "window.OpenNoteCutout=%s;window.dispatchEvent(new Event('opennote-cutout'));"
+                    // The on-screen keyboard's height: the window goes under it (src/services/keyboard.ts).
+                    + "if(window.OpenNoteKeyboard)window.OpenNoteKeyboard(%.1f)",
+                bars.top / d, bars.right / d, bars.bottom / d, bars.left / d, cut,
+                insets.getInsets(WindowInsetsCompat.Type.ime()).bottom / d);
             v.setPadding(0, 0, 0, 0);
             sendInsets();
             return WindowInsetsCompat.CONSUMED;

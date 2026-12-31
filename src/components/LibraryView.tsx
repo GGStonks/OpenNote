@@ -34,7 +34,9 @@ interface LibraryViewProps {
   tags: Tag[];
   selectedFolderId: string | null;
   onSelectFolder: (folderId: string | null) => void;
-  onOpenNote: (noteId: string) => void;
+  /** `card`: the note's sheet on the screen, which it opens out of. */
+  onOpenNote: (noteId: string, card: HTMLElement | null) => void;
+  rootRef?: React.Ref<HTMLDivElement>;
   onCreateNote: () => void;
   onDeleteNote: (noteId: string) => void;
   onDuplicateNote: (noteId: string) => void;
@@ -141,6 +143,9 @@ const TagChip: React.FC<{ tag: Tag; small?: boolean }> = ({ tag, small }) => (
   </span>
 );
 
+/** Where the list stood: back from a note it stands there again. */
+let shelf = { place: '', top: 0 };
+
 export const LibraryView: React.FC<LibraryViewProps> = (p) => {
   const { notes, folders, tags, selectedFolderId } = p;
   const narrow = useNarrow();
@@ -242,6 +247,11 @@ export const LibraryView: React.FC<LibraryViewProps> = (p) => {
   const tagIds = useMemo(() => new Set(tags.map((t) => t.id)), [tags]);
   const tagById = useMemo(() => new Map(tags.map((t) => [t.id, t])), [tags]);
   const current = selectedFolderId && folderIds.has(selectedFolderId) ? selectedFolderId : null;
+  const shelfPlace = current ?? 'all';
+  const scrollerRef = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    if (shelf.place === shelfPlace) scrollerRef.current?.scrollTo(0, shelf.top);
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   /** Notes in each folder, nested folders included. */
   const folderCounts = useMemo(() => {
@@ -747,7 +757,7 @@ export const LibraryView: React.FC<LibraryViewProps> = (p) => {
               const folder = !current ? folderOfNote(note) : undefined;
               const nt = noteTags(note);
               return (
-                <div key={note.id} {...dragProps('note', note.id)} onClick={() => p.onOpenNote(note.id)} className="group relative min-w-0 cursor-pointer flex flex-col">
+                <div key={note.id} data-note-card={note.id} {...dragProps('note', note.id)} onClick={(e) => p.onOpenNote(note.id, e.currentTarget.querySelector('.note-sheet'))} className="group relative min-w-0 cursor-pointer flex flex-col">
                   {/* The note's first page itself, standing on the title's line whatever its shape. */}
                   <div className="aspect-[17/22] w-full flex items-end">
                     <div className="note-sheet w-full rounded-lg overflow-hidden">
@@ -785,7 +795,7 @@ export const LibraryView: React.FC<LibraryViewProps> = (p) => {
               const folder = !current ? folderOfNote(note) : undefined;
               const nt = noteTags(note);
               return (
-                <div key={note.id} {...dragProps('note', note.id)} onClick={() => p.onOpenNote(note.id)} className="py-3 px-3 flex items-center justify-between gap-2 hover:bg-gray-50 dark:hover:bg-ui-raised cursor-pointer">
+                <div key={note.id} {...dragProps('note', note.id)} onClick={() => p.onOpenNote(note.id, null)} className="py-3 px-3 flex items-center justify-between gap-2 hover:bg-gray-50 dark:hover:bg-ui-raised cursor-pointer">
                   <div className="flex items-center gap-3 min-w-0 flex-1">
                     <FileText className="w-5 h-5 text-gray-400 flex-shrink-0" />
                     <div className="min-w-0 flex-1">
@@ -959,7 +969,7 @@ export const LibraryView: React.FC<LibraryViewProps> = (p) => {
   const sidebarShown = !collapsed;
 
   return (
-    <div className="relative h-full flex bg-ui-app text-gray-900 dark:text-gray-100 select-none overflow-hidden" onClick={closeMenus}>
+    <div ref={p.rootRef} className="relative h-full flex bg-ui-app text-gray-900 dark:text-gray-100 select-none overflow-hidden" onClick={closeMenus}>
       {/* Brand row: the logo toggles the sidebar and stays visible when the sidebar is closed. */}
       {/* The logo is centred in a header-high square (3.5rem) at the left edge, open or closed. */}
       <div data-cutout-clear className={`absolute left-[var(--sa-left)] top-0 z-50 flex items-center pt-[var(--sa-top)] h-[calc(3.5rem+var(--sa-top))] transition-transform duration-200 ease-out ${sidebarShown ? 'w-72 translate-x-2 translate-y-1.5' : ''}`}>
@@ -1003,7 +1013,7 @@ export const LibraryView: React.FC<LibraryViewProps> = (p) => {
                 ))}
               </div>
             )}
-            <h1 className="text-[28px] sm:text-[34px] leading-tight font-bold tracking-[-0.02em] truncate">{viewTitle}</h1>
+            <h1 className="text-[26px] sm:text-[34px] leading-tight font-bold tracking-[-0.025em] truncate">{viewTitle}</h1>
             <span data-cutout-item className="text-[17px] text-gray-500 dark:text-gray-400 tabular-nums pt-1.5">{visibleNotes.length}</span>
           </div>
           <div className="flex items-center gap-2">
@@ -1032,7 +1042,7 @@ export const LibraryView: React.FC<LibraryViewProps> = (p) => {
               aria-label="PDF to LaTeX via Qwen4"
             >
               <Sparkles className="w-[18px] h-[18px]" strokeWidth={1.75} />
-              <span className="hidden sm:inline">PDF → LaTeX</span>
+              <span className="hidden lg:inline whitespace-nowrap">PDF → LaTeX</span>
             </button>
             <div className="relative" onClick={(e) => e.stopPropagation()}>
               <button
@@ -1043,7 +1053,7 @@ export const LibraryView: React.FC<LibraryViewProps> = (p) => {
                 aria-expanded={filterOpen}
               >
                 <SlidersHorizontal className="w-[18px] h-[18px]" strokeWidth={1.75} />
-                <span className="hidden sm:inline">{filterOn ? (prefs.tagMode === 'whitelist' ? 'Only tagged' : 'Hiding tags') : 'Sort & filter'}</span>
+                <span className="hidden lg:inline whitespace-nowrap">{filterOn ? (prefs.tagMode === 'whitelist' ? 'Only tagged' : 'Hiding tags') : 'Sort & filter'}</span>
                 {filterOn && <span className="absolute -top-1 -right-1 w-2.5 h-2.5 rounded-full bg-blue-600 ring-2 ring-white dark:ring-ui-panel" />}
               </button>
               {filterOpen && filterMenu}
@@ -1051,7 +1061,7 @@ export const LibraryView: React.FC<LibraryViewProps> = (p) => {
           </div>
         </header>
 
-        <div className="flex-1 overflow-y-auto p-3 sm:p-6 pb-28" style={{ touchAction: 'pan-y' }}>
+        <div ref={scrollerRef} onScroll={(e) => { shelf = { place: shelfPlace, top: e.currentTarget.scrollTop }; }} className="flex-1 overflow-y-auto p-3 sm:p-6 pb-28" style={{ touchAction: 'pan-y' }}>
           {content}
         </div>
       </main>
@@ -1254,7 +1264,7 @@ export const LibraryView: React.FC<LibraryViewProps> = (p) => {
 const Sheet: React.FC<{ title: string; onClose: () => void; children: React.ReactNode }> = ({ title, onClose, children }) => {
   useBack(true, onClose);
   return (
-    <div className="fixed inset-0 z-[60] bg-black/40 flex items-end sm:items-center justify-center sm:p-4" onClick={(e) => { e.stopPropagation(); onClose(); }}>
+    <div className="scrim fixed inset-0 z-[60] bg-black/40 flex items-end sm:items-center justify-center sm:p-4" onClick={(e) => { e.stopPropagation(); onClose(); }}>
       <div className="bg-white dark:bg-ui-panel w-full sm:max-w-sm rounded-t-[34px] sm:rounded-[34px] shadow-2xl dark:ring-1 dark:ring-white/10 max-h-[calc(100dvh-16px)] flex flex-col pb-[var(--sa-bottom)]" onClick={(e) => e.stopPropagation()}>
         <div className="px-5 pt-4 pb-2 flex items-center justify-between gap-2">
           <h3 className="font-semibold text-[17px] truncate">{title}</h3>

@@ -103,12 +103,12 @@ export const CommandPalette: React.FC<CommandPaletteProps> = (p) => {
   return (
     <div
       data-viewport-hole
-      className="fixed inset-0 z-[10001] bg-black/40 flex items-start justify-center pt-[15vh] px-4 select-none"
+      className="scrim fixed inset-0 z-[10001] bg-black/40 flex items-start justify-center pt-[15vh] px-4 select-none"
       onClick={p.onClose}
       data-no-pan
     >
       <div
-        className="glass-panel rounded-[28px] w-full max-w-lg overflow-hidden pop-enter flex flex-col text-gray-900 dark:text-gray-100"
+        className="glass-panel rounded-[28px] w-full max-w-lg overflow-hidden flex flex-col text-gray-900 dark:text-gray-100"
         onClick={(e) => e.stopPropagation()}
         onKeyDown={handleKeyDown}
       >

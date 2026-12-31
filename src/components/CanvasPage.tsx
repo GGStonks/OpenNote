@@ -43,6 +43,7 @@ import { itemTime, ZLayer, zLayers } from '../editor/zorder';
 import { useDragInk, usePinchInk } from '../editor/usePinchInk';
 import { frameRate } from '../services/frameRate';
 import { PdfBackground, PdfPicture } from './PdfBackground';
+import { usePdfBases } from './pdfBases';
 import { BlockLayer, BlockPicture, blockBox, blockScale, drawBlock, pictureInk, rustBlock } from '../services/blockPictures';
 
 const NO_IDS: ReadonlySet<string> = new Set();
@@ -1410,12 +1411,27 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
   // `native`, services/blockPictures.ts): the scene with pictures.
   const hasImages =
     isNative && ((page.imageBlocks?.length ?? 0) > 0 || layout.sheets.some((sh) => sh.pdf) || (page.textBlocks?.length ?? 0) > 0 || page.latexBlocks.length > 0);
+  // Exactly the zoom fitting the width uses (useViewport's fitWidthZoom), not a rounder one: the
+  // canvases are then 1:1 with the screen at fit width. Rounded to a quarter, a note view 816 px
+  // wide fit at 1.02 with canvases drawn for 1.00 and stretched 2%: every finished stroke came out
+  // soft next to the native live ink, crisp while writing and blurry at lift. Any resampling
+  // softens the ink (a canvas 3% too large and shrunk did too).
+  const fitZoom = () => Math.max(1, Math.min(PAGE_CANVAS_MAX_ZOOM, ((scrollRoot?.clientWidth || window.innerWidth) - 2 * FIT_MARGIN) / PAGE_W));
+  const [pageZoom, setPageZoom] = useState(fitZoom);
+  useEffect(() => {
+    const onResize = () => setPageZoom(fitZoom());
+    onResize();
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, [scrollRoot, PAGE_W]); // eslint-disable-line react-hooks/exhaustive-deps
   /**
    * The PDF pages' drawings for the canvas (by `pdf:sheet:part`, in sheet px): placed from the
    * layout as pictures under all of the page's ink, the whole page first, the sharp part in view
    * over it.
    */
   const [pdfPictures, setPdfPictures] = useState<ReadonlyMap<string, { sheet: string; pic: PdfPicture }>>(() => new Map());
+  /** Every PDF page whole, the ones far from the view too (Rust draws them as they come near). */
+  const pdfBases = usePdfBases(isNative && !printMode, layout.sheets, pageZoom);
   const pdfPictureSetters = useRef(new Map<string, (part: 'base' | 'sharp', pic: PdfPicture | null) => void>());
   const pdfNative = (sheet: string) => {
     let f = pdfPictureSetters.current.get(sheet);
@@ -1671,17 +1687,18 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
     const same = (a: ZLayer, b: ZLayer) => a === b || (a.kind === 'image' && b.kind === 'image' && a.block === b.block);
     const layers = prev && prev.length === mapped.length && mapped.every((l, i) => same(l, prev[i])) ? prev : mapped;
     blockLayersRef.current = layers;
-    if (!pdfPictures.size) return layers;
-    const sheetAt = new Map(layout.sheets.map((sh) => [sh.id, sh]));
+    if (!pdfPictures.size && !pdfBases.size) return layers;
     const pdf: ZLayer[] = [];
-    for (const part of [':base', ':sharp'])
-      for (const [id, { sheet, pic }] of pdfPictures) {
-        const sh = sheetAt.get(sheet);
-        if (!sh || !id.endsWith(part)) continue;
+    for (const part of ['base', 'sharp'])
+      for (const sh of layout.sheets) {
+        if (!sh.pdf) continue;
+        const id = `pdf:${sh.id}:${part}`;
+        const pic = pdfPictures.get(id)?.pic ?? (part === 'base' ? pdfBases.get(sh.id) : undefined);
+        if (!pic) continue;
         pdf.push({ kind: 'image', key: id, block: { id, x: sh.left + pic.x, y: sh.top + pic.y, width: pic.w, height: pic.h, dataUrl: pic.dataUrl, createdAt: 0 } });
       }
     return [...pdf, ...layers];
-  }, [hasImages, page, shownStrokes, pdfPictures, layout.sheets, blockPics, editingTextId, adaptDark]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [hasImages, page, shownStrokes, pdfPictures, pdfBases, layout.sheets, blockPics, editingTextId, adaptDark]); // eslint-disable-line react-hooks/exhaustive-deps
   const [nativeHidden, setNativeHidden] = useState<ReadonlySet<string>>(NO_IDS);
   /** Pictures the canvas draws (its scene has them and their files are decoded): the page hides its own. */
   const [nativeImages, setNativeImages] = useState<ReadonlySet<ImageBlock>>(NO_BLOCKS);
@@ -1693,7 +1710,8 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
     imgSceneSent.current++;
     const sent = rustSetCanvasScene(page.id, nativeLayers, nativeHidden);
     imgSceneIn.current = sent;
-    const blocks = nativeLayers.flatMap((l) => (l.kind === 'image' && !nativeHidden.has(l.block.id) ? [l.block] : []));
+    // (Not the PDF's pages, which the page never draws itself here: one far away is not decoded.)
+    const blocks = nativeLayers.flatMap((l) => (l.kind === 'image' && !nativeHidden.has(l.block.id) && !l.block.id.startsWith('pdf:') ? [l.block] : []));
     // Until a picture's file is decoded by the canvas the page keeps drawing it (no blank picture
     // while it decodes; a file the canvas cannot read stays the page's). The canvas decodes what
     // comes near the view, so one further off is asked for again as the view moves: asked only for
@@ -1855,19 +1873,6 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
   // by its pixel budget (MAX_CANVAS_PIXELS; from about 2x on an iPad, 1.4x on a 3x Android screen):
   // those canvases were drawn soft and then stretched. Printing draws SVG.
   const tileArea = Math.max(1, ...layout.sheets.map((sh) => PAGE_W * sh.height));
-  // Exactly the zoom fitting the width uses (useViewport's fitWidthZoom), not a rounder one: the
-  // canvases are then 1:1 with the screen at fit width. Rounded to a quarter, a note view 816 px
-  // wide fit at 1.02 with canvases drawn for 1.00 and stretched 2%: every finished stroke came out
-  // soft next to the native live ink, crisp while writing and blurry at lift. Any resampling
-  // softens the ink (a canvas 3% too large and shrunk did too).
-  const fitZoom = () => Math.max(1, Math.min(PAGE_CANVAS_MAX_ZOOM, ((scrollRoot?.clientWidth || window.innerWidth) - 2 * FIT_MARGIN) / PAGE_W));
-  const [pageZoom, setPageZoom] = useState(fitZoom);
-  useEffect(() => {
-    const onResize = () => setPageZoom(fitZoom());
-    onResize();
-    window.addEventListener('resize', onResize);
-    return () => window.removeEventListener('resize', onResize);
-  }, [scrollRoot, PAGE_W]); // eslint-disable-line react-hooks/exhaustive-deps
   // Above the page canvases' zoom they would be stretched: the sharp ink takes over at once.
   const sharp = !printMode && (zoom > pageZoom * 1.001 || canvasRatio(zoom, tileArea) + 1e-6 < (Math.min(window.devicePixelRatio || 1, 3) * Math.ceil(Math.max(1, Math.min(zoom, 5)) * 2)) / 2);
   // The page canvases' zoom: never above the fitting zoom (zooming further in never reallocates them).
@@ -2639,7 +2644,7 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
     d.holdTimer = setTimeout(tick, Math.min(left, HOLD_TICK_MS));
   };
 
-  const placeText = (pt: Point) => {
+  const placeText = (pt: { x: number; y: number }) => {
     const block: TextBlock = {
       id: newId('text'),
       x: pt.x,
@@ -2782,13 +2787,31 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
     if (bounds) setSelection({ ...sel, bounds });
     return !!bounds;
   };
+  /** The Text tool on a box edits it, elsewhere with a box being written ends that; whether it did. */
+  const tapText = (pt: { x: number; y: number }): boolean => {
+    // A text box under the pen is edited (its text and its bar), not covered by a new one: the
+    // drawing layer lies over the boxes, so they never saw the tap.
+    const hit = [...(pageRef.current.textBlocks ?? [])].reverse().find((t) => pt.x >= t.x - 6 && pt.x <= t.x + t.width + 6 && pt.y >= t.y - 6 && pt.y <= t.y + textHeight(t) + 6);
+    // Now, not after an answer from Rust: iOS shows the keyboard only for a focus made within
+    // the touch itself (its checkboxes were looked for before).
+    if (hit && hit.id !== editingTextId) setEditingTextId(hit.id);
+    else if (!hit && editingTextId) setEditingTextId(null);
+    return !!hit || !!editingTextId;
+  };
   const fingerTap = useRef<(x: number, y: number) => void>(() => {});
   fingerTap.current = (clientX, clientY) => {
     const t = toolsRef.current, inks = !t.stylusOnly && t.tool !== 'hand';
     if (printMode || performance.now() - penAt.current < PALM_AFTER_PEN_MS || t.tool === 'laser') return;
     // A drawing finger taps with its own tool: only a shape under it takes the tap from the inks.
     if (inks && (t.tool === 'eraser' || t.tool === 'lasso' || t.tool === 'text' || (t.tool === 'shape' && t.shapeMode === 'point'))) return;
-    if (tapShape({ clientX, clientY }, FINGER_REACH, !inks) && inks) gestures.cancelStrokes();
+    // A finger that only scrolls still places and opens text boxes: they are typed, not drawn.
+    const text = t.tool === 'text';
+    if (tapShape({ clientX, clientY }, FINGER_REACH, !inks && !text)) {
+      if (inks) gestures.cancelStrokes();
+    } else if (text) {
+      const pt = pagePoint({ clientX, clientY });
+      if (!tapText(pt)) placeText(pt);
+    }
   };
   useEffect(() => gestures.onTap((x, y) => fingerTap.current(x, y)), [gestures]);
 
@@ -2858,19 +2881,7 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
 
     if (tool === 'text') {
       const pt = toPoint(e, performance.now());
-      // A text box under the pen is edited (its text and its bar), not covered by a new one: the
-      // drawing layer lies over the boxes, so they never saw the tap.
-      const hit = [...(pageRef.current.textBlocks ?? [])].reverse().find((t) => pt.x >= t.x - 6 && pt.x <= t.x + t.width + 6 && pt.y >= t.y - 6 && pt.y <= t.y + textHeight(t) + 6);
-      if (hit) {
-        // Now, not after an answer from Rust: iOS shows the keyboard only for a focus made within
-        // the touch itself (its checkboxes were looked for above).
-        if (hit.id !== editingTextId) setEditingTextId(hit.id);
-        return;
-      }
-      if (editingTextId) {
-        setEditingTextId(null);
-        return;
-      }
+      if (tapText(pt)) return;
       if (e.pointerType === 'touch') {
         pendingText.current = { pointerId: e.pointerId, pt };
         return;

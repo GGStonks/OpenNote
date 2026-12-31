@@ -45,6 +45,11 @@ import {
   sheetIndexAt, sheetSlice, sheetStrokes, surfaceLayout, usePageClipboard,
 } from '../editor/sheets';
 import { PageManager } from './PageManager';
+import { useElastic } from './elastic';
+import { PANEL_MS, usePresence } from './presence';
+import { FIT_MARGIN } from '../editor/viewportMath';
+import { safeInsets } from './onScreen';
+import { useKeyboard } from '../services/keyboard';
 import { nativeCanvasFor, nativeViewportFor, useCanvasFallback } from '../services/rustCore';
 import { ExportMode, canMakePdf, hasNativeCanvas, haptic, keepAwake, pdfOfPrintLayout, pdfPrintingFailed, printDocument, printNeedsCalibration, printPdfDocument, exportFile } from '../platform';
 import { CALIBRATION_MARK, Calibration, PrintFix, calibrationMarks, measureCalibration } from '../services/printCalibration';
@@ -56,6 +61,8 @@ import { useBack } from '../services/backStack';
 
 /** Margin around the surface (content px). */
 const PAD = 8;
+/** The screen's top the bars take (Toolbar: 12 px from the edge, 58 high, and air), above the safe area. */
+const BAR_ROOM = 78;
 /** Space below the last page for the "pull to add a page" hint. */
 const TAIL = 88;
 const PAGES_KEY = 'opennote_pages_panel';
@@ -102,26 +109,32 @@ type ConvTarget =
 
 const TOOL_KEY = 'opennote_tools_v2';
 
-/** Anchors the text formatting bar above or below the active text block */
+/** Between the text bar and what it stands on (px), and its own height with it. */
+const TEXT_BAR_GAP = 8;
+const TEXT_BAR_ROOM = 52 + 2 * TEXT_BAR_GAP;
+
+/**
+ * The text formatting bar: standing on the on-screen keyboard while there is one, as iOS's input
+ * accessory does, the text brought up above it (`reveal`: scroll the note by so many px); with a
+ * hardware keyboard above or below the text box.
+ */
 const AnchoredTextFormatBar: React.FC<{
   block: import('../types').TextBlock;
   onChange: (patch: Partial<import('../types').TextBlock>) => void;
-}> = ({ block, onChange }) => {
+  reveal: (px: number) => void;
+}> = ({ block, onChange, reveal }) => {
+  const keyboard = useKeyboard();
   const [pos, setPos] = useState<{ top: number; left: number } | null>(null);
+  const el = () => document.querySelector(`[data-text-editing="${block.id}"], [data-text-id="${block.id}"]`) as HTMLElement | null;
 
   useEffect(() => {
+    if (keyboard) return;
     const update = () => {
-      const el = document.querySelector(`[data-text-id="${block.id}"]`) as HTMLElement | null;
-      if (!el) {
-        setPos(null);
-        return;
-      }
-      const rect = el.getBoundingClientRect();
-      const top = rect.top >= 90 ? Math.max(12, rect.top - 56) : Math.min(window.innerHeight - 60, rect.bottom + 12);
-      const left = Math.max(16, Math.min(window.innerWidth - 340, rect.left + rect.width / 2 - 170));
-      setPos({ top, left });
+      const rect = el()?.getBoundingClientRect();
+      if (!rect) return setPos(null);
+      const top = rect.top >= 100 ? rect.top - TEXT_BAR_ROOM + TEXT_BAR_GAP : Math.min(window.innerHeight - TEXT_BAR_ROOM, rect.bottom + TEXT_BAR_GAP);
+      setPos({ top, left: rect.left + rect.width / 2 });
     };
-
     update();
     window.addEventListener('resize', update);
     window.addEventListener('scroll', update, true);
@@ -129,26 +142,45 @@ const AnchoredTextFormatBar: React.FC<{
       window.removeEventListener('resize', update);
       window.removeEventListener('scroll', update, true);
     };
-  }, [block.id, block.x, block.y, block.width, block.height]);
+  }, [keyboard, block.id, block.x, block.y, block.width, block.height]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  if (!pos) {
-    return (
-      <div className="fixed top-3 left-0 right-0 z-40 flex justify-center px-3 pointer-events-none">
-        <div className="pointer-events-auto max-w-full">
-          <TextFormatBar block={block} onChange={onChange} />
-        </div>
-      </div>
-    );
-  }
+  // The line being written stays in view: the caret's, or the box's end until there is a caret.
+  const revealRef = useRef(reveal);
+  revealRef.current = reveal;
+  useEffect(() => {
+    if (!keyboard) return;
+    let id = 0;
+    const bring = () => {
+      cancelAnimationFrame(id);
+      id = requestAnimationFrame(() => {
+        const box = el(), sel = window.getSelection();
+        if (!box) return;
+        const caret = sel?.rangeCount && box.contains(sel.anchorNode) ? sel.getRangeAt(0).getBoundingClientRect() : null;
+        const line = caret?.height ? caret : box.getBoundingClientRect();
+        const below = line.bottom + 12 - (window.innerHeight - keyboard - TEXT_BAR_ROOM);
+        const bar = document.querySelector('[data-editor-bar]')?.getBoundingClientRect().bottom ?? 0;
+        const above = line.top - 12 - bar;
+        if (below > 0) revealRef.current(below);
+        else if (above < 0) revealRef.current(above);
+      });
+    };
+    bring();
+    // Typing and moving the caret alike: the box's text reaches the note only when editing ends.
+    document.addEventListener('selectionchange', bring);
+    return () => {
+      cancelAnimationFrame(id);
+      document.removeEventListener('selectionchange', bring);
+    };
+  }, [keyboard, block.id]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  const place: React.CSSProperties = keyboard
+    ? { left: 0, right: 0, bottom: keyboard + TEXT_BAR_GAP }
+    : pos
+      ? { top: pos.top, left: 0, right: 0, '--text-bar-x': `${pos.left}px` } as React.CSSProperties
+      : { top: 12, left: 0, right: 0 };
   return (
-    <div
-      className="fixed z-40 pointer-events-none transition-all duration-150"
-      style={{ top: pos.top, left: pos.left }}
-    >
-      <div className="pointer-events-auto max-w-full">
-        <TextFormatBar block={block} onChange={onChange} />
-      </div>
+    <div data-text-bar={keyboard ? 'keyboard' : 'box'} className="fixed z-40 pointer-events-none px-2 flex" style={place}>
+      <TextFormatBar block={block} onChange={onChange} at={keyboard ? null : pos?.left ?? null} />
     </div>
   );
 };
@@ -258,8 +290,14 @@ export const Editor: React.FC<EditorProps> = ({ note, settings, setSettings, onS
   const pageCount = doc.sheets.length;
   /** The surface's size and its pages (surface px); a new object only when the pages change. */
   const sl = useMemo(() => surfaceLayout(doc), [doc.sheets, doc.paperStyle, doc.paperColor, doc.patternColor, doc.pageSize, doc.orientation]); // eslint-disable-line react-hooks/exhaustive-deps
-  /** In the zoomed content: the surface sits at (PAD, PAD); room below it for the pull hint. */
-  const layout = useMemo(() => ({ contentWidth: sl.width + PAD * 2, bottom: PAD + sl.height, totalHeight: PAD + sl.height + PAD + TAIL }), [sl]);
+  /**
+   * The content's room above the first page, so that a note opens with its top line clear of the
+   * bars: their height at the fit zoom. Kept while the note is open: nothing moves with the zoom.
+   */
+  const [top] = useState(() => (safeInsets().top + BAR_ROOM) / Math.max(0.2, (window.innerWidth - 2 * FIT_MARGIN) / sl.sheets[0].width));
+  /** In the zoomed content: the surface sits at (PAD, top); room below it for the pull hint. */
+  const layout = useMemo(() => ({ contentWidth: sl.width + PAD * 2, bottom: top + sl.height, totalHeight: top + sl.height + PAD + TAIL }), [sl, top]);
+  const keyboard = useKeyboard();
   const slRef = useRef(sl);
   slRef.current = sl;
   const docRef = useRef(doc);
@@ -297,6 +335,7 @@ export const Editor: React.FC<EditorProps> = ({ note, settings, setSettings, onS
   // The bars' glass: over the native canvas the canvas's, elsewhere CSS (services/nativeGlass.ts).
   const zoomPill = useRef<HTMLDivElement>(null);
   useGlass(zoomPill);
+  useElastic(zoomPill);
   const canvasBehind = nativeCanvasFor(note);
   useEffect(() => {
     setCanvasBehind(canvasBehind);
@@ -378,9 +417,9 @@ export const Editor: React.FC<EditorProps> = ({ note, settings, setSettings, onS
   // The Rust camera (rust/DECISIONS.md ADR-006) moves notes the native canvas draws: it needs the
   // surface's place in the content and the pages on it.
   const rustSheets = useMemo(() => sl.sheets.map((s) => [s.left, s.top, s.width, s.height] as [number, number, number, number]), [sl]);
-  const rustLayoutRef = useRef({ surface: [PAD, PAD] as [number, number], sheets: rustSheets, contentHeight: layout.totalHeight, follow: true });
+  const rustLayoutRef = useRef({ surface: [PAD, top] as [number, number], sheets: rustSheets, contentHeight: layout.totalHeight, follow: true });
   // `follow` is set below, once the selection and the text being edited are known.
-  rustLayoutRef.current = { surface: [PAD, PAD], sheets: rustSheets, contentHeight: layout.totalHeight, follow: true };
+  rustLayoutRef.current = { surface: [PAD, top], sheets: rustSheets, contentHeight: layout.totalHeight, follow: true };
   const rustLayout = useCallback(() => rustLayoutRef.current, []);
   const { scrollRef, outerRef, zoom, fitMode, fitWidth, zoomToRect, zoomBy, viewState, restoreView, scrollToY } = useViewport({
     contentWidth: layout.contentWidth, fingersNavigate, gestures, onFingerTap, onPull, onPullCommit, penScrolls, fitTarget,
@@ -406,6 +445,8 @@ export const Editor: React.FC<EditorProps> = ({ note, settings, setSettings, onS
   // (services/blockPictures.ts, CanvasPage `onBlocksNative`): until then the page follows.
   const [blocksNative, setBlocksNative] = useState(false);
   rustLayoutRef.current.follow = ((surface.textBlocks?.length ?? 0) + surface.latexBlocks.length > 0 && !blocksNative) || !!editingTextId;
+  // The device's back ends the writing first (the keyboard's own back hides the keyboard), then leaves the note.
+  useBack(!!editingTextId, () => setEditingTextId(null));
   const editingText = editingTextId ? (surface.textBlocks ?? []).find((t) => t.id === editingTextId) ?? null : null;
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
   const [zenMode, setZenMode] = useState(false);
@@ -473,6 +514,7 @@ export const Editor: React.FC<EditorProps> = ({ note, settings, setSettings, onS
       /* ignore */
     }
   };
+  const pages = usePresence(pagesOpen, PANEL_MS);
   const [selectedPages, setSelectedPages] = useState<ReadonlySet<string>>(() => new Set());
   const pageClipboard = usePageClipboard();
   // Pages that no longer exist (undo, delete) leave the page selection.
@@ -586,7 +628,7 @@ export const Editor: React.FC<EditorProps> = ({ note, settings, setSettings, onS
   const onScroll = useCallback(() => {
     const el = scrollRef.current, outer = outerRef.current;
     if (!el || !outer) return;
-    const y = (el.scrollTop + el.clientHeight / 3 - outer.offsetTop) / zoom - PAD;
+    const y = (el.scrollTop + el.clientHeight / 3 - outer.offsetTop) / zoom - top;
     const next = sheetIndexAt(slRef.current, y);
     if (next !== lastPageRef.current) {
       lastPageRef.current = next;
@@ -690,7 +732,8 @@ export const Editor: React.FC<EditorProps> = ({ note, settings, setSettings, onS
     (k: number) => {
       const sh = slRef.current.sheets[k];
       if (!sh) return;
-      scrollToY(PAD + sh.top - PAD / 2, true);
+      // Its top below the bars.
+      scrollToY(top + sh.top - (safeInsets().top + BAR_ROOM) / (viewState()?.zoom ?? 1), true);
       setCurrentPage(k);
     },
     [scrollToY]
@@ -700,7 +743,7 @@ export const Editor: React.FC<EditorProps> = ({ note, settings, setSettings, onS
   const toggleFit = () => {
     if (fitMode === 'width') {
       const s = curSheet;
-      zoomToRect({ x: PAD + s.left - PAD / 2, y: PAD + s.top - PAD / 2, width: s.width + PAD, height: s.height + PAD });
+      zoomToRect({ x: PAD + s.left - PAD / 2, y: top + s.top - PAD / 2, width: s.width + PAD, height: s.height + PAD });
     } else fitWidth();
   };
 
@@ -1065,7 +1108,7 @@ export const Editor: React.FC<EditorProps> = ({ note, settings, setSettings, onS
     const el = scrollRef.current, outer = outerRef.current;
     const L = slRef.current;
     if (!el || !outer) return { index: Math.min(currentPage, pageCount - 1), x: L.width / 2, y: 40 };
-    const x = (el.scrollLeft + sx - outer.offsetLeft) / zoom - PAD, y = (el.scrollTop + sy - outer.offsetTop) / zoom - PAD;
+    const x = (el.scrollLeft + sx - outer.offsetLeft) / zoom - PAD, y = (el.scrollTop + sy - outer.offsetTop) / zoom - top;
     const cy = Math.max(0, Math.min(L.height, y));
     return { index: sheetIndexAt(L, cy), x: Math.max(0, Math.min(L.width, x)), y: cy };
   };
@@ -1432,7 +1475,10 @@ export const Editor: React.FC<EditorProps> = ({ note, settings, setSettings, onS
   };
 
   // ------------------------------------------------------------------------- render
-  const { totalHeight, contentWidth } = layout;
+  const { contentWidth } = layout;
+  // Under the on-screen keyboard: room to bring the note's last lines above it.
+  const totalHeight = layout.totalHeight + (editingText ? keyboard / zoom : 0);
+  rustLayoutRef.current.contentHeight = totalHeight;
   const printed = printMode ? printedSheets(doc).filter((s) => !printOnly || printOnly.has(s.id)) : [];
   const selectionHasInk = selStrokes.some((s) => s.tool === 'pen');
 
@@ -1451,7 +1497,7 @@ export const Editor: React.FC<EditorProps> = ({ note, settings, setSettings, onS
 
   return (
     // --pages-w: the room the pages panel takes beside the note (Toolbar: the bars keep clear of it).
-    <div className={`h-full flex flex-col overflow-hidden ${pagesOpen ? 'md:[--pages-w:16.75rem]' : ''}`}>
+    <div className={`h-full flex flex-col overflow-hidden ${pagesOpen ? 'md:[--pages-w:18.75rem]' : ''}`}>
       {/* Zen mode hides the bars (shown on hover only, which a tablet has not): its own way out. */}
       {zenMode && (
         <button
@@ -1515,33 +1561,6 @@ export const Editor: React.FC<EditorProps> = ({ note, settings, setSettings, onS
       </div>
 
       <div className="relative flex-1 flex min-h-0">
-        {pagesOpen && (
-          <>
-            {/* Narrow screens: the panel covers the page; a tap beside it closes it. */}
-            <div className="md:hidden absolute inset-0 z-30 bg-black/25" onClick={() => setPagesOpen(false)} data-no-pan />
-            <div className="absolute md:relative z-40 h-full shadow-2xl md:shadow-none">
-              <PageManager
-                doc={doc}
-                layout={sl}
-                currentPage={Math.min(currentPage, pageCount - 1)}
-                selected={selectedPages}
-                setSelected={setSelectedPages}
-                onJump={jumpToPage}
-                onMove={(ids, to) => editor.commit((d) => moveSheets(d, ids, to))}
-                onDelete={(ids) => deletePagesOf(ids)}
-                onDuplicate={duplicatePagesOf}
-                onCopy={copyPagesOf}
-                onCut={cutPagesOf}
-                onPaste={pastePages}
-                canPaste={!!pageClipboard}
-                onSetup={(ids, patch) => editor.commit((d) => setSheetsSetup(d, ids, patch))}
-                onBookmark={bookmarkPages}
-                onAddPage={addPage}
-                onClose={() => setPagesOpen(false)}
-              />
-            </div>
-          </>
-        )}
         <div className="relative flex-1 min-w-0">
           {/* The text box being edited: dynamic smart anchoring above or below the block */}
           {editingText && (
@@ -1553,17 +1572,21 @@ export const Editor: React.FC<EditorProps> = ({ note, settings, setSettings, onS
                   textBlocks: (p.textBlocks ?? []).map((x) => (x.id === editingText.id ? { ...x, ...patch } : x)),
                 }))
               }
+              reveal={(px) => {
+                const v = viewState();
+                if (v) scrollToY(v.cy + px / v.zoom, true);
+              }}
             />
           )}
           <div
             ref={scrollRefCallback}
             onScroll={onScroll}
-            className={`absolute inset-0 overflow-auto ${nativeCanvasFor(note) ? 'bg-transparent dark:bg-transparent on-native-canvas-active' : 'bg-ui-desk dark:bg-ui-desk'}`}
+            className={`absolute inset-0 overflow-auto note-scroll ${nativeCanvasFor(note) ? 'bg-transparent dark:bg-transparent on-native-canvas-active' : 'bg-ui-desk dark:bg-ui-desk'}`}
             style={{ touchAction: 'pan-x pan-y', overscrollBehavior: 'contain' }}
           >
             <div ref={outerRef} data-note-content style={{ width: contentWidth * zoom, height: totalHeight * zoom, margin: '0 auto', position: 'relative' }}>
               <div style={{ width: contentWidth, height: totalHeight, transform: `scale(${zoom})`, transformOrigin: '0 0', position: 'relative' }}>
-                <div style={{ position: 'absolute', left: PAD, top: PAD }}>
+                <div style={{ position: 'absolute', left: PAD, top }}>
                   <CanvasPage
                     page={surface}
                     layout={sl}
@@ -1603,24 +1626,52 @@ export const Editor: React.FC<EditorProps> = ({ note, settings, setSettings, onS
             data-no-pan
             data-viewport-hole
           >
-            <div ref={zoomPill} data-glass className="glass-pill flex items-center rounded-full text-gray-700 dark:text-gray-200 text-[13px] font-semibold tabular-nums overflow-hidden">
-              <button onClick={() => zoomBy(0.8)} className="hidden sm:flex px-3 h-9 items-center hover:bg-black/5 dark:hover:bg-white/10" title="Zoom out (⌘−)">
-                <Minus className="w-3.5 h-3.5" />
+            <div ref={zoomPill} data-glass className="glass-pill flex items-center rounded-full text-gray-700 dark:text-gray-200 text-[14px] font-semibold tabular-nums overflow-hidden">
+              <button onClick={() => zoomBy(0.8)} className="hidden sm:flex px-3.5 h-11 items-center hover:bg-black/5 dark:hover:bg-white/10" title="Zoom out (⌘−)">
+                <Minus className="w-4 h-4" />
               </button>
               <button
                 onClick={toggleFit}
-                className="flex items-center gap-1.5 px-2.5 h-9 hover:bg-black/5 dark:hover:bg-white/10"
+                className="flex items-center gap-1.5 px-3 h-11 hover:bg-black/5 dark:hover:bg-white/10"
                 title={fitMode === 'width' ? 'Fit the whole page' : 'Fit the page width (⌘0)'}
               >
-                {fitMode === 'width' ? <Maximize className="w-3.5 h-3.5" /> : <MoveHorizontal className="w-3.5 h-3.5" />}
+                {fitMode === 'width' ? <Maximize className="w-4 h-4" /> : <MoveHorizontal className="w-4 h-4" />}
                 <ZoomFigure />
               </button>
-              <button onClick={() => zoomBy(1.25)} disabled={zoom >= MAX_ZOOM - 1e-3} className="hidden sm:flex px-3 h-9 items-center hover:bg-black/5 dark:hover:bg-white/10 disabled:opacity-40" title="Zoom in (⌘+)">
-                <Plus className="w-3.5 h-3.5" />
+              <button onClick={() => zoomBy(1.25)} disabled={zoom >= MAX_ZOOM - 1e-3} className="hidden sm:flex px-3.5 h-11 items-center hover:bg-black/5 dark:hover:bg-white/10 disabled:opacity-40" title="Zoom in (⌘+)">
+                <Plus className="w-4 h-4" />
               </button>
             </div>
           </div>
         </div>
+        {pages.shown && (
+          <>
+            {/* Narrow screens: the panel covers the page; a tap beside it closes it. */}
+            <div className={`md:hidden absolute inset-0 z-30 bg-black/25 ${pages.leaving ? 'scrim-leave' : 'scrim-enter'}`} onClick={() => setPagesOpen(false)} data-no-pan />
+            <div className={`absolute right-0 z-40 h-full ${pages.leaving ? '' : 'md:relative'}`}>
+              <PageManager
+                leaving={pages.leaving}
+                doc={doc}
+                layout={sl}
+                currentPage={Math.min(currentPage, pageCount - 1)}
+                selected={selectedPages}
+                setSelected={setSelectedPages}
+                onJump={jumpToPage}
+                onMove={(ids, to) => editor.commit((d) => moveSheets(d, ids, to))}
+                onDelete={(ids) => deletePagesOf(ids)}
+                onDuplicate={duplicatePagesOf}
+                onCopy={copyPagesOf}
+                onCut={cutPagesOf}
+                onPaste={pastePages}
+                canPaste={!!pageClipboard}
+                onSetup={(ids, patch) => editor.commit((d) => setSheetsSetup(d, ids, patch))}
+                onBookmark={bookmarkPages}
+                onAddPage={addPage}
+                onClose={() => setPagesOpen(false)}
+              />
+            </div>
+          </>
+        )}
       </div>
 
       {/* Paste (lasso tool, something copied, nothing selected) */}

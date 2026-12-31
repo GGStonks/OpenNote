@@ -5,7 +5,7 @@ import { Switch } from './Switch';
 import {
   Undo2, Redo2, PenLine, Highlighter, Eraser, Lasso, Type, Hand, Share, Settings, ChevronLeft, Plus,
   LayoutTemplate, Sparkles, Image as ImageIcon, Sigma, Shapes, Trash2, Copy, MoreHorizontal,
-  Spline, Slash, Square, Circle, Dot, Pointer, PointerOff, ClipboardPaste, PanelLeft, FileText,
+  Spline, Slash, Square, Circle, Dot, Pointer, PointerOff, ClipboardPaste, PanelRight, FileText,
   Bookmark, Cast, Eye, Search, MoveUpRight, Sliders, Check, Wand2
 } from 'lucide-react';
 import { EraserMode, FillType, PenStyle, ShapeMode, ToolType, LineStyle } from '../types';
@@ -18,6 +18,9 @@ import { OnScreen } from './onScreen';
 import { useBack } from '../services/backStack';
 import { MirrorPopover } from './MirrorPopover';
 import type { MirrorStatus } from '../services/rustCore';
+import { GlassSlider } from './GlassSlider';
+import { useElastic } from './elastic';
+import { useScrollStrip } from './scrollStrip';
 import { DockEdge, DockExtra, DockFrame, DockGrabber, DockPrefs } from './ToolDock';
 import { useGlass } from '../services/nativeGlass';
 
@@ -141,51 +144,6 @@ export interface ToolbarProps {
   openPaperSignal?: number;
 }
 
-/**
- * The tool strip scrolls when the screen is narrower than its tools (phones upright): its ends fade
- * where more tools lie beyond them, and the chosen tool is scrolled into view.
- */
-function useScrollStrip(vertical: boolean, activeKey: string) {
-  const ref = useRef<HTMLDivElement>(null);
-  const [ends, setEnds] = useState({ start: false, end: false });
-  const measure = () => {
-    const el = ref.current;
-    if (!el) return;
-    const pos = vertical ? el.scrollTop : el.scrollLeft;
-    const max = vertical ? el.scrollHeight - el.clientHeight : el.scrollWidth - el.clientWidth;
-    const next = { start: pos > 1, end: pos < max - 1 };
-    setEnds((e) => (e.start === next.start && e.end === next.end ? e : next));
-  };
-  useLayoutEffect(() => {
-    const el = ref.current;
-    if (!el) return;
-    measure();
-    const ro = new ResizeObserver(measure);
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, [vertical]); // eslint-disable-line react-hooks/exhaustive-deps
-  useEffect(() => {
-    const el = ref.current;
-    const btn = el?.querySelector<HTMLElement>('[data-active]');
-    if (!el || !btn) return;
-    if (vertical) {
-      const top = btn.offsetTop - el.offsetTop, bottom = top + btn.offsetHeight;
-      if (top < el.scrollTop) el.scrollTop = top - 8;
-      else if (bottom > el.scrollTop + el.clientHeight) el.scrollTop = bottom - el.clientHeight + 8;
-    } else {
-      const left = btn.offsetLeft - el.offsetLeft, right = left + btn.offsetWidth;
-      if (left < el.scrollLeft) el.scrollLeft = left - 8;
-      else if (right > el.scrollLeft + el.clientWidth) el.scrollLeft = right - el.clientWidth + 8;
-    }
-    measure();
-  }, [activeKey, vertical]); // eslint-disable-line react-hooks/exhaustive-deps
-  const dir = vertical ? 'to bottom' : 'to right';
-  const mask = ends.start || ends.end
-    ? `linear-gradient(${dir}, ${ends.start ? 'transparent, #000 28px' : '#000, #000'}, ${ends.end ? '#000 calc(100% - 28px), transparent' : '#000'})`
-    : undefined;
-  return { ref, onScroll: measure, style: mask ? { maskImage: mask, WebkitMaskImage: mask } : undefined };
-}
-
 function usePopover() {
   const [open, setOpen] = useState<string | null>(null);
   const ref = useRef<HTMLDivElement>(null);
@@ -213,7 +171,7 @@ const ToolDockButton: React.FC<{
     aria-label={title}
     aria-pressed={active}
     data-active={active || undefined}
-    className={`flex-shrink-0 min-w-[40px] min-h-[40px] h-10 w-10 sm:h-[46px] sm:w-[46px] sm:[&>svg]:w-[22px] sm:[&>svg]:h-[22px] rounded-full flex items-center justify-center relative glass-press ${
+    className={`flex-shrink-0 min-w-[40px] min-h-[40px] h-10 w-10 sm:h-[52px] sm:w-[52px] sm:[&>svg]:w-6 sm:[&>svg]:h-6 rounded-full flex items-center justify-center relative glass-press ${
       active ? 'glass-chosen' : 'text-gray-700 dark:text-gray-200 hover:bg-black/5 dark:hover:bg-white/10'
     }`}
   >
@@ -284,17 +242,7 @@ const LevelControl: React.FC<{
 
   return (
     <div className="flex items-center gap-3 mb-2">
-      <input
-        type="range"
-        min={1}
-        max={100}
-        step={1}
-        value={level}
-        onChange={(e) => set(+e.target.value)}
-        className="slider flex-1 min-w-0"
-        style={{ '--at': `calc(18px + (100% - 36px) * ${(level - 1) / 99})` } as React.CSSProperties}
-        aria-label={label}
-      />
+      <GlassSlider label={label} min={1} max={100} value={level} onChange={set} className="flex-1" />
       <input
         type="number"
         inputMode="numeric"
@@ -331,6 +279,8 @@ export const Toolbar: React.FC<ToolbarProps> = (p) => {
   const titleIsland = useRef<HTMLDivElement>(null);
   useGlass(titleIsland);
   useGlass(headerPop.ref);
+  useElastic(titleIsland);
+  useElastic(headerPop.ref);
   useEffect(() => {
     if (p.openPaperSignal) headerPop.setOpen('paper');
   }, [p.openPaperSignal]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -404,14 +354,14 @@ export const Toolbar: React.FC<ToolbarProps> = (p) => {
   };
   const strip = useScrollStrip(vertical, tools.tool);
 
-  const barBtn = 'min-w-[40px] min-h-[40px] h-10 w-10 flex flex-shrink-0 items-center justify-center rounded-full glass-press';
+  const barBtn = 'min-w-[40px] min-h-[40px] h-10 w-10 sm:h-12 sm:w-12 [&>svg]:w-[22px] [&>svg]:h-[22px] sm:[&>svg]:w-6 sm:[&>svg]:h-6 flex flex-shrink-0 items-center justify-center rounded-full glass-press';
 
   return (
     <>
       {/* =========================================================================
           TOP FLOATING GLASS ISLANDS (Zero Full-Width Opaque Header!)
           ========================================================================= */}
-      <div data-editor-bar className="fixed top-[calc(0.75rem+var(--sa-top))] left-[calc(0.75rem+var(--sa-left)+var(--pages-w,0px))] right-[calc(0.75rem+var(--sa-right))] z-30 pointer-events-none flex items-center justify-between gap-2 sm:gap-3 select-none">
+      <div data-editor-bar className="fixed top-[calc(0.75rem+var(--sa-top))] left-[calc(0.75rem+var(--sa-left))] right-[calc(0.75rem+var(--sa-right)+var(--pages-w,0px))] z-30 pointer-events-none flex items-center justify-between gap-2 sm:gap-3 select-none">
         {/* Top-Left Island: shrinks first (the title gives up its room). */}
         <div ref={titleIsland} data-glass data-no-pan data-viewport-hole className="glass-pill rounded-full px-1.5 py-1 flex items-center gap-1 sm:gap-1.5 pointer-events-auto min-w-0 flex-1 sm:flex-initial sm:max-w-md">
           <button
@@ -423,29 +373,17 @@ export const Toolbar: React.FC<ToolbarProps> = (p) => {
             <ChevronLeft className="w-5 h-5" strokeWidth={1.75} />
           </button>
 
-          <button
-            onClick={p.onTogglePages}
-            className={`${barBtn} !hidden sm:!flex ${
-              p.pagesOpen ? 'glass-chosen' : 'text-gray-700 dark:text-gray-200 hover:bg-black/5 dark:hover:bg-white/10'
-            }`}
-            title="Pages"
-            aria-label="Pages"
-            aria-pressed={p.pagesOpen}
-          >
-            <PanelLeft className="w-5 h-5" strokeWidth={1.75} />
-          </button>
-
           <input
             value={p.title}
             onChange={(e) => p.setTitle(e.target.value)}
-            className="hidden min-[300px]:block font-semibold text-sm sm:text-base bg-transparent rounded-full px-2 h-10 min-w-0 flex-1 sm:flex-[0_1_12rem] lg:basis-72 text-gray-900 dark:text-gray-100 truncate focus:outline-none focus:ring-1 focus:ring-blue-500 hover:bg-black/5 dark:hover:bg-white/5 transition select-text"
+            className="hidden min-[300px]:block font-semibold text-sm sm:text-base bg-transparent rounded-full px-2 h-10 sm:h-12 min-w-0 flex-1 sm:flex-[0_1_12rem] lg:basis-72 text-gray-900 dark:text-gray-100 truncate focus:outline-none focus:ring-1 focus:ring-blue-500 hover:bg-black/5 dark:hover:bg-white/5 transition select-text"
             title="Rename note"
             aria-label="Note title"
           />
 
           <button
             onClick={p.onTogglePages}
-            className={`h-10 px-2.5 rounded-full text-[13px] font-medium tabular-nums flex-shrink-0 whitespace-nowrap transition ${
+            className={`h-10 sm:h-12 px-2.5 sm:px-3 rounded-full text-[13px] sm:text-[15px] font-medium tabular-nums flex-shrink-0 whitespace-nowrap transition ${
               p.pagesOpen ? 'bg-blue-600 text-white sm:bg-transparent sm:text-gray-500 sm:dark:text-gray-400' : 'text-gray-500 dark:text-gray-400 hover:bg-black/5 dark:hover:bg-white/10'
             }`}
             title="Pages"
@@ -487,7 +425,7 @@ export const Toolbar: React.FC<ToolbarProps> = (p) => {
           {/* AI Assist button */}
           <button
             onClick={() => headerPop.setOpen(headerPop.open === 'ai' ? null : 'ai')}
-            className={`min-w-[40px] min-h-[40px] h-10 px-3 rounded-full hidden sm:flex items-center gap-1.5 text-[13px] font-medium glass-press ${
+            className={`min-w-[48px] h-12 px-3.5 rounded-full hidden sm:flex items-center gap-2 [&>svg]:w-6 [&>svg]:h-6 text-[15px] font-medium glass-press ${
               headerPop.open === 'ai'
                 ? 'glass-chosen'
                 : 'text-gray-700 dark:text-gray-200 hover:bg-black/5 dark:hover:bg-white/10'
@@ -501,7 +439,7 @@ export const Toolbar: React.FC<ToolbarProps> = (p) => {
           {/* Cast button with live indicator */}
           <button
             onClick={() => headerPop.setOpen(headerPop.open === 'mirror' ? null : 'mirror')}
-            className={`min-w-[40px] min-h-[40px] h-10 w-10 hidden sm:flex items-center justify-center rounded-full relative glass-press ${
+            className={`h-12 w-12 [&>svg]:w-6 [&>svg]:h-6 hidden sm:flex items-center justify-center rounded-full relative glass-press ${
               headerPop.open === 'mirror' || p.isMirrorActive
                 ? 'glass-chosen'
                 : 'text-gray-700 dark:text-gray-200 hover:bg-black/5 dark:hover:bg-white/10'
@@ -512,6 +450,19 @@ export const Toolbar: React.FC<ToolbarProps> = (p) => {
             {p.isMirrorActive && (
               <span className="absolute top-1 right-1 w-2 h-2 rounded-full bg-emerald-400 ring-2 ring-white dark:ring-black" />
             )}
+          </button>
+
+          {/* The pages panel: it opens on this side. */}
+          <button
+            onClick={p.onTogglePages}
+            className={`${barBtn} !hidden sm:!flex ${
+              p.pagesOpen ? 'glass-chosen' : 'text-gray-700 dark:text-gray-200 hover:bg-black/5 dark:hover:bg-white/10'
+            }`}
+            title="Pages"
+            aria-label="Pages"
+            aria-pressed={p.pagesOpen}
+          >
+            <PanelRight className="w-5 h-5" strokeWidth={1.75} />
           </button>
 
           {/* More menu */}
@@ -707,7 +658,7 @@ export const Toolbar: React.FC<ToolbarProps> = (p) => {
           ========================================================================= */}
       <DockFrame dockRef={dockPop.ref} prefs={p.dock} onPrefs={p.onDock} onDragStart={() => dockPop.setOpen(null)}>
         {p.dock.min ? (
-          <button onClick={() => p.onDock({ min: false })} title="Show the toolbar" aria-label="Show the toolbar" data-dock-grabber className="relative w-11 h-11 sm:w-[46px] sm:h-[46px] sm:[&>svg]:w-6 sm:[&>svg]:h-6 rounded-full flex items-center justify-center text-gray-800 dark:text-gray-100">
+          <button onClick={() => p.onDock({ min: false })} title="Show the toolbar" aria-label="Show the toolbar" data-dock-grabber className="relative w-11 h-11 sm:w-[52px] sm:h-[52px] sm:[&>svg]:w-6 sm:[&>svg]:h-6 rounded-full flex items-center justify-center text-gray-800 dark:text-gray-100">
             {TOOL_ICON[tools.tool] ?? <PenLine className="w-5 h-5" strokeWidth={1.75} />}
             {colored && <span className="absolute bottom-1.5 right-1.5 w-2.5 h-2.5 rounded-full ring-1 ring-white/90 dark:ring-white/50" style={{ backgroundColor: currentStrokeColor }} />}
           </button>
@@ -982,7 +933,7 @@ export const Toolbar: React.FC<ToolbarProps> = (p) => {
           <button
             onClick={() => dockPop.setOpen(dockPop.open === colorMenu ? null : colorMenu)}
             disabled={!colored}
-            className="hidden min-[430px]:flex flex-shrink-0 w-10 h-10 sm:w-[46px] sm:h-[46px] items-center justify-center rounded-full glass-press disabled:opacity-30"
+            className="hidden min-[430px]:flex flex-shrink-0 w-10 h-10 sm:w-[52px] sm:h-[52px] items-center justify-center rounded-full glass-press disabled:opacity-30"
             title="Colour and width"
           >
             <span className="w-6 h-6 sm:w-7 sm:h-7 rounded-full ring-2 ring-white/90 dark:ring-white/40 shadow-[0_0_0_2.5px_rgba(0,0,0,0.12)]" style={{ backgroundColor: currentStrokeColor }} />

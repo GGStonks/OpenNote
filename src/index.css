@@ -62,6 +62,8 @@
 }
 
 ::-webkit-scrollbar { width: 8px; height: 8px; }
+/* Android's web view keeps them on screen, 8 px of the note's room: a finger needs none. */
+@media (pointer: coarse) { .note-scroll::-webkit-scrollbar { display: none; } }
 ::-webkit-scrollbar-track { background: transparent; }
 ::-webkit-scrollbar-thumb { background: rgba(156, 163, 175, 0.4); border-radius: 4px; }
 
@@ -233,6 +235,15 @@ button:where([data-shade='dark']), input:where([data-shade='dark']) { color: rgb
   animation: popEnter 180ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
 }
 
+/* Menus and popovers come and go by popMotion.ts. */
+[data-on-screen].pop-enter { animation: none; }
+/* A dialog or sheet over its dimmed screen: up from the bottom on a phone, from a little smaller on a tablet. */
+.scrim { animation: popFade 240ms ease-out backwards; }
+.scrim > * { animation: sheetIn 420ms cubic-bezier(0.32, 0.72, 0, 1) backwards; }
+@media (min-width: 640px) {
+  .scrim > * { animation: popEnter 260ms cubic-bezier(0.22, 1, 0.36, 1) backwards; }
+}
+
 @keyframes popEnter {
   from {
     opacity: 0;
@@ -244,35 +255,34 @@ button:where([data-shade='dark']), input:where([data-shade='dark']) { color: rgb
   }
 }
 
-/* A slider as iOS draws it: a thin track filled up to a white capsule (`--at`: the capsule's middle). */
-.slider {
-  -webkit-appearance: none;
-  appearance: none;
-  height: 28px;
-  background: transparent;
+/* The knob of a slider (GlassSlider.tsx): a white capsule, clear glass while held (--grip 0..1). */
+.slider-knob::before, .slider-knob::after { content: ''; position: absolute; inset: 0; border-radius: inherit; }
+.slider-knob::before { background: #fff; box-shadow: 0 0.5px 4px rgba(0, 0, 0, 0.12), 0 6px 13px rgba(0, 0, 0, 0.12); opacity: calc(1 - 0.94 * var(--grip, 0)); }
+.slider-knob::after {
+  opacity: var(--grip, 0);
+  box-shadow: inset 0 0 0 0.5px rgba(255, 255, 255, 0.7), inset 0 1.5px 2px rgba(255, 255, 255, 0.85), inset 0 -2px 3px -1px rgba(255, 255, 255, 0.55),
+    0 0 0 0.5px rgba(0, 0, 0, 0.12), 0 4px 14px rgba(0, 0, 0, 0.18);
 }
-.slider::-webkit-slider-runnable-track {
-  height: 6px;
-  border-radius: 3px;
-  background: linear-gradient(to right, #0088ff var(--at), rgba(120, 120, 128, 0.22) var(--at));
-}
-.slider::-webkit-slider-thumb {
-  -webkit-appearance: none;
-  width: 36px;
-  height: 24px;
-  margin-top: -9px;
-  border-radius: 12px;
-  background: #fff;
-  box-shadow: 0 0 0 0.5px rgba(0, 0, 0, 0.04), 0 1px 3px rgba(0, 0, 0, 0.14), 0 4px 12px rgba(0, 0, 0, 0.12);
-}
-
-/* The keyboard's focus, on anything without a ring of its own. */
-button:focus-visible, a:focus-visible, .slider:focus-visible { outline: 3px solid rgba(0, 136, 255, 0.55); outline-offset: 2px; }
+button:focus-visible, a:focus-visible, [role='slider']:focus-visible { outline: 3px solid rgba(0, 136, 255, 0.55); outline-offset: 2px; }
 
 /* The system's accessibility settings (iOS: Settings > Accessibility). */
 @media (prefers-reduced-motion: reduce) {
   .pop-enter { animation: popFade 120ms linear forwards; }
   .glass-press:active { transform: none; }
+}
+/* A panel slides in from its edge and a sheet from the bottom, as iOS moves them; both by the
+   compositor alone, so they run smoothly while their content is still being made. */
+.panel-enter { animation: panelIn 420ms cubic-bezier(0.32, 0.72, 0, 1) backwards; }
+.panel-leave { animation: panelIn 260ms cubic-bezier(0.32, 0.72, 0, 1) reverse forwards; pointer-events: none; }
+.sheet-enter { animation: sheetIn 420ms cubic-bezier(0.32, 0.72, 0, 1) backwards; }
+.sheet-leave { animation: sheetIn 260ms cubic-bezier(0.32, 0.72, 0, 1) reverse forwards; pointer-events: none; }
+.scrim-enter { animation: popFade 300ms ease-out backwards; }
+.scrim-leave { animation: popFade 240ms ease-in reverse forwards; pointer-events: none; }
+@keyframes panelIn { from { transform: translateX(calc(100% + 1.5rem)); } }
+@keyframes sheetIn { from { transform: translateY(100%); } }
+@media (prefers-reduced-motion: reduce) {
+  .panel-enter, .sheet-enter { animation-name: popFade; }
+  .panel-leave, .sheet-leave, .scrim > * { animation-name: popFade; }
 }
 @keyframes popFade { from { opacity: 0; } }
 @media (prefers-reduced-transparency: reduce) {

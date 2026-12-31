@@ -132,7 +132,7 @@ export function useViewport({ contentWidth, fingersNavigate: fingersNavigateProp
   /** Two fingers down: o = the point between them in the zoomed content's px when the pinch started. */
   /** o: the content point first between the fingers (outer px); c0 / c: the fingers' centre then / now (scroll view px). */
   /** native: the shell's pinch (nativePinch.ts) while it shows this one. */
-  const pinch = useRef<{ d0: number; z0: number; o: { x: number; y: number }; c0: { x: number; y: number }; c: { x: number; y: number }; engaged: boolean; k: number; native: number | null; rebasedAt: number } | null>(null);
+  const pinch = useRef<{ d0: number; z0: number; o: { x: number; y: number }; c0: { x: number; y: number }; c: { x: number; y: number }; engaged: boolean; k: number; native: number | null; rebasedAt: number; seen?: number | null } | null>(null);
   /** Finger travel past the end of the note. */
   const pullRaw = useRef(0);
   const cb = useRef({ onFingerTap, onPull, onPullCommit });
@@ -218,13 +218,13 @@ export function useViewport({ contentWidth, fingersNavigate: fingersNavigateProp
    * mixes sizes or orientations.
    */
   const fitWidthZoom = (el: HTMLElement, t: { width: number }) => fitZoomFor(el.clientWidth, t.width);
-  const fitWidth = useCallback(() => {
+  const fitWidth = useCallback((smooth = true) => {
     const el = scrollRef.current;
     if (!el || !el.clientWidth) return;
     setFitMode('width');
     if (rustLive.current) {
       const ft = fitTargetRef.current?.();
-      void rustViewportSet({ op: 'fitWidth', target: ft ? [ft.left, ft.width] : null });
+      void rustViewportSet({ op: 'fitWidth', target: ft ? [ft.left, ft.width] : null, smooth });
       return;
     }
     const t = fitTargetRef.current?.() ?? { left: 0, width: contentWidthRef.current };
@@ -241,7 +241,7 @@ export function useViewport({ contentWidth, fingersNavigate: fingersNavigateProp
       if (!el || !el.clientWidth) return;
       setFitMode('page');
       if (rustLive.current) {
-        void rustViewportSet({ op: 'zoomToRect', rect: [r.x, r.y, r.width, r.height] });
+        void rustViewportSet({ op: 'zoomToRect', rect: [r.x, r.y, r.width, r.height], smooth: true });
         return;
       }
       const z = Math.min(el.clientWidth / r.width, el.clientHeight / r.height);
@@ -287,7 +287,7 @@ export function useViewport({ contentWidth, fingersNavigate: fingersNavigateProp
   const zoomBy = useCallback(
     (f: number) => {
       setFitMode(null);
-      if (rustLive.current) void rustViewportSet({ op: 'zoomBy', f });
+      if (rustLive.current) void rustViewportSet({ op: 'zoomBy', f, smooth: true });
       else setView(zoomRef.current * f);
     },
     [setView]
@@ -297,10 +297,14 @@ export function useViewport({ contentWidth, fingersNavigate: fingersNavigateProp
   useLayoutEffect(() => {
     const el = scrollRef.current;
     if (!el) return;
+    // Beside a panel opening or closing the page glides to its new width; as the device turns it is
+    // there at once, under the system's own animation.
+    let screen = window.innerWidth;
     const refit = () => {
-      if (fitModeRef.current === 'width') fitWidth();
+      if (fitModeRef.current === 'width') fitWidth(screen === window.innerWidth);
+      screen = window.innerWidth;
     };
-    refit();
+    if (fitModeRef.current === 'width') fitWidth(false);
     const ro = new ResizeObserver(refit);
     ro.observe(el);
     return () => ro.disconnect();
@@ -679,7 +683,12 @@ export function useViewport({ contentWidth, fingersNavigate: fingersNavigateProp
       const outer = outerRef.current;
       if (pz && pointers.current.size === 2 && outer) {
         const s = spread() / pz.d0;
-        if (!pz.engaged && Math.abs(s - 1) > PINCH_START) {
+        // Two fingers flung together are a sample apart until the second one's event: the spread
+        // must still be changed at the other finger's, or at this one's next (crates/viewport `seen`).
+        const changed = !pz.engaged && Math.abs(s - 1) > PINCH_START;
+        const sure = pz.seen != null;
+        pz.seen = changed ? e.pointerId : null;
+        if (changed && sure) {
           // The pinch starts here, about the point between the fingers. Movement not scrolled yet
           // is dropped (a frame's worth at most): the page stays as it is on screen, which the
           // shell's snapshot (nativePinch.ts) shows.
@@ -725,6 +734,7 @@ export function useViewport({ contentWidth, fingersNavigate: fingersNavigateProp
       while (h.length > 2 && now - h[0].t > VELOCITY_WINDOW_MS) h.shift();
     };
 
+    let lifted: { at: number; history: typeof history.current } | null = null;
     const onUp = (e: PointerEvent) => {
       controlFingers.delete(e.pointerId);
       if (!pointers.current.delete(e.pointerId)) return;
@@ -732,6 +742,13 @@ export function useViewport({ contentWidth, fingersNavigate: fingersNavigateProp
       // contacts, cancelled within 30 ms on an iPad, undid the last stroke.
       if (e.type === 'pointercancel' && tap.current) tap.current.moved = true;
       gestures.touches = pointers.current.size;
+      if (pointers.current.size === 1) {
+        // Two fingers' scroll up to here: the other lifting with this one (a flick) has no movement
+        // of its own to fling with (crates/viewport `lifted`).
+        const now = performance.now();
+        const scrolled = pinch.current && !pinch.current.engaged && last.current && now - last.current.t < RELEASE_RECENT_MS && e.type !== 'pointercancel';
+        lifted = scrolled ? { at: now, history: history.current } : null;
+      }
       if (pointers.current.size < 2) endPinch();
       if (pointers.current.size > 0) {
         // A finger lifted: continue from the remaining ones without a jump.
@@ -745,7 +762,9 @@ export function useViewport({ contentWidth, fingersNavigate: fingersNavigateProp
       const pulled = pullRaw.current > 0;
       releasePull();
       // Release velocity over the last ~80 ms (one noisy event cannot fling or stop the page).
-      velocity.current = releaseVelocity(history.current);
+      const both = lifted && performance.now() - lifted.at < 50 && lifted.history.length >= 3 && history.current.length < 3;
+      velocity.current = releaseVelocity(both ? lifted!.history : history.current);
+      lifted = null;
       history.current = [];
       const t = tap.current;
       tap.current = null;

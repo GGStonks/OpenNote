@@ -1,15 +1,14 @@
-import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { zLayers } from '../editor/zorder';
 import { LatexBlock, NoteDocument, NotePage, PaperColor, PaperStyle, PdfPageRef, Stroke } from '../types';
 import { sheetSlice, surfaceLayout } from '../editor/sheets';
-import { drawStrokes, strokeBounds } from '../ink/strokeRenderer';
 import { BASE_MATH_PX, renderLatexContent } from '../services/latexRender';
 import { renderTikzPreview } from '../services/tikzEngine';
 import { paperBackground, paperIsDark } from './CanvasPage';
 import { rotationStyle } from './Blocks';
 import { textCss } from '../editor/textStyle';
 import { richTextClass, textBlockHtml } from '../editor/richText';
-import { requestThumb } from '../services/thumbCache';
+import { requestInk, requestThumb } from '../services/thumbCache';
 import { pdfPreview } from '../services/pdf';
 
 /**
@@ -33,7 +32,10 @@ import { pdfPreview } from '../services/pdf';
 interface ThumbCache {
   noteId: string;
   updatedAt: number;
-  offset: { x: number; y: number };
+}
+interface Offset {
+  x: number;
+  y: number;
 }
 
 
@@ -87,40 +89,35 @@ const ThumbTikz: React.FC<{ block: LatexBlock; color: string; darkPaper: boolean
 };
 
 /** A library card's ink layer: the stored image, drawn in the background when missing or out of date. */
-const CachedInk: React.FC<{ strokes: Stroke[]; width: number; height: number; cache: ThumbCache; layer: string }> = ({ strokes, width, height, cache, layer }) => {
+const CachedInk: React.FC<{ strokes: Stroke[]; width: number; height: number; cache: ThumbCache; offset: Offset; layer: string }> = ({ strokes, width, height, cache, offset, layer }) => {
   const [url, setUrl] = useState<string | null>(null);
-  const { x, y } = cache.offset;
+  const { x, y } = offset;
   useEffect(
     () => requestThumb(`${cache.noteId}|${layer}`, cache.noteId, cache.updatedAt, strokes, width, height, { x, y }, setUrl),
     [cache.noteId, cache.updatedAt, layer, strokes, width, height, x, y]
   );
-  // In the surface's frame, like the rest of the card's content (see ThumbCache).
+  // In the surface's frame, like the rest of the card's content (see `offset`).
   return url ? <img src={url} alt="" draggable={false} className="absolute" style={{ left: -x, top: -y, width, height }} /> : null;
 };
 
-const ThumbInk: React.FC<{ strokes: Stroke[]; scale: number; width: number; height: number }> = ({ strokes, scale, width, height }) => {
-  const ref = useRef<HTMLCanvasElement>(null);
-  /** What the canvas shows: the same strokes at the same size are not painted again. */
-  const shown = useRef<{ strokes: Stroke[]; key: string } | null>(null);
-  useLayoutEffect(() => {
-    const c = ref.current;
-    if (!c) return;
-    const key = `${scale}|${width}|${height}`;
-    const prev = shown.current;
-    if (prev && prev.key === key && prev.strokes.length === strokes.length && prev.strokes.every((s, i) => s === strokes[i])) return;
-    shown.current = { strokes, key };
-    const r = Math.min(2, window.devicePixelRatio || 1) * scale;
-    c.width = Math.max(1, Math.round(width * r));
-    c.height = Math.max(1, Math.round(height * r));
-    const ctx = c.getContext('2d');
-    if (!ctx) return;
-    ctx.setTransform(r, 0, 0, r, 0, 0);
-    drawStrokes(ctx, strokes);
-  }, [strokes, scale, width, height]);
-  return <canvas ref={ref} className="absolute left-0 top-0" style={{ width, height }} />;
+/**
+ * An ink layer of the open note's page: a picture of it at the thumbnail's own size, drawn in the
+ * background (by Rust in the apps). Drawn into a canvas here, on the main thread, every page in the
+ * panel again after each stroke, opening the pages panel froze the note for over a second on a
+ * slow device.
+ */
+const PageInk: React.FC<{ strokes: Stroke[]; scale: number; width: number; height: number; offset: Offset }> = ({ strokes, scale, width, height, offset }) => {
+  const [url, setUrl] = useState<string | null>(null);
+  const { x, y } = offset;
+  useEffect(() => {
+    if (!strokes.length) return setUrl(null);
+    const k = Math.min(2, window.devicePixelRatio || 1) * scale;
+    return requestInk(strokes, { x: -x, y: -y, scale: k, width: Math.max(1, Math.round(width * k)), height: Math.max(1, Math.round(height * k)) }, setUrl);
+  }, [strokes, scale, width, height, x, y]);
+  return url ? <img src={url} alt="" draggable={false} className="absolute" style={{ left: -x, top: -y, width, height, maxWidth: 'none' }} /> : null;
 };
 
-const ThumbContent: React.FC<{ page: NotePage; dark: boolean; scale: number; width: number; height: number; cache?: ThumbCache }> = ({ page, dark, scale, width, height, cache }) => {
+const ThumbContent: React.FC<{ page: NotePage; dark: boolean; scale: number; width: number; height: number; offset: Offset; cache?: ThumbCache }> = ({ page, dark, scale, width, height, offset, cache }) => {
   const ink = dark ? '#F3F4F6' : '#111827';
   const layers = useMemo(() => zLayers(page), [page]);
   return (
@@ -128,7 +125,11 @@ const ThumbContent: React.FC<{ page: NotePage; dark: boolean; scale: number; wid
       {/* In stacking order (editor/zorder.ts), as on the page. */}
       {layers.map((l) => {
         if (l.kind === 'ink')
-          return cache ? <CachedInk key={l.key} strokes={l.strokes} width={width} height={height} cache={cache} layer={l.key} /> : <ThumbInk key={l.key} strokes={l.strokes} scale={scale} width={width} height={height} />;
+          return cache ? (
+            <CachedInk key={l.key} strokes={l.strokes} width={width} height={height} cache={cache} offset={offset} layer={l.key} />
+          ) : (
+            <PageInk key={l.key} strokes={l.strokes} scale={scale} width={width} height={height} offset={offset} />
+          );
         if (l.kind === 'image') {
           const im = l.block;
           return <ThumbImage key={l.key} src={im.dataUrl} style={{ left: im.x, top: im.y, width: im.width, height: im.height, ...rotationStyle(im.rotation) }} />;
@@ -158,9 +159,11 @@ const ThumbContent: React.FC<{ page: NotePage; dark: boolean; scale: number; wid
  */
 export const PageThumb: React.FC<{
   page: NotePage; width: number; height: number; paperStyle: PaperStyle; paperColor: PaperColor; patternColor?: string | null; scale: number; root?: Element | null; cache?: ThumbCache;
+  /** Moves the page's content, which is the surface's, to the page's own corner. */
+  offset: Offset;
   /** The PDF page shown as this page's paper: its preview under the ink. */
   pdf?: PdfPageRef | null;
-}> = React.memo(({ page, width, height, paperStyle, paperColor, patternColor, scale, root, cache, pdf }) => {
+}> = React.memo(({ page, width, height, paperStyle, paperColor, patternColor, scale, root, cache, offset, pdf }) => {
   const ref = useRef<HTMLDivElement>(null);
   const [near, setNear] = useState(false);
   const [pdfUrl, setPdfUrl] = useState<string | null>(null);
@@ -193,8 +196,8 @@ export const PageThumb: React.FC<{
         {pdf && pdfUrl && <img src={pdfUrl} alt="" draggable={false} className="absolute inset-0 w-full h-full" style={{ objectFit: 'contain', maxWidth: 'none' }} />}
         {near && (
           // Sized to reach the page's far corner: images are capped to their container's width.
-          <div className="absolute" style={{ left: cache?.offset.x ?? 0, top: cache?.offset.y ?? 0, width: width - (cache?.offset.x ?? 0), height: height - (cache?.offset.y ?? 0) }}>
-            <ThumbContent page={page} dark={paperIsDark(paperColor)} scale={scale} width={width} height={height} cache={cache} />
+          <div className="absolute" style={{ left: offset.x, top: offset.y, width: width - offset.x, height: height - offset.y }}>
+            <ThumbContent page={page} dark={paperIsDark(paperColor)} scale={scale} width={width} height={height} offset={offset} cache={cache} />
           </div>
         )}
       </div>
@@ -228,7 +231,8 @@ export const NoteThumb: React.FC<{ note: NoteDocument }> = React.memo(({ note })
           patternColor={setup.patternColor}
           pdf={setup.pdf}
           scale={scale}
-          cache={{ noteId: note.id, updatedAt: note.updatedAt, offset: { x: -setup.left, y: -setup.top } }}
+          cache={{ noteId: note.id, updatedAt: note.updatedAt }}
+          offset={{ x: -setup.left, y: -setup.top }}
         />
       )}
     </div>

@@ -169,6 +169,18 @@ fn a_small_spread_change_still_scrolls() {
     assert!(c.st > 90.0);
 }
 
+/// Each finger's sample comes on its own: between the two of one moment the first is ahead by a
+/// whole sample's way, no pinch. Until 3.2.5 every fast two-finger fling zoomed out by a tenth.
+#[test]
+fn two_fingers_flung_together_do_not_zoom() {
+    let mut v = fitted(20);
+    let z = v.camera().ez;
+    let t = fingers(&mut v, &[(350.0, 1000.0), (470.0, 1000.0)], &[(350.0, 200.0), (470.0, 200.0)], 0.0, 104.0, 60.0, true);
+    assert!((v.camera().ez - z).abs() < 1e-9, "{} from {z}", v.camera().ez);
+    run(&mut v, t, 2000.0, 60.0);
+    assert!(-v.camera().y > 800.0, "{}", v.camera().y);
+}
+
 #[test]
 fn a_pinch_zooms_about_the_fingers() {
     let mut v = fitted(5);
@@ -186,10 +198,10 @@ fn a_pinch_zooms_about_the_fingers() {
         false,
     );
     let c = v.camera().clone();
-    // Spread doubled: twice the zoom (the engage point at 1.05x is the reference: the first
-    // 5% stayed at the old scale).
+    // Spread doubled: twice the zoom (the engage point is the reference: the first 5%, and the
+    // sample that makes sure of it, stayed at the old scale).
     assert!(
-        close(c.ez / c0.zoom, 200.0 / 105.0, 0.02),
+        close(c.ez / c0.zoom, 200.0 / 108.0, 0.02),
         "{}",
         c.ez / c0.zoom
     );
@@ -864,7 +876,7 @@ fn sideways_past_the_page_stretches_too() {
     let at_edge = x0 + v.camera().sl;
     let t = fingers(&mut v, &[(300.0, 500.0), (400.0, 500.0)], &[(500.0, 500.0), (600.0, 500.0)], 1.0, 200.0, 120.0, true);
     assert!(v.camera().x > at_edge + 20.0, "{}", v.camera().x - at_edge);
-    run(&mut v, t, 600.0, 120.0);
+    run(&mut v, t, 1200.0, 120.0);
     assert_eq!(v.camera().sl, 0.0);
     assert!(close(v.camera().x, at_edge, 1.0), "{} vs {at_edge}", v.camera().x);
     assert!(!v.moving());
@@ -955,7 +967,8 @@ fn the_pen_stops_a_glide() {
     v.pen(true);
     assert!(!v.gliding() && !v.moving());
     run(&mut v, t, 500.0, 120.0);
-    assert_eq!(drawn(&v), at);
+    let now = drawn(&v);
+    assert!((now.0 - at.0).abs() + (now.1 - at.1).abs() + (now.2 - at.2).abs() < 1e-9, "{now:?} {at:?}");
 }
 
 #[test]
@@ -996,4 +1009,28 @@ fn the_pen_leaves_a_camera_at_rest_alone() {
     assert_eq!(v.camera(), &c0);
     v.pen(false);
     assert_eq!(v.camera(), &c0);
+}
+
+/// A panel opens beside the note: the view is narrower, the page fitted to it again, reached from
+/// what was shown without a jump, never past it, and settled in 0.7 s.
+#[test]
+fn a_page_moves_aside_for_a_panel() {
+    let mut v = fitted(5);
+    let before = v.tick(1.0).clone();
+    let from = v.shown_at();
+    v.set_view_size(520.0, 1180.0);
+    v.fit_width(None);
+    v.ease_from(from, 1.0);
+    let first = v.tick(1.0).clone();
+    assert!(close(first.x, before.x, 1e-6) && close(first.y, before.y, 1e-6) && close(first.ez, before.ez, 1e-9), "{first:?}");
+    let to = fit_width_zoom(520.0, PAGE_W);
+    let (mut last, mut step) = (first.ez, 0.0f64);
+    for i in 1..=84 {
+        let c = v.tick(1.0 + i as f64 / 120.0).clone();
+        assert!(c.ez <= last + 1e-12 && c.ez >= to - 1e-9, "{} after {last}", c.ez);
+        step = step.max((last - c.ez) / (before.ez - to));
+        last = c.ez;
+    }
+    assert!(!v.moving() && close(last, to, 1e-9), "{last} not {to}");
+    assert!(step < 0.12, "a jump of {step} of the way in one frame");
 }

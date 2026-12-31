@@ -33,6 +33,18 @@ export function safeInsets(): { top: number; right: number; bottom: number; left
 
 /** Moves (and if need be shrinks) the element so that it is entirely on the screen. */
 export function fitOnScreen(el: HTMLElement): void {
+  // Measured as it will rest: past its own opening (popMotion.ts), and in the tool dock where the dock
+  // still gliding to its place comes to rest.
+  const opening = (el.getAnimations?.() ?? []).map((a) => ({ a, at: a.currentTime }));
+  for (const { a } of opening) a.currentTime = 1e5;
+  const dock = el.closest<HTMLElement>('[data-rest]'), now = dock?.style.transform ?? '';
+  if (dock) dock.style.transform = dock.dataset.rest!;
+  fit(el);
+  if (dock) dock.style.transform = now;
+  for (const { a, at } of opening) a.currentTime = at;
+}
+
+function fit(el: HTMLElement): void {
   el.style.translate = '';
   el.style.maxWidth = '';
   el.style.maxHeight = '';

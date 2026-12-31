@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   AlignCenter, AlignLeft, AlignRight, Bold, CheckSquare, ChevronDown, IndentDecrease, IndentIncrease, Italic, List, ListOrdered,
@@ -6,10 +6,15 @@ import {
 } from 'lucide-react';
 import { COLOUR_SPHERE, Spectrum } from './ColorPicker';
 import type { ListKind, TextBlock } from '../types';
+import { GlassSlider } from './GlassSlider';
 import { OnScreen } from './onScreen';
 import { TEXT_FONTS, fontStack, nextTextSize } from '../editor/textStyle';
 import { activeTextEditor } from '../editor/textEditing';
+import { useKeyboard } from '../services/keyboard';
 import { useBack } from '../services/backStack';
+import { syncGlass, useGlass } from '../services/nativeGlass';
+import { useElastic } from './elastic';
+import { useScrollStrip } from './scrollStrip';
 
 /** Ink colours offered for text (the pen's palette). */
 const TEXT_COLORS = ['#111827', '#6B7280', '#1A73E8', '#D93025', '#188038', '#E37400', '#9B51E0', '#FFFFFF'];
@@ -22,23 +27,25 @@ const MAX_RADIUS = 40;
 /**
  * Formatting of the text box being edited: size, bold / italic / underline / strikethrough,
  * alignment, typeface, lists (acting on the paragraphs selected in the editor), colour, and the
- * box (its colour and the rounding of its corners). It floats at the top of the writing area (the
- * on-screen keyboard covers the bottom of the screen). Every control acts on pointerdown with
- * preventDefault, so the text being typed keeps the keyboard focus: a focus change would end the
+ * box (its colour and the rounding of its corners). A bar of glass standing on the on-screen
+ * keyboard, or by the box (Editor `AnchoredTextFormatBar`). The bar takes no focus (pointerdown and
+ * mousedown prevented), so the text being typed keeps the keyboard: a focus change would end the
  * editing (the box saves on blur). Menus open over the page (the bar scrolls sideways and would
  * cut them off); colours and the corner rounding are picked with the pointer only (an input box
  * would take the focus).
  */
 
-/** A menu under `anchor`, over the page, kept on the screen. */
+/** A menu by `anchor`, on the side with more room (above a bar standing on the keyboard). */
 const Floating: React.FC<{ anchor: DOMRect; width: number; children: React.ReactNode }> = ({ anchor, width, children }) => {
   const left = Math.max(8, Math.min(window.innerWidth - width - 8, anchor.left));
+  const below = window.innerHeight - useKeyboard() - anchor.bottom - 16, above = anchor.top - 16;
+  const side: React.CSSProperties = below >= above ? { top: anchor.bottom + 8, maxHeight: below } : { bottom: window.innerHeight - anchor.top + 8, maxHeight: above };
   return createPortal(
     <OnScreen
       data-no-pan
       data-text-format
-      className="fixed z-[200] glass-panel text-gray-900 dark:text-gray-100 rounded-[20px] p-2 max-h-[calc(100dvh-16px)] overflow-y-auto no-scrollbar pop-enter"
-      style={{ left, top: Math.min(anchor.bottom + 6, window.innerHeight - 60), width }}
+      className="fixed z-[200] glass-panel text-gray-900 dark:text-gray-100 rounded-[22px] p-2 overflow-y-auto no-scrollbar pop-enter"
+      style={{ left, width, ...side }}
       onPointerDown={(e) => {
         e.preventDefault();
         e.stopPropagation();
@@ -51,54 +58,30 @@ const Floating: React.FC<{ anchor: DOMRect; width: number; children: React.React
   );
 };
 
-/** A slider set by dragging (no focus taken). */
-const DragSlider: React.FC<{ value: number; max: number; onChange: (v: number) => void }> = ({ value, max, onChange }) => {
-  const ref = useRef<HTMLDivElement>(null);
-  const set = (e: React.PointerEvent) => {
-    const r = ref.current!.getBoundingClientRect();
-    onChange(Math.round(Math.max(0, Math.min(1, (e.clientX - r.left) / r.width)) * max));
-  };
-  return (
-    <div
-      ref={ref}
-      className="relative h-8 mx-1 cursor-pointer touch-none"
-      onPointerDown={(e) => {
-        e.preventDefault();
-        e.stopPropagation();
-        (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
-        set(e);
-      }}
-      onPointerMove={(e) => {
-        if ((e.currentTarget as HTMLElement).hasPointerCapture(e.pointerId)) set(e);
-      }}
-    >
-      <div className="absolute left-0 right-0 top-1/2 -translate-y-1/2 h-1.5 rounded-full bg-[rgba(120,120,128,0.24)] dark:bg-[rgba(120,120,128,0.4)]" />
-      <div className="absolute left-0 top-1/2 -translate-y-1/2 h-1.5 rounded-full bg-blue-500" style={{ width: `${(value / max) * 100}%` }} />
-      <div className="absolute top-1/2 -translate-y-1/2 -translate-x-1/2 w-5 h-5 rounded-full bg-white shadow" style={{ left: `${(value / max) * 100}%` }} />
-    </div>
-  );
-};
-
-export const TextFormatBar: React.FC<{ block: TextBlock; onChange: (patch: Partial<TextBlock>) => void }> = ({ block, onChange }) => {
-  const act = (fn: () => void) => ({
-    onPointerDown: (e: React.PointerEvent) => {
-      e.preventDefault();
-      e.stopPropagation();
-      fn();
-    },
-    // Keyboard (hardware keyboard, accessibility): the click still works.
-    onClick: (e: React.MouseEvent) => {
-      if (e.detail === 0) fn();
-    },
+/** `at`: the screen x its middle goes to (kept on the screen); null: the middle of the screen. */
+export const TextFormatBar: React.FC<{ block: TextBlock; onChange: (patch: Partial<TextBlock>) => void; at: number | null }> = ({ block, onChange, at }) => {
+  const bar = useRef<HTMLDivElement>(null);
+  useGlass(bar);
+  useElastic(bar);
+  const strip = useScrollStrip(false, '');
+  const [left, setLeft] = useState<number | null>(null);
+  useLayoutEffect(() => {
+    const el = bar.current;
+    if (!el) return;
+    const room = el.parentElement!.clientWidth - 16;
+    setLeft(Math.max(0, Math.min(room - el.offsetWidth, (at ?? window.innerWidth / 2) - 8 - el.offsetWidth / 2)));
+    syncGlass();
   });
+
+  // On the tap, not the press: a finger sliding the bar along sets nothing on its way. The bar's
+  // own handlers keep the focus in the text.
+  const act = (fn: () => void) => ({ onClick: fn });
   const toggle = (on: boolean | undefined) =>
-    `w-9 h-9 flex-shrink-0 flex items-center justify-center rounded-full transition active:scale-90 ${on ? 'glass-chosen' : 'hover:bg-black/5 dark:hover:bg-white/10'}`;
+    `w-11 h-11 [&>svg]:w-5 [&>svg]:h-5 flex-shrink-0 flex items-center justify-center rounded-full glass-press ${on ? 'glass-chosen' : 'hover:bg-black/5 dark:hover:bg-white/10'}`;
   const family = block.fontFamily ?? 'sans';
   const [open, setOpen] = useState<{ what: 'font' | 'colour' | 'box'; at: DOMRect } | null>(null);
   useBack(!!open, () => setOpen(null));
-  const toggleMenu = (what: 'font' | 'colour' | 'box') => (e: React.PointerEvent) => {
-    e.preventDefault();
-    e.stopPropagation();
+  const toggleMenu = (what: 'font' | 'colour' | 'box') => (e: React.MouseEvent) => {
     const at = (e.currentTarget as HTMLElement).getBoundingClientRect();
     setOpen((o) => (o?.what === what ? null : { what, at }));
   };
@@ -134,7 +117,11 @@ export const TextFormatBar: React.FC<{ block: TextBlock; onChange: (patch: Parti
   const groups = [...new Set(TEXT_FONTS.map((f) => f.group))];
   return (
     <div
-      className="flex items-center gap-1 glass-pill rounded-full px-2 h-12 overflow-x-auto no-scrollbar max-w-[94vw] text-[15px] font-medium pop-enter text-gray-900 dark:text-gray-100"
+      ref={bar}
+      data-glass
+      data-viewport-hole
+      className="glass-pill pointer-events-auto rounded-full h-[52px] px-1 max-w-full min-w-0 text-[15px] font-medium text-gray-700 dark:text-gray-200"
+      style={{ marginLeft: left ?? 0, visibility: left === null ? 'hidden' : undefined }}
       data-no-pan
       data-text-format
       onPointerDown={(e) => {
@@ -143,6 +130,7 @@ export const TextFormatBar: React.FC<{ block: TextBlock; onChange: (patch: Parti
       }}
       onMouseDown={(e) => e.preventDefault()}
     >
+      <div ref={strip.ref} onScroll={strip.onScroll} style={strip.style} className="h-full flex items-center gap-0.5 rounded-full overflow-x-auto overscroll-contain no-scrollbar">
       <button {...act(() => onChange({ fontSize: nextTextSize(block.fontSize, -1) }))} className={toggle(false)} title="Smaller text">
         <Minus className="w-4 h-4" />
       </button>
@@ -176,8 +164,8 @@ export const TextFormatBar: React.FC<{ block: TextBlock; onChange: (patch: Parti
       ))}
       {sep}
       <button
-        onPointerDown={toggleMenu('font')}
-        className={`px-2.5 h-9 flex-shrink-0 rounded-full flex items-center gap-1.5 transition active:scale-95 whitespace-nowrap ${open?.what === 'font' ? 'bg-black/10 dark:bg-white/15' : 'hover:bg-black/5 dark:hover:bg-white/10'}`}
+        onClick={toggleMenu('font')}
+        className={`px-3 h-11 flex-shrink-0 rounded-full flex items-center gap-1.5 transition active:scale-95 whitespace-nowrap ${open?.what === 'font' ? 'bg-black/10 dark:bg-white/15' : 'hover:bg-black/5 dark:hover:bg-white/10'}`}
         style={{ fontFamily: fontStack(current.id) }}
         title="Typeface"
       >
@@ -222,14 +210,14 @@ export const TextFormatBar: React.FC<{ block: TextBlock; onChange: (patch: Parti
         <button
           key={c}
           {...act(() => onChange({ color: c }))}
-          className={`w-7 h-7 flex-shrink-0 rounded-full transition active:scale-90 ${block.color.toLowerCase() === c.toLowerCase() ? 'ring-2 ring-blue-500 border-2 border-white dark:border-ui-panel' : 'ring-1 ring-black/15 dark:ring-white/30'}`}
+          className={`w-8 h-8 mx-1 flex-shrink-0 rounded-full transition active:scale-90 ${block.color.toLowerCase() === c.toLowerCase() ? 'ring-2 ring-blue-500 border-2 border-white dark:border-ui-panel' : 'ring-1 ring-black/15 dark:ring-white/30'}`}
           style={{ backgroundColor: c }}
           title="Text colour"
         />
       ))}
       <button
-        onPointerDown={toggleMenu('colour')}
-        className={`w-7 h-7 flex-shrink-0 rounded-full flex items-center justify-center transition active:scale-90 ${open?.what === 'colour' ? 'ring-2 ring-blue-500' : ''}`}
+        onClick={toggleMenu('colour')}
+        className={`w-8 h-8 mx-1 flex-shrink-0 rounded-full flex items-center justify-center transition active:scale-90 ${open?.what === 'colour' ? 'ring-2 ring-blue-500' : ''}`}
         style={COLOUR_SPHERE}
         title="Any colour"
       >
@@ -244,8 +232,8 @@ export const TextFormatBar: React.FC<{ block: TextBlock; onChange: (patch: Parti
       )}
       {sep}
       <button
-        onPointerDown={toggleMenu('box')}
-        className={`px-2.5 h-9 flex-shrink-0 rounded-full flex items-center gap-1.5 transition active:scale-95 ${open?.what === 'box' ? 'bg-black/10 dark:bg-white/15' : 'hover:bg-black/5 dark:hover:bg-white/10'}`}
+        onClick={toggleMenu('box')}
+        className={`px-3 h-11 flex-shrink-0 rounded-full flex items-center gap-1.5 transition active:scale-95 ${open?.what === 'box' ? 'bg-black/10 dark:bg-white/15' : 'hover:bg-black/5 dark:hover:bg-white/10'}`}
         title="Box colour and corners"
       >
         <Square className="w-4 h-4" style={{ fill: block.background ?? 'none', borderRadius: 3 }} />
@@ -275,9 +263,10 @@ export const TextFormatBar: React.FC<{ block: TextBlock; onChange: (patch: Parti
             <span>Corner rounding</span>
             <span className="tabular-nums font-normal">{Math.round(block.radius ?? 0)} px</span>
           </div>
-          <DragSlider value={Math.min(MAX_RADIUS, block.radius ?? 0)} max={MAX_RADIUS} onChange={(v) => onChange({ radius: v || undefined })} />
+          <GlassSlider label="Corner rounding" takesFocus={false} value={Math.min(MAX_RADIUS, block.radius ?? 0)} min={0} max={MAX_RADIUS} onChange={(v) => onChange({ radius: v || undefined })} />
         </Floating>
       )}
+      </div>
     </div>
   );
 };

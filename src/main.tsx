@@ -4,9 +4,11 @@ import { App } from './App';
 import './index.css';
 import { loadSettings } from './settings';
 import { applyTheme } from './theme';
+import { startPopMotion } from './components/popMotion';
 
 // Before the first render, so the app never flashes the wrong theme.
 applyTheme(loadSettings().theme);
+startPopMotion();
 
 ReactDOM.createRoot(document.getElementById('root')!).render(
   <React.StrictMode>

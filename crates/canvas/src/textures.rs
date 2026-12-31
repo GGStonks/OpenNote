@@ -12,9 +12,10 @@
 //! decoded again from its file. No texture is larger than the device makes or than half the budget.
 
 use crate::frame::{drawable_tf, Frame};
-use crate::picture::{band, Decoded, Library, Size};
+use crate::picture::{band, Decoded, Kind, Library, Size, Source};
 use crate::scene::{Op, Transform};
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 struct Tex {
     _tex: wgpu::Texture,
@@ -40,11 +41,14 @@ pub struct Pictures {
     max_px: u64,
     frame: u64,
     uploads: u64,
-    wants_scratch: HashMap<u64, (std::sync::Arc<crate::picture::Source>, f32, f32)>,
+    /// What the frame's pictures need: the file's size at their boxes, and whether all lie off the screen.
+    wants_scratch: HashMap<u64, (Arc<Source>, f32, f32, bool)>,
     pending_ids_scratch: HashSet<u64>,
 }
 
 const MIB: u64 = 1 << 20;
+/// A picture Rust draws at more px than this comes first as a draft.
+const DRAFT_FROM_PX: u64 = 1_000_000;
 
 impl Pictures {
     pub(crate) fn new(
@@ -225,9 +229,12 @@ impl Pictures {
                 else {
                     continue;
                 };
-                if !on_screen(bx, &page.tf, size) {
-                    continue;
-                }
+                // On the screen, or within a screen's height of it: asked for before it shows.
+                let ahead = match away(bx, &page.tf, size) {
+                    d if d <= 0.0 => false,
+                    d if d <= size.1 as f32 => true,
+                    _ => continue,
+                };
                 let Some(src) = self.lib.source(*key) else {
                     continue;
                 };
@@ -236,9 +243,10 @@ impl Pictures {
                 // Device px the whole file would take at this box's scale.
                 let nw = quad[2] * px / (uv[2] - uv[0]).abs().max(1e-3);
                 let nh = quad[3] * px / (uv[3] - uv[1]).abs().max(1e-3);
-                let e = wants.entry(src.id).or_insert((src, 0.0, 0.0));
+                let e = wants.entry(src.id).or_insert((src, 0.0, 0.0, ahead));
                 e.1 = e.1.max(nw);
                 e.2 = e.2.max(nh);
+                e.3 &= ahead;
             }
         }
         let mut pending_ids = std::mem::take(&mut self.pending_ids_scratch);
@@ -246,22 +254,35 @@ impl Pictures {
         for d in &self.pending {
             pending_ids.insert(d.id);
         }
-        for (id, (src, nw, nh)) in wants.drain() {
+        // What to ask for, by urgency: a blank on the screen, one drawn there too small (soft) or
+        // far too large, then the same just off it, while there is room for them.
+        let mut asks: [Vec<(Arc<Source>, Size)>; 4] = Default::default();
+        let mut room = self.budget.saturating_sub(self.bytes);
+        for (id, (src, nw, nh, ahead)) in wants.drain() {
             let want = band(&src, nw, nh, self.max_side, self.max_px);
-            match self.map.get_mut(&id) {
+            let ask = match self.map.get_mut(&id) {
                 Some(t) => {
-                    t.last = self.frame;
+                    // One off the screen may go, after those not near it.
+                    t.last = if ahead { self.frame - 1 } else { self.frame };
                     let small = t.size.w < want.w || t.size.h < want.h;
                     let large = t.size.w > want.w * 2 + 1 && t.size.h > want.h * 2 + 1;
-                    if small || large {
-                        self.lib.request(&src, want);
-                    }
+                    (small || large).then_some((1, want))
                 }
                 // Decoded, its upload left for the next frame: not decoded again meanwhile.
-                None if pending_ids.contains(&id) => {}
-                None => self.lib.request(&src, want),
+                None if pending_ids.contains(&id) => None,
+                None => Some((0, draft(&src, want))),
+            };
+            let Some((rank, want)) = ask else { continue };
+            if ahead {
+                let bytes = u64::from(want.w) * u64::from(want.h) * 16 / 3;
+                if bytes > room {
+                    continue;
+                }
+                room -= bytes;
             }
+            asks[rank + 2 * usize::from(ahead)].push((src, want));
         }
+        self.lib.request(&asks.concat());
         self.pending_ids_scratch = pending_ids;
         self.wants_scratch = wants;
         // Least recently drawn first, never one drawn in this frame.
@@ -291,8 +312,21 @@ impl Pictures {
     }
 }
 
-/// Whether a page box through `tf` touches a `size` target.
-fn on_screen(b: &crate::scene::PageBox, tf: &Transform, size: (u32, u32)) -> bool {
+/// The first size a large drawn picture (a PDF page) is made at: a third of the one wanted, there
+/// in a fraction of the time, soft until the whole one is.
+fn draft(src: &Source, want: Size) -> Size {
+    if src.kind != Kind::Drawn || u64::from(want.w) * u64::from(want.h) < DRAFT_FROM_PX {
+        return want;
+    }
+    Size {
+        w: want.w.div_ceil(3),
+        h: want.h.div_ceil(3),
+    }
+}
+
+/// How far a page box through `tf` lies from a `size` target (device px, the farther axis): 0 when
+/// it touches it.
+fn away(b: &crate::scene::PageBox, tf: &Transform, size: (u32, u32)) -> f32 {
     let c = [
         tf.apply(b.x0, b.y0),
         tf.apply(b.x1, b.y0),
@@ -305,5 +339,6 @@ fn on_screen(b: &crate::scene::PageBox, tf: &Transform, size: (u32, u32)) -> boo
     let (y0, y1) = c.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |a, p| {
         (a.0.min(p.1), a.1.max(p.1))
     });
-    x1 >= 0.0 && y1 >= 0.0 && x0 <= size.0 as f32 && y0 <= size.1 as f32
+    let out = |lo: f32, hi: f32, end: f32| (-hi).max(lo - end).max(0.0);
+    out(x0, x1, size.0 as f32).max(out(y0, y1, size.1 as f32))
 }

@@ -73,7 +73,11 @@ export async function pdfPrintReady(): Promise<void> {
 }
 
 /** Pages (file|page) Rust failed to draw: pdf.js draws them. */
-const notByRust = new Set<string>();
+export const notByRust = new Set<string>();
+
+const shownDpr = () => Math.min(window.devicePixelRatio || 1, 3);
+/** Device px per sheet px a whole page is drawn at: the zoom fitting the width. */
+export const pdfBaseRatio = (W: number, H: number, baseZoom: number) => Math.min(Math.max(0.25, baseZoom) * shownDpr(), Math.sqrt(BASE_PIXELS / (W * H)));
 
 interface Props {
   pdf: PdfPageRef;
@@ -102,7 +106,7 @@ export const PdfBackground = React.memo(function PdfBackground({ pdf, width: W, 
   const [printUrl, setPrintUrl] = useState<string | null>(null);
   const key = `${pdf.file}|${pdf.page}|${Math.round(W)}x${Math.round(H)}`;
   const slot = useRef(`${key}|${Math.random().toString(36).slice(2)}`).current;
-  const dpr = Math.min(window.devicePixelRatio || 1, 3);
+  const dpr = shownDpr();
   const nativeRef = useRef(native);
   nativeRef.current = native;
   const isNative = !!native && !printMode;
@@ -178,7 +182,7 @@ export const PdfBackground = React.memo(function PdfBackground({ pdf, width: W, 
   }, [scrollRoot, printMode]);
 
   // The whole page.
-  const baseRatio = printMode ? Math.min(PRINT_RATIO, Math.sqrt(BASE_PIXELS / (W * H))) : Math.min(Math.max(0.25, baseZoom) * dpr, Math.sqrt(BASE_PIXELS / (W * H)));
+  const baseRatio = printMode ? Math.min(PRINT_RATIO, Math.sqrt(BASE_PIXELS / (W * H))) : pdfBaseRatio(W, H, baseZoom);
   // Print layout: the whole page as a JPEG picture, its canvas given back at once.
   useLayoutEffect(() => {
     if (!printMode || printBare) return;

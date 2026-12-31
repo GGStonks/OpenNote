@@ -103,6 +103,8 @@ struct State {
     /// A file's content hash to its id (identical files kept once).
     by_hash: HashMap<u64, u64>,
     queue: VecDeque<(u64, Size)>,
+    /// What the worker decodes now.
+    decoding: Option<(u64, Size)>,
     /// What is queued or being decoded, by id.
     pending: HashMap<u64, Size>,
     running: bool,
@@ -322,23 +324,24 @@ impl Library {
         }
     }
 
-    /// Asks for `src` at `size`, decoded on the worker. A request for an id already queued
-    /// replaces its size; one already being decoded at that size, or a file that failed, is not
-    /// asked again.
-    pub fn request(&self, src: &Source, size: Size) {
+    /// What the view needs now, the most urgent first, decoded on the worker in that order. What was
+    /// asked for before and is not in `wants` is not begun any more (it left the view); one already
+    /// being decoded at that size, or a file that failed, is not asked again.
+    pub fn request(&self, wants: &[(Arc<Source>, Size)]) {
         let mut st = lock(&self.inner.state);
-        if st.failed.contains_key(&src.id) || st.pending.get(&src.id) == Some(&size) {
+        for (id, _) in std::mem::take(&mut st.queue) {
+            st.pending.remove(&id);
+        }
+        for (src, size) in wants {
+            if st.failed.contains_key(&src.id) || st.pending.get(&src.id) == Some(size) || st.decoding == Some((src.id, *size)) {
+                continue;
+            }
+            st.queue.push_back((src.id, *size));
+            st.pending.insert(src.id, *size);
+        }
+        if st.queue.is_empty() {
             return;
         }
-        if let Some(q) = st.queue.iter_mut().find(|(id, _)| *id == src.id) {
-            q.1 = size;
-        } else if src.kind == Kind::Drawn {
-            // Prioritize fast drawn overlays (text boxes / formulas / PDF bands) ahead of large rasters.
-            st.queue.push_front((src.id, size));
-        } else {
-            st.queue.push_back((src.id, size));
-        }
-        st.pending.insert(src.id, size);
         if st.worker_alive {
             st.running = true;
             self.inner.work_ready.notify_one();
@@ -352,9 +355,10 @@ impl Library {
             if let Err(e) = spawned {
                 st.running = false;
                 st.worker_alive = false;
-                st.queue.clear();
                 st.pending.clear();
-                st.failed.insert(src.id, format!("no decode thread: {e}"));
+                for (id, _) in std::mem::take(&mut st.queue) {
+                    st.failed.insert(id, format!("no decode thread: {e}"));
+                }
             }
         }
     }
@@ -364,7 +368,7 @@ impl Library {
         loop {
             let job = {
                 let mut st = lock(&self.inner.state);
-                let (st, popped) = match st.queue.pop_front() {
+                let (mut st, popped) = match st.queue.pop_front() {
                     Some(item) => (st, Some(item)),
                     None => {
                         st.running = false;
@@ -384,12 +388,11 @@ impl Library {
                     }
                 };
                 match popped {
-                    Some((id, size)) => st
-                        .sources
-                        .values()
-                        .find(|s| s.id == id)
-                        .cloned()
-                        .map(|s| (s, size)),
+                    Some((id, size)) => {
+                        let src = st.sources.values().find(|s| s.id == id).cloned();
+                        st.decoding = src.is_some().then_some((id, size));
+                        src.map(|s| (s, size))
+                    }
                     None => continue,
                 }
             };
@@ -405,6 +408,7 @@ impl Library {
             let mut st = lock(&self.inner.state);
             st.decodes += 1;
             st.decode_ms += t0.elapsed().as_secs_f64() * 1000.0;
+            st.decoding = None;
             if st.pending.get(&src.id) == Some(&size) {
                 st.pending.remove(&src.id);
             }
