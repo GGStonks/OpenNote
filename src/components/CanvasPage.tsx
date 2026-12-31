@@ -28,7 +28,7 @@ import { prewarmTools } from '../editor/prewarm';
 import { ShapeHandle, SnapAdjust, adjustSnappedShape, closesAt, dragHandle, handlesOnly, shapeHandles } from '../editor/shapeEdit';
 import { XY } from '../ink/spline';
 import { haptic } from '../platform';
-import { cameraFeed, canvasFellBack, canvasHealth, deskRgba, documentErase, documentEraseCheck, documentDraw, documentDrawCheck, documentHandle, documentInStep, documentNative, documentPen, documentSnap, documentSelect, documentSnapCheck, documentTransform, documentTransformCheck, documentStart, documentStop, fallBackFromNativeCanvas, forgetImage, imageKey, mirrorLaser, rustCanvasImageStatus, rustGetCanvasStats, rustHas, rustSetCanvasFrame, rustSetCanvasOverlay, rustSetCanvasScene, rustSetCanvasSelection } from '../services/rustCore';
+import { cameraFeed, canvasFellBack, canvasHealth, rustDrawsText, textTrusted, textWasChecked, deskRgba, documentErase, documentEraseCheck, documentDraw, documentDrawCheck, documentHandle, documentInStep, documentNative, documentPen, documentSnap, documentSelect, documentSnapCheck, documentTransform, documentTransformCheck, documentStart, documentStop, fallBackFromNativeCanvas, forgetImage, imageKey, mirrorLaser, rustCanvasImageStatus, rustGetCanvasStats, rustHas, rustSetCanvasFrame, rustSetCanvasOverlay, rustSetCanvasScene, rustSetCanvasSelection } from '../services/rustCore';
 import { useCanvasPageStream, useSheetWindow } from '../services/canvasPages';
 import { GestureBus } from '../editor/gestures';
 import {
@@ -44,7 +44,7 @@ import { useDragInk, usePinchInk } from '../editor/usePinchInk';
 import { frameRate } from '../services/frameRate';
 import { PdfBackground, PdfPicture } from './PdfBackground';
 import { usePdfBases } from './pdfBases';
-import { BlockLayer, BlockPicture, blockBox, blockScale, drawBlock, pictureInk, rustBlock } from '../services/blockPictures';
+import { BlockLayer, BlockPicture, blockBox, blockScale, checkBlock, drawBlock, pictureInk, rustBlock } from '../services/blockPictures';
 
 const NO_IDS: ReadonlySet<string> = new Set();
 /** Lasso selections computed by both Rust and the page, any difference logged (`doc-check`). */
@@ -59,6 +59,8 @@ const DOC_CHECK = (() => {
 const TEXT_REACH = 3;
 
 const NO_BLOCKS: ReadonlySet<ImageBlock> = new Set();
+/** Text boxes Rust draws given to the canvas at once, the nearest first (each a line in its scene). */
+const TEXT_PICTURES = 1200;
 
 export interface ToolSettings {
   tool: ToolType;
@@ -1639,8 +1641,8 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
    * while it shows that block as it is (same block, same ink colour).
    */
   const [blockPics, setBlockPics] = useState<ReadonlyMap<string, BlockPicture>>(() => new Map());
-  const blockPicsRef = useRef(blockPics);
-  blockPicsRef.current = blockPics;
+  /** The same as drawn so far: the state follows it a few times a second (drawBlocks). */
+  const blockPicsRef = useRef(new Map<string, BlockPicture>());
   /** Each picture's stand-in in the scene, one object per picture (the canvas's ready set is by object). */
   const blockImages = useRef(new WeakMap<BlockPicture, ImageBlock>());
   const blockInk = (l: BlockLayer) =>
@@ -1764,71 +1766,111 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
     return ids;
   }, [nativeLayers, failedImages]);
 
-  // The blocks near the view drawn for the canvas, again when one changes or the view rests at
-  // another zoom (a tenth off); those far from it let go. A slice at a time, after the view rests.
+  // The blocks drawn for the canvas, again when one changes or the view rests at another zoom (a
+  // tenth off), the nearest to the view first. Text boxes Rust draws (no bitmap, the canvas makes
+  // each as it comes near) wherever they are in the note, the others some screens ahead; those far
+  // from the view let go. One list, worked through whatever the view does: until 3.2.7 each page that
+  // came by while the note moved put the drawing off again, so text showed only once it rested.
+  const blockWork = useRef<{ todo: BlockLayer[]; near: number; want: number; page: NotePage; busy: boolean; alive: boolean }>({ todo: [], near: 0, want: 1, page, busy: false, alive: true }).current;
+  const lastZoom = useRef(zoom);
+  const [textTrust, setTextTrust] = useState(textTrusted);
+  useEffect(() => {
+    blockWork.alive = true;
+    return () => {
+      blockWork.alive = false;
+    };
+  }, [blockWork]);
+  /** A text box's height as the page laid it out (its element, unturned and unscaled). */
+  const shownHeight = (l: BlockLayer) =>
+    l.kind === 'text' ? (containerRef.current?.querySelector<HTMLElement>(`[data-text-id="${CSS.escape(l.block.id)}"]`)?.offsetHeight ?? undefined) : undefined;
+  const drawBlocks = async () => {
+    if (blockWork.busy) return;
+    blockWork.busy = true;
+    const t0 = performance.now();
+    let flushed = t0, drawn = 0, slowest = 0, changed = false;
+    const of = blockWork.todo.length;
+    const flush = () => {
+      if (changed) setBlockPics(new Map(blockPicsRef.current));
+      changed = false;
+      flushed = performance.now();
+    };
+    for (let l = blockWork.todo.shift(); l && blockWork.alive; l = blockWork.todo.shift()) {
+      const t1 = performance.now(), { page: on, want } = blockWork, height = shownHeight(l), inkNow = picInk(l);
+      const have = blockPicsRef.current.get(l.block.id);
+      if (l.kind === 'text' && have?.anyZoom && have.src === l.block && have.ink === inkNow) {
+        // Drawn while it was far from the view: checked now that the page has its element.
+        await checkBlock(l, on);
+        if (rustDrawsText(l.block)) continue;
+      }
+      // A text box Rust draws itself where it can (sharp at every zoom), else the web view's bitmap.
+      const pic = (l.kind === 'text' ? await rustBlock(l, blockInk(l), on, height) : null) ?? (await drawBlock(l, blockInk(l), want, height, darkTikz(l)));
+      slowest = Math.max(slowest, performance.now() - t1);
+      drawn++;
+      if (!pic) crashLog.event('block-picture-failed', { kind: l.kind, tikz: l.kind === 'latex' && !!l.block.isTikz, box: blockBox(l).map(Math.round) });
+      else {
+        const pics = blockPicsRef.current, old = pics.get(l.block.id);
+        if (old?.prev) forgetImage(old.prev.dataUrl);
+        // The same block at another zoom: the old picture shows until the new one is decoded.
+        if (old && old.src === pic.src && old.ink === pic.ink && inkNow === pic.ink) {
+          old.prev = undefined;
+          pic.prev = old;
+        } else if (old) forgetImage(old.dataUrl);
+        pics.set(l.block.id, pic);
+        changed = true;
+      }
+      // Those near the view at once, the rest a few times a second.
+      if (performance.now() - flushed > 150 || !blockWork.todo.length || (blockWork.near > 0 && --blockWork.near === 0)) flush();
+    }
+    blockWork.busy = false;
+    if (!blockWork.alive) return;
+    flush();
+    // The checks told whom to trust with the boxes further off: they are asked for now.
+    setTextTrust(textTrusted());
+    // What drawing the blocks costs the page on the device (each one on its main thread).
+    if (drawn) crashLog.event('block-pictures', { drawn, of, ms: Math.round(performance.now() - t0), slowestMs: Math.round(slowest), zoom: Math.round(zoom * 100) / 100 });
+  };
+  const drawBlocksRef = useRef(drawBlocks);
+  drawBlocksRef.current = drawBlocks;
   useEffect(() => {
     if (!isNative || printMode) return;
-    const layers = zLayers(page).filter((l): l is BlockLayer => l.kind === 'text' || l.kind === 'latex');
-    const near = layers.filter(blockNear);
     const want = zoom * (window.devicePixelRatio || 1);
-    /** A text box's height as the page laid it out (its element, unturned and unscaled). */
-    const shownHeight = (l: BlockLayer) =>
-      l.kind === 'text' ? (containerRef.current?.querySelector<HTMLElement>(`[data-text-id="${CSS.escape(l.block.id)}"]`)?.offsetHeight ?? undefined) : undefined;
-    const todo = near.filter((l) => {
-      if (!blockDrawable(l)) return false;
-      const p = blockPicsRef.current.get(l.block.id);
+    const ahead = Math.max(1200, winBottom - winTop);
+    /** How far a block lies from the sheets near the view (surface px). */
+    const away = (l: BlockLayer) => {
+      const [y0, y1] = blockSpan(l);
+      return sheetWin ? Math.max(0, winTop - y1, y0 - winBottom) : 0;
+    };
+    const pics = blockPicsRef.current;
+    const layers = zLayers(page).filter((l): l is BlockLayer => l.kind === 'text' || l.kind === 'latex');
+    const at = new Map(layers.map((l) => [l.block.id, away(l)]));
+    // (Rust's pictures of text hold no pixels until the canvas comes near them.)
+    const fast = new Set(layers.filter((l) => l.kind === 'text' && rustDrawsText(l.block)).sort((a, b) => at.get(a.block.id)! - at.get(b.block.id)!).slice(0, TEXT_PICTURES).map((l) => l.block.id));
+    const todo = layers.filter((l) => {
+      if (!blockDrawable(l) || (at.get(l.block.id)! > ahead && !fast.has(l.block.id))) return false;
+      const p = pics.get(l.block.id);
+      if (l.kind === 'text' && p?.anyZoom && !textWasChecked(l.block) && !l.block.rotation && at.get(l.block.id) === 0) return true;
       return !(p && p.src === l.block && p.ink === picInk(l) && (p.anyZoom || Math.abs(Math.log(p.scale / blockScale(l, want, shownHeight(l)))) < 0.1));
     });
-    const keep = new Set(near.map((l) => l.block.id));
-    const gone = [...blockPicsRef.current.keys()].some((id) => !keep.has(id));
-    if (!todo.length && !gone) return;
-    let live = true;
-    const timer = setTimeout(async () => {
-      let next = new Map(blockPicsRef.current);
-      let changed = false;
-      for (const [id, p] of next)
-        if (!keep.has(id)) {
-          forgetImage(p.dataUrl);
-          next.delete(id);
-          changed = true;
-        }
-      let flushed = performance.now();
-      const t0 = performance.now();
-      let drawn = 0, slowest = 0;
-      for (const l of todo) {
-        if (!live) break;
-        const t1 = performance.now();
-        // A text box Rust draws itself where it can (sharp at every zoom), else the web view's bitmap.
-        const pic = (l.kind === 'text' ? await rustBlock(l, blockInk(l), page, shownHeight(l)) : null) ?? (await drawBlock(l, blockInk(l), want, shownHeight(l), darkTikz(l)));
-        slowest = Math.max(slowest, performance.now() - t1);
-        drawn++;
-        if (pic) {
-          const old = next.get(l.block.id);
-          if (old?.prev) forgetImage(old.prev.dataUrl);
-          // The same block at another zoom: the old picture shows until the new one is decoded.
-          if (old && old.src === pic.src && old.ink === pic.ink) {
-            old.prev = undefined;
-            pic.prev = old;
-          } else if (old) forgetImage(old.dataUrl);
-          next.set(l.block.id, pic);
-          changed = true;
-        } else crashLog.event('block-picture-failed', { kind: l.kind, tikz: l.kind === 'latex' && !!l.block.isTikz, box: blockBox(l).map(Math.round) });
-        if (changed && performance.now() - flushed > 150) {
-          setBlockPics(next);
-          next = new Map(next);
-          changed = false;
-          flushed = performance.now();
-        }
+    blockWork.todo = todo.sort((a, b) => at.get(a.block.id)! - at.get(b.block.id)!);
+    blockWork.near = todo.filter((l) => at.get(l.block.id) === 0).length;
+    blockWork.want = want;
+    blockWork.page = page;
+    let gone = false;
+    for (const [id, p] of pics)
+      if (!at.has(id) || (at.get(id)! > 2 * ahead && !fast.has(id))) {
+        if (p.prev) forgetImage(p.prev.dataUrl);
+        forgetImage(p.dataUrl);
+        pics.delete(id);
+        gone = true;
       }
-      if (changed) setBlockPics(next);
-      // What drawing the blocks costs the page on the device (each one on its main thread).
-      if (drawn) crashLog.event('block-pictures', { drawn, of: todo.length, ms: Math.round(performance.now() - t0), slowestMs: Math.round(slowest), zoom: Math.round(zoom * 100) / 100 });
-    }, 150);
-    return () => {
-      live = false;
-      clearTimeout(timer);
-    };
-  }, [isNative, printMode, page, zoom, winTop, winBottom, editingTextId, adaptDark, layout.sheets]); // eslint-disable-line react-hooks/exhaustive-deps
+    if (gone) setBlockPics(new Map(pics));
+    if (!todo.length) return;
+    // A new zoom waits until the view rests at it, as every bitmap is drawn again for it.
+    const zoomed = lastZoom.current !== zoom;
+    lastZoom.current = zoom;
+    const timer = setTimeout(() => void drawBlocksRef.current(), zoomed ? 150 : 0);
+    return () => clearTimeout(timer);
+  }, [isNative, printMode, page, zoom, winTop, winBottom, editingTextId, adaptDark, layout.sheets, textTrust]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // A picture decoded by the canvas: the one it replaced goes (same objects: still ready).
   useEffect(() => {
@@ -1846,8 +1888,15 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
   useEffect(() => {
     if (!onBlocksNative || !isNative || printMode) return;
     const near = zLayers(page).filter((l): l is BlockLayer => (l.kind === 'text' || l.kind === 'latex') && blockNear(l));
-    onBlocksNative(near.every((l) => givenBlocks.has(l.block.id)));
-  }, [onBlocksNative, isNative, printMode, page, givenBlocks, winTop, winBottom]); // eslint-disable-line react-hooks/exhaustive-deps
+    // Those on the screen now must be decoded too: only then does the page's own stop showing.
+    const box = containerRef.current?.getBoundingClientRect();
+    const seen = (l: BlockLayer) => {
+      if (!box) return true;
+      const [y0, y1] = blockSpan(l), k = box.width / layout.width;
+      return box.top + y1 * k > 0 && box.top + y0 * k < window.innerHeight;
+    };
+    onBlocksNative(near.every((l) => nativeBlocks.has(l.block.id) || (givenBlocks.has(l.block.id) && !seen(l))));
+  }, [onBlocksNative, isNative, printMode, page, givenBlocks, nativeBlocks, winTop, winBottom]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Rust's copy of the open note (services/rustCore.ts documentStart): the page as it is when the
   // note opens in the native canvas, then every change the editor makes (useNoteEditor).
@@ -3297,16 +3346,19 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
   function webAfterNative(d: NonNullable<typeof drawing.current>): PointerEvent[] {
     const buf = d.webBuffer;
     d.webBuffer = [];
+    // None of them came: the web's events are the whole stroke. (Looked for the first point's place
+    // among them, a loop closed where it began lost all it had: a lasso that selected nothing.)
+    if (!d.nativeSeen) return buf;
     const last = d.points[d.points.length - 1];
     let near = -1, best = 4;
-    buf.forEach((w, i) => {
+    for (const [i, w] of buf.entries()) {
       const at = toPoint(w, d.start);
       const dist = Math.hypot(at.x - last.x, at.y - last.y);
       if (dist <= best) {
         best = dist;
         near = i;
-      }
-    });
+      } else if (near >= 0 && dist > 4) break; // The line may come back there: the first time counts.
+    }
     if (near >= 0) return buf.slice(near + 1);
     const lastT = last.t ?? 0;
     return buf.filter((w) => eventTime(w) - d.start > lastT);
@@ -3472,7 +3524,8 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
           // Answered by Rust's copy of the page (docs/native-editor.md S2 step 1), the page's own
           // when it cannot; with `opennote_doc_check` both, and any difference logged.
           void documentSelect(pg, loop).then((ids) => {
-            if (pageRef.current !== pg) return;
+            // The page changed while it answered (a formula measured, an edit): what the lasso holds now.
+            if (pageRef.current !== pg) return setSelection(selectInLasso(pageRef.current, loop));
             const own = !ids || DOC_CHECK ? selectInLasso(pg, loop) : null;
             if (DOC_CHECK) {
               const key = (x: { strokeIds: string[]; latexIds: string[]; textIds: string[]; imageIds: string[] } | null) =>

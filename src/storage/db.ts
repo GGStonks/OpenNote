@@ -329,6 +329,10 @@ export interface StoredThumb {
   /** The ink look it was drawn with (thumbCache INK_LOOK); missing = before 2.9.0. */
   look?: number;
   url: string;
+  /** The ink a note was left on (thumbCache `keepView`): the part of the surface it shows (surface
+   * px: corner, size), and when. */
+  part?: [number, number, number, number];
+  left?: number;
 }
 
 export async function getAllThumbs(): Promise<StoredThumb[]> {
@@ -340,6 +344,13 @@ export async function getAllThumbs(): Promise<StoredThumb[]> {
 export async function getThumb(id: string): Promise<StoredThumb | null> {
   const db = await openDb();
   return ((await req(db.transaction(STORE_THUMBS, 'readonly').objectStore(STORE_THUMBS).get(id))) as StoredThumb | undefined) ?? null;
+}
+
+export async function deleteThumbs(ids: string[]): Promise<void> {
+  const db = await openDb();
+  const tx = db.transaction(STORE_THUMBS, 'readwrite');
+  for (const id of ids) tx.objectStore(STORE_THUMBS).delete(id);
+  await txDone(tx);
 }
 
 export async function putThumb(t: StoredThumb): Promise<void> {

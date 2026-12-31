@@ -5080,7 +5080,7 @@ if (ONLY.has('inkplace') && process.argv.includes('--native')) {
 // the ink under a bar shows through it, sharp; the labels read on the paper there; the canvas changes nowhere else; dragged, the glass
 // goes with the bar; light and dark. The pictures are the canvas with the page laid over it, as the
 // screen shows them (`UIVisualEffectView` there was solid black on an iPad: 3.2.2's test build 270).
-if ((ONLY.has('glass') || ONLY.has('notezoom') || ONLY.has('pdfscroll')) && process.argv.includes('--native')) {
+if ((ONLY.has('glass') || ONLY.has('notezoom') || ONLY.has('pdfscroll') || ONLY.has('textscroll')) && process.argv.includes('--native')) {
   const root = join(dirname(fileURLToPath(import.meta.url)), '..');
   buildShell();
   const vp = page.viewportSize(), dpr = Number(arg('dpr', 2));
@@ -5107,7 +5107,7 @@ if ((ONLY.has('glass') || ONLY.has('notezoom') || ONLY.has('pdfscroll')) && proc
   const meta = (reply) => JSON.parse(reply.subarray(4, 4 + reply.readUInt32LE(0)).toString());
   const call = async (method, obj) => meta(await rust(method, framed(obj)));
   // Where the page says fingers are a control's and not the camera's (the last layout it sent).
-  let holes = [], camera = null, noSurface = false;
+  let holes = [], camera = null, noSurface = false, holdCover = false;
   await page.route('**/__rust/*', async (route) => {
     const method = route.request().url().split('/__rust/')[1], body = route.request().postDataBuffer() ?? Buffer.alloc(0);
     if (body.length > 4) { const m = meta(body); if (Array.isArray(m.layout?.holes ?? m.holes)) holes = m.layout?.holes ?? m.holes; }
@@ -5115,6 +5115,7 @@ if ((ONLY.has('glass') || ONLY.has('notezoom') || ONLY.has('pdfscroll')) && proc
     if (method === 'viewportCamera') camera = meta(reply);
     // The app in the background has no surface (and, back again, a moment more).
     if (method === 'canvasStats' && noSurface) reply = framed({ ...meta(reply), attached: false });
+    if (method === 'canvasStats' && holdCover) { const m = meta(reply); reply = framed({ ...m, pages: { ...m.pages, shown: false } }); }
     await route.fulfill({ status: 200, contentType: 'application/octet-stream', body: reply });
   });
   await page.addInitScript(() => {
@@ -5137,6 +5138,25 @@ if ((ONLY.has('glass') || ONLY.has('notezoom') || ONLY.has('pdfscroll')) && proc
   let bad = 0;
   const check = (name, ok, what) => { if (!ok) bad++; console.log(`glass ${name}: ${what}${ok ? '  ok' : '  FAIL'}`); };
   const canvas = async () => { const s = await rust('canvasSnapshot', framed({})); return Buffer.from(s.subarray(4 + s.readUInt32LE(0))); };
+  // The screen as its pixels: the canvas's picture with the page laid over it.
+  const screen = async (px, shot) => {
+    const over = shot ?? (await page.screenshot({ omitBackground: true }));
+    const cpage = await ctx.newPage();
+    const raw = await cpage.evaluate(async ([b64, w, h, png]) => {
+      const arr = Uint8ClampedArray.from(atob(b64), (c) => c.charCodeAt(0));
+      const c = document.createElement('canvas'); c.width = w; c.height = h;
+      const g = c.getContext('2d');
+      g.putImageData(new ImageData(arr, w, h), 0, 0);
+      const im = new Image(); im.src = 'data:image/png;base64,' + png; await im.decode();
+      g.drawImage(im, 0, 0, w, h);
+      const d = g.getImageData(0, 0, w, h).data;
+      let out = '';
+      for (let i = 0; i < d.length; i += 32768) out += String.fromCharCode(...d.subarray(i, i + 32768));
+      return btoa(out);
+    }, [px.toString('base64'), W, H, over.toString('base64')]);
+    await cpage.close();
+    return Buffer.from(raw, 'base64');
+  };
   const picture = async (name, px) => {
     if (!arg('shots')) return;
     const over = await page.screenshot({ omitBackground: true });
@@ -5219,6 +5239,145 @@ if ((ONLY.has('glass') || ONLY.has('notezoom') || ONLY.has('pdfscroll')) && proc
     await browser.close();
     process.exit(bad ? 1 : 0);
   }
+  // --native --only textscroll [--cpu N] [--bitmaps] [--shots <dir>]: a 30-page note of text boxes scrolled
+  // and flung by two fingers: the share of the boxes in view that is on the screen, by the canvas or
+  // by the page, at each snapshot (text came and went while the note moved). Then the lasso: round
+  // text and ink, dragged, let go; what it holds is on the screen at every step. `--bitmaps`: as on a
+  // device whose text Rust is not trusted with yet (rustCore `textTrusted`).
+  if (ONLY.has('textscroll')) {
+    const T = 1700000000000, PAGES = 30, PH = 1056;
+    const doc = {
+      id: 'doc_text', title: 'Text note', createdAt: Date.now(), updatedAt: Date.now() + 5000, paperStyle: 'blank', paperColor: 'white', schemaVersion: 3,
+      // One surface (schema 3): it is given as many letter sheets as its content reaches.
+      pages: [{
+        id: 'pt', pageNumber: 1, imageBlocks: [],
+        latexBlocks: Array.from({ length: PAGES }, (_, n) => ({ id: `lx_${n}`, x: 420, y: n * PH + 700, width: 260, height: 70, latexCode: '\\int_0^1 x^2\\,dx = \\frac{1}{3}', createdAt: T + 9 })),
+        strokes: Array.from({ length: PAGES }, (_, n) => ({ id: `ink_${n}`, tool: 'pen', color: '#c01010', width: 3, opacity: 1, penStyle: 'ballpoint', createdAt: T, points: Array.from({ length: 60 }, (_, i) => ({ x: 420 + i * 5, y: n * PH + 330 + 18 * Math.sin(i / 4), pressure: 0.5, t: i * 8 })) })),
+        textBlocks: Array.from({ length: PAGES * 4 }, (_, i) => { const n = i >> 2, k = i % 4; return { id: `tb_${n}_${k}`, x: 40, y: n * PH + 60 + k * 240, width: 330, height: 220, text: `Page ${n + 1}, box ${k + 1}. Plain text in a box, long enough to wrap onto more than one line of it.`, fontSize: 20, color: '#111827', background: '#808080', createdAt: T + k }; }),
+      }],
+    };
+    await page.evaluate(async (n) => {
+      const db = await new Promise((res, rej) => { const r = indexedDB.open('OpenNote_Database'); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
+      await new Promise((res, rej) => { const tx = db.transaction('notes', 'readwrite'); tx.objectStore('notes').put(n); tx.oncomplete = res; tx.onerror = () => rej(tx.error); });
+    }, doc);
+    await page.evaluate((v) => localStorage.setItem('opennote_rust_text', v), process.argv.includes('--bitmaps') ? '0' : process.argv.includes('--auto') ? '' : '1');
+    await page.reload();
+    await page.getByText('Text note').first().click();
+    await page.waitForSelector('[data-note-content]');
+    await cdp.send('Emulation.setCPUThrottlingRate', { rate: CPU });
+    let pumping = true;
+    const pump = (async () => { while (pumping) { const cam = await call('viewportPoll', {}); if (cam) await page.evaluate((c) => window.__opennoteCamera(c), cam).catch(() => {}); await sleep(8); } })();
+    /** The boxes' rows in view (device px) and how many of them show, by the canvas or by the page. */
+    const seenNow = async () => {
+      const px = await canvas(), cam = (await call('viewportCamera', { keep: true })).camera;
+      const byPage = await page.evaluate(() => [...document.querySelectorAll('[data-text-id]')].filter((e) => { for (let n = e; n; n = n.parentElement) if (getComputedStyle(n).opacity === '0' || getComputedStyle(n).visibility === 'hidden') return false; return true; }).map((e) => { const r = e.getBoundingClientRect(); return [r.top, r.bottom, r.left]; }));
+      const x = Math.round((cam.x + (40 + 326 + SURF.x) * cam.ez) * dpr);
+      // By the gaps down the boxes' column: none is taller than the 116 px between two pages' boxes
+      // (the camera moves on between the snapshot and its own answer: places cannot be compared).
+      let want = 0, have = 0, gap = 0;
+      const most = 122 * cam.ez * dpr;
+      for (let y = 130 * dpr; y < H - 110 * dpr; y += 4) {
+        const v = px[(y * W + x) * 4 + 1];
+        want++;
+        if ((v > 90 && v < 170) || byPage.some(([a, b]) => y / dpr >= a && y / dpr <= b)) { gap = 0; have++; }
+        else { gap += 4; if (gap <= most) have++; else if (gap - 4 <= most) have -= Math.floor(most / 4) - 1; }
+      }
+      return want ? have / want : 1;
+    };
+    await sleep(1500);
+    // Where the surface lies in the zoomed content (Editor PAD, `top`), from a box's own element.
+    const SURF = await (async () => { const cam = (await call('viewportCamera', { keep: true })).camera; const r = await page.evaluate(() => { const q = document.querySelector('[data-text-id="tb_0_0"]').getBoundingClientRect(); return [q.left, q.top]; }); return { x: (r[0] - cam.x) / cam.ez - 40, y: (r[1] - cam.y) / cam.ez - 60 }; })();
+    const tOpen = performance.now();
+    let first = 0;
+    for (let i = 0; i < 60 && (first = await seenNow()) < 0.97; i++) await sleep(60);
+    check('text shown once the note is open', first > 0.97, `${(first * 100).toFixed(0)}% ${(performance.now() - tOpen + 1500).toFixed(0)} ms after`);
+    if (process.argv.includes('--trace-text')) {
+      console.log(JSON.stringify(SURF), JSON.stringify((await call('canvasStats', {})).pictures ?? null));
+      console.log(await page.evaluate(() => JSON.stringify([...document.querySelectorAll('[data-text-id]')].slice(0, 5).map((e) => [e.dataset.textId, getComputedStyle(e).opacity, e.style.opacity, Math.round(e.getBoundingClientRect().top)]))));
+      await picture('text-open', await canvas());
+    }
+    const touch1 = (phase, y) => call('viewportTouch', { touches: [[1, phase, vp.width / 2 - 60, y], [2, phase, vp.width / 2 + 60, y]] });
+    for (const [name, step, flings] of [['a slow scroll', 6, 1], ['a brisk scroll', 22, 2], ['a fling', 60, 4], ['a fling back', -60, 4]]) {
+      const seen = [];
+      let on = true;
+      const watch = (async () => { while (on) { seen.push(await seenNow()); await sleep(30); } })();
+      for (let f = 0; f < flings; f++) {
+        let y = step > 0 ? vp.height - 150 : 150;
+        await touch1(0, y);
+        for (let i = 0; i < Math.min(60, (vp.height - 300) / Math.abs(step)); i++) { y -= step; await touch1(1, y); await sleep(8); }
+        await touch1(2, y);
+        await sleep(250);
+      }
+      await sleep(900);
+      on = false;
+      await watch;
+      const mean = seen.reduce((a, b) => a + b, 0) / seen.length;
+      check(`text through ${name}`, mean > 0.985 && Math.min(...seen) > 0.9, `${(mean * 100).toFixed(1)}% on the screen, worst ${(Math.min(...seen) * 100).toFixed(0)}%, ${seen.filter((v) => v < 0.97).length} of ${seen.length} snapshots short`);
+    }
+    // The lasso, back at the top.
+    await page.keyboard.press('Control+0');
+    await call('viewportSet', { op: 'scrollTo', y: 0, smooth: false });
+    await sleep(1200);
+    await page.click('[data-tool-dock] button[title^="Lasso"]');
+    const at = async (x, y) => { const cam = (await call('viewportCamera', { keep: true })).camera; return [cam.x + (SURF.x + x) * cam.ez, cam.y + (SURF.y + y) * cam.ez]; };
+    const loop = async (x0, y0, x1, y1) => {
+      const [ax, ay] = await at(x0, y0), [bx, by] = await at(x1, y1);
+      const pts = Array.from({ length: 50 }, (_, i) => { const a = (i / 49) * Math.PI * 2; return [(ax + bx) / 2 + Math.cos(a) * (bx - ax) * 0.72, (ay + by) / 2 + Math.sin(a) * (by - ay) * 0.72]; });
+      await page.mouse.move(...pts[0]); await page.mouse.down();
+      for (const p of pts.slice(1)) { await page.mouse.move(...p); await sleep(8); }
+      await page.mouse.up(); await sleep(500);
+    };
+    const held = () => page.evaluate(() => ({ bar: !!document.querySelector('[data-selection-bar]'), handles: document.querySelectorAll('[data-handle], [data-resize-handle]').length }));
+    for (const [name, box, grab] of [['ink', [420, 300, 720, 360], [570, 345]], ['text', [40, 300, 370, 520], [200, 420]], ['formula', [420, 700, 600, 770], [470, 730]]]) {
+      await loop(...box);
+      const h = await held();
+      await picture(`lasso-${name}`, await canvas());
+      const [gx, gy] = await at(...grab);
+      await page.mouse.move(gx, gy); await page.mouse.down();
+      for (let i = 1; i <= 30; i++) { await page.mouse.move(gx + i * 2, gy + i * 3); await sleep(12); }
+      await picture(`lasso-${name}-dragged`, await canvas());
+      await page.mouse.up(); await sleep(60);
+      await picture(`lasso-${name}-dropped`, await canvas());
+      await sleep(700);
+      await picture(`lasso-${name}-after`, await canvas());
+      check(`lasso round ${name}`, h.bar || h.handles > 0, JSON.stringify(h));
+      await page.keyboard.press('Escape'); await sleep(200);
+      await page.keyboard.press('Control+z'); await sleep(500);
+    }
+    // Every way a selection is made: the pen or a finger, quick, left open, as a rectangle, zoomed
+    // in, further down the note. Each round the ink, the text and the formula in turn.
+    const pen = (type, x, y) => cdp.send('Input.dispatchMouseEvent', { type, x, y, button: 'left', buttons: type === 'mouseReleased' ? 0 : 1, clickCount: 1, pointerType: 'pen', force: type === 'mouseReleased' ? 0 : 0.5 });
+    const go = { pen: [(p) => pen('mousePressed', ...p), (p) => pen('mouseMoved', ...p), (p) => pen('mouseReleased', ...p)], finger: [(p) => touch('touchStart', [p]), (p) => touch('touchMove', [p]), () => touch('touchEnd', [])] };
+    const SPOTS = [['ink', [420, 300, 720, 360]], ['text', [40, 300, 370, 520]], ['formula', [420, 700, 600, 770]]];
+    for (const [way, by, n, share, zoom, down] of [['pen', 'pen', 50, 1, 1, 0], ['pen, quick', 'pen', 9, 1, 1, 0], ['pen, left open', 'pen', 40, 0.8, 1, 0], ['pen, zoomed in', 'pen', 50, 1, 1.7, 0], ['pen, page 9', 'pen', 50, 1, 1, 8], ['finger', 'finger', 40, 1, 1, 0], ['finger, zoomed in', 'finger', 40, 1, 1.7, 0]]) {
+      const got = [];
+      for (const [what, [x0, y0, x1, y1]] of SPOTS) {
+        await page.keyboard.press('Control+0'); await sleep(350);
+        if (zoom !== 1) await call('viewportSet', { op: 'zoomAt', f: zoom, sx: 0, sy: 0 });
+        const c = (await call('viewportCamera', { keep: true })).camera;
+        const [px, py] = [SURF.x + (x0 + x1) / 2, SURF.y + (y0 + y1) / 2 + down * PH];
+        await call('viewportSet', { op: 'restore', view: { zoom: c.ez, cx: Math.max(0, px - vp.width / 2 / c.ez), cy: Math.max(0, py - vp.height / 2 / c.ez), fit: null }, target: null });
+        await sleep(700);
+        const q = (await call('viewportCamera', { keep: true })).camera, mx = q.x + px * q.ez, my = q.y + py * q.ez;
+        const rx = (x1 - x0) * 0.72 * q.ez, ry = (y1 - y0) * 0.72 * q.ez;
+        const pts = Array.from({ length: n }, (_, i) => { const a = (i / (n - 1)) * share * Math.PI * 2; return [Math.max(4, Math.min(vp.width - 4, mx + Math.cos(a) * rx)), Math.max(80, Math.min(vp.height - 80, my + Math.sin(a) * ry))]; });
+        await go[by][0](pts[0]);
+        for (const p of pts.slice(1)) { await go[by][1](p); await sleep(8); }
+        await go[by][2](pts[n - 1]);
+        await sleep(450);
+        const h = await held();
+        got.push(`${what} ${h.bar ? 'held' : 'NOT HELD'}`);
+        if (!h.bar) await picture(`lasso-${way}-${what}-missed`.replace(/[ ,]+/g, '-'), await canvas());
+        await page.keyboard.press('Escape'); await sleep(150);
+      }
+      check(`lasso by ${way}`, got.every((g) => !g.includes('NOT')), got.join(', '));
+    }
+    pumping = false;
+    await pump;
+    shell.kill();
+    await browser.close();
+    process.exit(bad ? 1 : 0);
+  }
   // --native --only notezoom [--shots <dir>]: a note opens out of its card and goes back into it
   // (components/noteZoom.ts): the cover goes only once the canvas has the ink, the card ends exactly
   // where it lies, the library stands where it was left, and neither movement waits for the page.
@@ -5273,6 +5432,54 @@ if ((ONLY.has('glass') || ONLY.has('notezoom') || ONLY.has('pdfscroll')) && proc
     await sleep(700);
     const left = await page.evaluate(() => { const c = document.querySelector('[data-note-card]'), n = c.querySelector('.note-sheet'); return { z: n.style.position, t: getComputedStyle(n).transform, running: n.getAnimations().length, cover: !!document.querySelector('[data-note-zoom]') }; });
     check('and goes back into its card', left.z === '' && left.t === 'none' && !left.running && !left.cover, `library after ${back.toFixed(0)} ms, ${JSON.stringify(left)}`);
+    // Left further down and zoomed in, it opens there: what grows is that very view (held up here, to
+    // be compared with the note once it is open), never the first page.
+    await cdp.send('Emulation.setCPUThrottlingRate', { rate: 1 });
+    for (const [n, zoom, y] of [['on page 4', 1, 3400], ['zoomed in on page 6', 1.8, 5900]]) {
+      await page.locator('[data-note-card]').first().click();
+      await page.waitForSelector('[data-note-content]');
+      await sleep(1500);
+      await page.keyboard.press('Control+0');
+      await sleep(500);
+      if (zoom !== 1) { await call('viewportSet', { op: 'zoomAt', f: zoom, sx: vp.width / 2, sy: vp.height / 2 }); await sleep(500); }
+      await call('viewportSet', { op: 'scrollTo', y, smooth: false });
+      await sleep(1200);
+      await page.click('[data-editor-bar] button');
+      await page.waitForSelector('[data-note-card]');
+      await sleep(1500);
+      holdCover = true;
+      await page.locator('[data-note-card]').first().click();
+      await page.waitForSelector('[data-note-zoom]');
+      await sleep(480);
+      const shot = await page.screenshot({ omitBackground: true });
+      const up = await page.evaluate(() => !!document.querySelector('[data-note-zoom]')), covered = await screen(await canvas(), shot);
+      if (arg('shots')) writeFileSync(join(arg('shots'), `glass-zoom-4-${n.replace(/ /g, '-')}-cover.png`), shot);
+      holdCover = false;
+      await sleep(1800);
+      const open = await screen(await canvas());
+      await picture(`zoom-5-${n.replace(/ /g, '-')}`, await canvas());
+      let sum = 0, count = 0, dark = 0;
+      for (let j = 90 * dpr; j < H - 110 * dpr; j++) for (let i = 0; i < W; i++) {
+        const k = (j * W + i) * 4, d = Math.abs(covered[k + 1] - open[k + 1]);
+        sum += d; count++;
+        if (open[k + 1] < 90) dark++;
+      }
+      check(`opens at once where it was left, ${n}`, up && dark > 2000 && sum / count < 4, `the page growing out of the card is ${(sum / count).toFixed(2)} (of 255) from the note open${up ? '' : ' (cover gone too soon to compare)'}, ${dark} px of ink`);
+      await page.click('[data-editor-bar] button');
+      await page.waitForSelector('[data-note-card]');
+      await sleep(900);
+      if (!arg('shots')) continue;
+      // The way there, for the eye.
+      await page.locator('[data-note-card]').first().click();
+      await page.waitForSelector('[data-note-zoom]');
+      await freeze(120);
+      await picture(`zoom-4-${n.replace(/ /g, '-')}-opening`, await canvas());
+      await thaw();
+      await sleep(1500);
+      await page.click('[data-editor-bar] button');
+      await page.waitForSelector('[data-note-card]');
+      await sleep(900);
+    }
     shell.kill();
     await browser.close();
     process.exit(bad ? 1 : 0);
@@ -5457,6 +5664,31 @@ if ((ONLY.has('glass') || ONLY.has('notezoom') || ONLY.has('pdfscroll')) && proc
   const closed = await aside('out');
   const z2 = (await cam()).ez;
   check('and back as it closes', Math.abs(z2 - z0) < 1e-3 && between(closed, z1, z0) >= 3 && (await page.locator('aside').count()) === 0, `${(z2 * 100).toFixed(0)}% by ${between(closed, z1, z0)} steps seen`);
+  // At a zoom of the user's own the note moves over too: zoomed in, what was in the middle stays in
+  // the middle of the narrower view; a page wholly in view is still wholly in view beside the panel.
+  // Closed, everything is back where it was.
+  for (const [n, presses] of [['zoomed in', ['Control+=', 'Control+=', 'Control+=']], ['zoomed out a little', ['Control+-']]]) {
+    await page.keyboard.press('Control+0');
+    await sleep(700);
+    for (const p of presses) { await page.keyboard.press(p); await sleep(500); }
+    await sleep(400);
+    const wide = () => page.evaluate(() => { const r = document.querySelector('[data-note-scroll], .note-scroll').getBoundingClientRect(); return [r.left, r.width]; });
+    const mid = async () => { const c = await cam(), [l, w] = await wide(); return { at: (l + w / 2 - c.x) / c.ez, ez: c.ez, x: c.x, w }; };
+    const a = await mid();
+    await page.click('button[title="Pages"]');
+    const path = [], t0 = Date.now();
+    while (Date.now() - t0 < 900) { path.push((await cam()).x); await sleep(8); }
+    const b = await mid();
+    if (arg('shots')) await picture(`panel-${n.replace(/ /g, '-')}`, await canvas());
+    await page.click('button[title="Pages"]');
+    await sleep(1000);
+    const c = await mid(), steps = path.filter((x) => Math.abs(x - a.x) > 2 && Math.abs(x - b.x) > 2).length;
+    const kept = n === 'zoomed in' ? Math.abs(b.at - a.at) * b.ez < 2 && Math.abs(b.ez - a.ez) < 1e-3 : b.ez < a.ez && b.x > -30;
+    check(`${n}, the note moves over for the panel`, b.w < a.w - 100 && Math.abs(b.x - a.x) > 5 && steps >= 3 && kept, `${(a.ez * 100).toFixed(0)}% -> ${(b.ez * 100).toFixed(0)}%, ${a.x.toFixed(0)} -> ${b.x.toFixed(0)} px by ${steps} steps, middle ${a.at.toFixed(0)} -> ${b.at.toFixed(0)}`);
+    check(`${n}, and back`, Math.abs(c.ez - a.ez) < 1e-3 && Math.abs(c.x - a.x) < 1.5, `${(c.ez * 100).toFixed(0)}%, ${c.x.toFixed(0)} px`);
+  }
+  await page.keyboard.press('Control+0');
+  await sleep(700);
   // A text box being written, the on-screen keyboard up (the Android shell tells its height): the
   // formatting bar is glass, stands on the keyboard, and the text stays above both.
   await page.click('[data-tool-dock] button[title^="Text"]');
@@ -6866,6 +7098,106 @@ if (ONLY.has('penciltools')) {
   console.log(`penciltools ${bad ? `${bad} problems` : 'all ok'}`);
 }
 
+// How the glass moves (--only motion): the dock turning in the hand and gliding to its place, shrinking
+// to its circle and back, a slider's knob stretching and wobbling. Every frame is read: no frame may
+// jump, and the movement must really pass through the places in between.
+if (ONLY.has('motion')) {
+  let bad = 0;
+  const check = (name, ok, what) => { if (!ok) bad++; console.log(`motion ${name}: ${what}${ok ? '  ok' : '  FAIL'}`); };
+  const ctx = await browser.newContext({ viewport: { width: 1180, height: 820 }, deviceScaleFactor: 2, hasTouch: true });
+  const pp = await ctx.newPage();
+  pp.on('pageerror', (e) => { bad++; console.error('page error:', e.message); });
+  await pp.goto(url);
+  await sleep(1200);
+  await pp.getByText('Welcome to', { exact: false }).first().click();
+  await sleep(1500);
+  // Each frame: the bar's middle, its angle (0 along the bottom, 90 along a side), its length, its
+  // first tool's own angle; the finger's place.
+  const watch = () => pp.evaluate(() => {
+    const seen = (window.__seen = []);
+    window.__on = true;
+    let f = null;
+    window.addEventListener('pointermove', (e) => { f = [e.clientX, e.clientY]; }, true);
+    const angle = (e) => { const m = new DOMMatrix(getComputedStyle(e).transform); return (Math.atan2(m.b, m.a) * 180) / Math.PI; };
+    const step = () => {
+      const d = document.querySelector('[data-tool-dock]'), r = d.getBoundingClientRect(), b = d.querySelector('button:not([data-dock-grabber])');
+      const turn = angle(d), up = d.dataset.dockEdge !== 'bottom';
+      seen.push({ t: performance.now(), x: r.left + r.width / 2, y: r.top + r.height / 2, a: turn + (up ? 90 : 0), tool: b ? turn + angle(b) : 0, long: Math.max(d.offsetWidth, d.offsetHeight), loose: 'loose' in d.dataset, f });
+      if (window.__on) requestAnimationFrame(step);
+    };
+    requestAnimationFrame(step);
+  });
+  const seen = () => pp.evaluate(() => { window.__on = false; return window.__seen; });
+  const drag = async (sel, pts, ms, shot) => {
+    const b = await pp.locator(sel).first().boundingBox();
+    let [x, y] = [b.x + b.width / 2, b.y + b.height / 2];
+    await pp.mouse.move(x, y);
+    await pp.mouse.down();
+    for (const [i, [tx, ty]] of pts.entries()) {
+      const n = Math.round(ms / 12);
+      for (let k = 1; k <= n; k++) { await pp.mouse.move(x + ((tx - x) * k) / n, y + ((ty - y) * k) / n); await sleep(10); }
+      [x, y] = [tx, ty];
+      if (arg('shots') && shot && i === 0) await pp.screenshot({ path: join(arg('shots'), `motion-${shot}.png`) });
+    }
+    await pp.mouse.up();
+    await sleep(900);
+  };
+  const grab = '[data-tool-dock] [aria-label="Shrink the toolbar"]';
+  // The most a value changes from one frame to the next, per 16.7 ms.
+  const jump = (l, k) => Math.max(0, ...l.slice(1).map((s, i) => Math.abs(s[k] - l[i][k]) / Math.max(1, (s.t - l[i].t) / 16.7)));
+  const between = (l, k, a, b) => l.filter((s) => s[k] > Math.min(a, b) + 0.04 * Math.abs(b - a) && s[k] < Math.max(a, b) - 0.04 * Math.abs(b - a)).length;
+  for (const [name, pts, to] of [['to the left edge', [[150, 420], [40, 410]], 90], ['along the left edge', [[60, 200], [30, 160]], 90], ['back to the bottom', [[500, 700], [560, 790]], 0]]) {
+    await watch();
+    const a0 = await pp.evaluate(() => (document.querySelector('[data-tool-dock]').dataset.dockEdge === 'bottom' ? 0 : 90));
+    await drag(grab, pts, 260, name.replace(/ /g, '-'));
+    const l = await seen(), end = l[l.length - 1], inHand = l.filter((s) => s.loose);
+    const turned = a0 === to || between(l, 'a', a0, to) >= 6;
+    check(`${name}: it turns`, turned && Math.abs(end.a - to) < 0.5 && jump(l, 'a') < 22, `${between(l, 'a', a0, to)} frames between, ${jump(l, 'a').toFixed(1)}° a frame at most, ends at ${end.a.toFixed(1)}°`);
+    check(`${name}: its tools upright`, l.every((s) => Math.abs(s.tool) < 0.6), `${Math.max(...l.map((s) => Math.abs(s.tool))).toFixed(2)}° off at most`);
+    const drop = l.findIndex((s, i) => i && l[i - 1].loose && !s.loose), after = l.slice(Math.max(0, drop - 1));
+    check(`${name}: it glides to its place`, inHand.length > 8 && drop > 0 && jump(after, 'x') < 75 && jump(after, 'y') < 75, `${inHand.length} frames in the hand, then ${jump(after, 'x').toFixed(0)}, ${jump(after, 'y').toFixed(0)} px a frame at most`);
+  }
+  for (const [name, sel] of [['shrinks', grab], ['grows', '[data-tool-dock] [title="Show the toolbar"]']]) {
+    await watch();
+    await pp.click(sel);
+    await sleep(900);
+    const l = await seen(), a = l[0].long, b = l[l.length - 1].long;
+    check(`it ${name}`, Math.abs(a - b) > 200 && between(l, 'long', a, b) >= 5, `${a} -> ${b} px long, ${between(l, 'long', a, b)} frames between`);
+  }
+  // A slider: the pen's width, in its popover.
+  await pp.click('[data-tool-dock] button[title^="Pen"]');
+  await sleep(300);
+  if (!(await pp.locator('[role="slider"]').count())) await pp.click('[data-tool-dock] button[title^="Pen"]');
+  await sleep(500);
+  const s = await pp.locator('[role="slider"]').first().boundingBox();
+  await pp.evaluate(() => {
+    const k = document.querySelector('.slider-knob'), l = (window.__knob = []);
+    window.__on = true;
+    const step = () => { const m = new DOMMatrix(getComputedStyle(k).transform); l.push([performance.now(), m.e, m.a, m.d]); if (window.__on) requestAnimationFrame(step); };
+    step();
+  });
+  const box = await pp.locator('.slider-knob').first().boundingBox(), y = box.y + box.height / 2;
+  let x = box.x + box.width / 2;
+  await pp.mouse.move(x, y);
+  await pp.mouse.down();
+  await sleep(500);
+  const mark = () => pp.evaluate(() => window.__knob.length);
+  const m0 = await mark(), goal = x < s.x + s.width / 2 ? s.x + s.width - 40 : s.x + 40, from = x;
+  for (let k = 1; k <= 14; k++) { await pp.mouse.move((x = from + ((goal - from) * k) / 14), y); await sleep(12); }
+  if (arg('shots')) await pp.screenshot({ path: join(arg('shots'), 'motion-slider.png') });
+  const m1 = await mark();
+  await sleep(900);
+  const m2 = await mark();
+  await pp.mouse.up();
+  await sleep(1000);
+  const k = await pp.evaluate(() => { window.__on = false; return window.__knob; });
+  const held = k[m0 - 1], part = (a, b) => k.slice(a, b).map((v) => v[2]), swings = (l, about) => l.reduce((n, v, i) => n + (i && (v - about) * (l[i - 1] - about) < 0 ? 1 : 0), 0);
+  check('slider: the held knob stretches as it goes', Math.max(...part(m0, m1)) > held[2] + 0.12, `${held[2].toFixed(2)} wide held, ${Math.max(...part(m0, m1)).toFixed(2)} moving`);
+  check('slider: it wobbles as it stops', Math.min(...part(m1, m2)) < held[2] - 0.02 && swings(part(m1, m2), held[2]) >= 2, `${Math.min(...part(m1, m2)).toFixed(3)} at its narrowest, ${swings(part(m1, m2), held[2])} swings`);
+  check('slider: and as it is let go', Math.min(...part(m2)) < 0.985 && swings(part(m2), 1) >= 2 && Math.abs(k[k.length - 1][2] - 1) < 0.004, `${Math.min(...part(m2)).toFixed(3)} at its narrowest, ${swings(part(m2), 1)} swings, ends at ${k[k.length - 1][2].toFixed(3)}`);
+  console.log(`motion ${bad} problems`);
+  await ctx.close();
+}
 // --only dock [--shots <dir>]: the tool dock (ToolDock.tsx) dragged to each edge and along it, by a
 // tool as well as by its grabber (a drag must not also press the tool), shrunk to a circle and opened
 // again, its options, and all of it kept over a reload; tablet and phone, always wholly on screen.
@@ -6897,7 +7229,7 @@ if (ONLY.has('dock')) {
       await sleep(hold);
       await pp.mouse.move(x, y, { steps: 8 });
       await pp.mouse.up();
-      await sleep(500);
+      await sleep(800);
     };
     const s0 = await state();
     check(`${device} at first`, s0.edge === 'bottom' && s0.on && s0.w < (device === 'tablet' ? 510 : width) && Math.abs(s0.l + s0.w / 2 - width / 2) < 2, say(s0));

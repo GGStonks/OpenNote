@@ -261,13 +261,13 @@ export function useViewport({ contentWidth, fingersNavigate: fingersNavigateProp
    * view fitted to the width is fitted again (the screen may have turned since), at the same place.
    */
   const restoreView = useCallback(
-    (v: SavedView) => {
+    (v: SavedView, smooth = false) => {
       const el = scrollRef.current;
       if (!el || !el.clientWidth || !Number.isFinite(v.cx) || !Number.isFinite(v.cy) || !(v.zoom > 0)) return;
       if (rustLive.current) {
         setFitMode(v.fit);
         const ft = fitTargetRef.current?.();
-        void rustViewportSet({ op: 'restore', view: { zoom: v.zoom, cx: v.cx, cy: v.cy, fit: v.fit }, target: ft ? [ft.left, ft.width] : null });
+        void rustViewportSet({ op: 'restore', view: { zoom: v.zoom, cx: v.cx, cy: v.cy, fit: v.fit }, target: ft ? [ft.left, ft.width] : null, smooth });
         return;
       }
       if (v.fit === 'width') {
@@ -293,16 +293,39 @@ export function useViewport({ contentWidth, fingersNavigate: fingersNavigateProp
     [setView]
   );
 
+  /**
+   * The pages panel opened or closed beside the note (its view `w0` px wide, now `w1`), at a zoom of
+   * the user's own: the note moves over with it. What was in the middle stays in the middle; a page
+   * that was wholly in view and no longer is, is fitted beside the panel, and is back at its zoom as
+   * the panel closes, unless the view was changed meanwhile.
+   */
+  const beforePanel = useRef<{ view: SavedView; fitted: number } | null>(null);
+  const moveAside = (w0: number, w1: number) => {
+    const v = viewState(), was = beforePanel.current;
+    beforePanel.current = null;
+    if (!v) return;
+    if (w1 > w0 && was && fitModeRef.current === 'width' && Math.abs(v.zoom - was.fitted) < 1e-3) return restoreView({ ...was.view, cy: v.cy }, true);
+    if (fitModeRef.current === 'width') return fitWidth(true);
+    const page = (fitTargetRef.current?.()?.width ?? contentWidthRef.current) * v.zoom;
+    if (w1 < w0 && page <= w0 + 1 && page > w1 - 2 * FIT_MARGIN) {
+      fitWidth(true);
+      beforePanel.current = { view: v, fitted: fitZoomFor(w1, page / v.zoom) };
+    } else restoreView({ ...v, cx: v.cx + (w0 - w1) / 2 / v.zoom, fit: null }, true);
+  };
+
   // Fitted to the width: refit when the window or the content width changes.
   useLayoutEffect(() => {
     const el = scrollRef.current;
     if (!el) return;
     // Beside a panel opening or closing the page glides to its new width; as the device turns it is
     // there at once, under the system's own animation.
-    let screen = window.innerWidth;
+    let screen = window.innerWidth, wide = el.clientWidth;
     const refit = () => {
-      if (fitModeRef.current === 'width') fitWidth(screen === window.innerWidth);
+      const w = el.clientWidth;
+      if (screen === window.innerWidth && w !== wide && w && wide) moveAside(wide, w);
+      else if (fitModeRef.current === 'width') fitWidth(screen === window.innerWidth);
       screen = window.innerWidth;
+      wide = w || wide;
     };
     if (fitModeRef.current === 'width') fitWidth(false);
     const ro = new ResizeObserver(refit);

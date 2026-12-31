@@ -362,7 +362,8 @@ export const App: React.FC = () => {
   useLayoutEffect(() => {
     const last = lastNoteRef.current;
     lastNoteRef.current = openNoteId;
-    if (last && !openNoteId && libraryRef.current) shrinkInto(libraryRef.current, last);
+    const left = notes?.find((n) => n.id === last);
+    if (left && !openNoteId && libraryRef.current) shrinkInto(libraryRef.current, left);
   }, [openNoteId]);
 
   if (notes === null) {
@@ -398,7 +399,7 @@ export const App: React.FC = () => {
           tags={tags}
           selectedFolderId={selectedFolderId}
           onSelectFolder={setSelectedFolderId}
-          onOpenNote={(id, card) => void growFrom(card, () => setOpenNoteId(id))}
+          onOpenNote={(id, card) => void growFrom(card, notes.find((n) => n.id === id), () => setOpenNoteId(id))}
           onCreateNote={createNote}
           onDeleteNote={removeNote}
           onDuplicateNote={duplicateNote}

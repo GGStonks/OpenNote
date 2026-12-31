@@ -416,6 +416,7 @@ mod raster {
             background: None,
             radius: None,
             padding: None,
+            min_height: 0.0,
             underline: false,
             strike: false,
         };

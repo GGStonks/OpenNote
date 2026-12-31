@@ -176,7 +176,7 @@ fn checkbox(cv: &mut Canvas, x: f32, y: f32, em: f32, checked: bool, scale: f32,
 pub fn render(b: &BoxText, scale: f32, origin: (f32, f32)) -> Rendered {
     let (laid, draws) = lay_out_full(b);
     let [padx, pady] = b.padding.unwrap_or([0.0, 0.0]);
-    let (w_css, h_css) = (b.width + 2.0 * padx, laid.height + 2.0 * pady);
+    let (w_css, h_css) = (b.width + 2.0 * padx, (laid.height + 2.0 * pady).max(b.min_height));
     let (w, h) = ((w_css * scale + origin.0).ceil().max(1.0) as u32, (h_css * scale + origin.1).ceil().max(1.0) as u32);
     let mut cv = Canvas { w, h, px: vec![0.0; (w * h * 4) as usize] };
     if let Some(bg) = b.background.as_deref() {

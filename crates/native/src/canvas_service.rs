@@ -807,6 +807,8 @@ struct Status {
     pages: canvas::pages::PageStats,
     /// Time-to-ink of pages entering the view: samples, p50, p95, max (ms).
     ink: (usize, f64, f64, f64),
+    /// The last frame drew all that is in view: every page there, with its ink.
+    shown: bool,
     /// When (clock_ms) the view last became complete: every page in view drawn with its ink.
     ink_complete_ms: f64,
     /// How long that took (ms): from the frame being asked for (a note opened, the canvas made)
@@ -980,6 +982,7 @@ fn pages_json(
             "drawnCapsules": pg.drawn_caps,
             "visibleMissing": pg.visible_missing,
             "inkWait": { "n": ink.0, "p50": ink.1, "p95": ink.2, "max": ink.3, "unfilled": pg.ink_unfilled },
+            "shown": s.shown,
             "inkCompleteMs": s.ink_complete_ms,
             "inkReadyMs": s.ink_ready_ms,
             "gpuMs": s.gpu_ms.0,
@@ -1039,6 +1042,7 @@ struct Slot {
     near_gen: u64,
     ink_samples: usize,
     complete: bool,
+    shown: bool,
     /// When (clock_ms) the frame now drawn was asked for: the canvas made or a new frame set.
     asked_at: f64,
 }
@@ -1056,6 +1060,7 @@ static HOST: Mutex<Slot> = Mutex::new(Slot {
     near_gen: u64::MAX,
     ink_samples: usize::MAX,
     complete: false,
+    shown: false,
     asked_at: 0.0,
 });
 
@@ -1516,8 +1521,12 @@ fn draw_locked(present_ms: f64) -> bool {
     let s = host.stats();
     let complete = result == Ok(true) && s.pages.visible_missing == 0 && s.pages.drawn_caps > 0;
     let became_complete = complete && !slot.complete;
+    // Blank paper too: what the page waits for before it takes its cover off a note it opens.
+    let shown = result == Ok(true) && s.pages.visible_missing == 0 && s.pages.drawn > 0;
+    let mut turned = false;
     if result == Ok(true) {
         slot.complete = complete;
+        turned = std::mem::replace(&mut slot.shown, shown) != shown;
     }
     let errors = host.errors();
     let uncaptured = host.uncaptured_errors();
@@ -1531,6 +1540,7 @@ fn draw_locked(present_ms: f64) -> bool {
     if slot.host_frames <= 2
         || slot.host_frames.is_multiple_of(16)
         || became_complete
+        || turned
         || new_errors > 0
         || result.is_err()
     {
@@ -1544,6 +1554,9 @@ fn draw_locked(present_ms: f64) -> bool {
             st.skipped_frames = s.skipped_frames;
             st.skipped_pages = s.skipped_pages;
             st.pages = s.pages.clone();
+            if result == Ok(true) {
+                st.shown = shown;
+            }
             if became_complete {
                 let now = clock_ms();
                 st.ink_complete_ms = (now * 100.0).round() / 100.0;

@@ -8,7 +8,8 @@ import { paperBackground, paperIsDark } from './CanvasPage';
 import { rotationStyle } from './Blocks';
 import { textCss } from '../editor/textStyle';
 import { richTextClass, textBlockHtml } from '../editor/richText';
-import { requestInk, requestThumb } from '../services/thumbCache';
+import { leftInk, requestInk, requestThumb } from '../services/thumbCache';
+import type { PlacedSheet } from '../editor/noteView';
 import { pdfPreview } from '../services/pdf';
 
 /**
@@ -117,7 +118,21 @@ const PageInk: React.FC<{ strokes: Stroke[]; scale: number; width: number; heigh
   return url ? <img src={url} alt="" draggable={false} className="absolute" style={{ left: -x, top: -y, width, height, maxWidth: 'none' }} /> : null;
 };
 
-const ThumbContent: React.FC<{ page: NotePage; dark: boolean; scale: number; width: number; height: number; offset: Offset; cache?: ThumbCache }> = ({ page, dark, scale, width, height, offset, cache }) => {
+/** A page of a note about to open, shown as the note was left. */
+interface LeftOn {
+  note: NoteDocument;
+  sheetId: string;
+}
+
+/** An ink layer of a page the note was left on: as it was on the screen (thumbCache `keepView`), else drawn now. */
+const LeftInk: React.FC<{ strokes: Stroke[]; scale: number; width: number; height: number; offset: Offset; layer: string; note: NoteDocument; sheetId: string }> = ({ layer, note, sheetId, ...ink }) => {
+  const t = leftInk(note, sheetId, layer);
+  if (!t?.part) return <PageInk {...ink} />;
+  const [left, top, width, height] = t.part;
+  return <img src={t.url} alt="" draggable={false} className="absolute" style={{ left, top, width, height, maxWidth: 'none' }} />;
+};
+
+const ThumbContent: React.FC<{ page: NotePage; dark: boolean; scale: number; width: number; height: number; offset: Offset; cache?: ThumbCache; leftOn?: LeftOn }> = ({ page, dark, scale, width, height, offset, cache, leftOn }) => {
   const ink = dark ? '#F3F4F6' : '#111827';
   const layers = useMemo(() => zLayers(page), [page]);
   return (
@@ -125,7 +140,9 @@ const ThumbContent: React.FC<{ page: NotePage; dark: boolean; scale: number; wid
       {/* In stacking order (editor/zorder.ts), as on the page. */}
       {layers.map((l) => {
         if (l.kind === 'ink')
-          return cache ? (
+          return leftOn ? (
+            <LeftInk key={l.key} layer={l.key} strokes={l.strokes} scale={scale} width={width} height={height} offset={offset} note={leftOn.note} sheetId={leftOn.sheetId} />
+          ) : cache ? (
             <CachedInk key={l.key} strokes={l.strokes} width={width} height={height} cache={cache} offset={offset} layer={l.key} />
           ) : (
             <PageInk key={l.key} strokes={l.strokes} scale={scale} width={width} height={height} offset={offset} />
@@ -158,14 +175,14 @@ const ThumbContent: React.FC<{ page: NotePage; dark: boolean; scale: number; wid
  * the scrolling list it is in).
  */
 export const PageThumb: React.FC<{
-  page: NotePage; width: number; height: number; paperStyle: PaperStyle; paperColor: PaperColor; patternColor?: string | null; scale: number; root?: Element | null; cache?: ThumbCache;
+  page: NotePage; width: number; height: number; paperStyle: PaperStyle; paperColor: PaperColor; patternColor?: string | null; scale: number; root?: Element | null; cache?: ThumbCache; leftOn?: LeftOn;
   /** Moves the page's content, which is the surface's, to the page's own corner. */
   offset: Offset;
   /** The PDF page shown as this page's paper: its preview under the ink. */
   pdf?: PdfPageRef | null;
-}> = React.memo(({ page, width, height, paperStyle, paperColor, patternColor, scale, root, cache, offset, pdf }) => {
+}> = React.memo(({ page, width, height, paperStyle, paperColor, patternColor, scale, root, cache, leftOn, offset, pdf }) => {
   const ref = useRef<HTMLDivElement>(null);
-  const [near, setNear] = useState(false);
+  const [near, setNear] = useState(!!leftOn);
   const [pdfUrl, setPdfUrl] = useState<string | null>(null);
   useEffect(() => {
     if (!pdf || !near) return;
@@ -197,7 +214,7 @@ export const PageThumb: React.FC<{
         {near && (
           // Sized to reach the page's far corner: images are capped to their container's width.
           <div className="absolute" style={{ left: offset.x, top: offset.y, width: width - offset.x, height: height - offset.y }}>
-            <ThumbContent page={page} dark={paperIsDark(paperColor)} scale={scale} width={width} height={height} offset={offset} cache={cache} />
+            <ThumbContent page={page} dark={paperIsDark(paperColor)} scale={scale} width={width} height={height} offset={offset} cache={cache} leftOn={leftOn} />
           </div>
         )}
       </div>
@@ -238,3 +255,25 @@ export const NoteThumb: React.FC<{ note: NoteDocument }> = React.memo(({ note })
     </div>
   );
 });
+
+/** The pages a note opens on, where the editor will show them (components/noteZoom.ts). */
+export const NoteView: React.FC<{ note: NoteDocument; sheets: PlacedSheet[] }> = ({ note, sheets }) => (
+  <>
+    {sheets.map(({ sheet: s, x, y, w }) => (
+      <div key={s.id} className="absolute" style={{ left: x, top: y }}>
+        <PageThumb
+          page={sheetSlice(note.pages[0], s)}
+          width={s.width}
+          height={s.height}
+          paperStyle={s.paperStyle}
+          paperColor={s.paperColor}
+          patternColor={s.patternColor}
+          pdf={s.pdf}
+          scale={w / s.width}
+          leftOn={{ note, sheetId: s.id }}
+          offset={{ x: -s.left, y: -s.top }}
+        />
+      </div>
+    ))}
+  </>
+);

@@ -1,6 +1,6 @@
 import React, { useLayoutEffect, useRef } from 'react';
 import { haptic } from '../platform';
-import { BOUNCY, SNAPPY, Springs, give } from './elastic';
+import { BOUNCY, JELLY, SNAPPY, Springs, give, reducedMotion } from './elastic';
 
 const KNOB = 38;
 /** The track gives this much (px) when the finger pulls on past its end. */
@@ -8,8 +8,8 @@ const PAST = 14;
 
 /**
  * A slider as iOS 26 draws it: a thin track filled up to a white capsule. Held, the capsule grows
- * into a clear lens the track shows through and stretches with its speed; pulled past an end, the
- * track stretches and springs back. The knob keeps its place under the finger; a touch elsewhere on
+ * into a clear lens the track shows through; it stretches with its speed and wobbles as it stops or
+ * is let go. Pulled past an end, the track stretches and springs back. The knob keeps its place under the finger; a touch elsewhere on
  * the track brings it there. `takesFocus` false: a text being edited keeps the keyboard.
  */
 export const GlassSlider: React.FC<{
@@ -32,18 +32,28 @@ export const GlassSlider: React.FC<{
   const held = useRef<{ id: number; dx: number } | null>(null);
   const share = (v: number) => Math.max(0, Math.min(1, (v - min) / (max - min)));
 
-  // Its place (0..1), how far it is held (0..1), its stretch from speed, the pull past an end (px).
+  // Its place (0..1), how far it is held (0..1), the pull past an end (px); and its body's stretch.
   const springs = useRef<Springs | null>(null);
-  const last = useRef({ x: share(value), at: 0 });
-  springs.current ??= new Springs([share(value), 0, 0], (x) => draw(x), undefined, 0.0005);
-  const draw = ([at, grip, pull]: number[]) => {
+  const jelly = useRef<Springs | null>(null);
+  const now = useRef([share(value), 0, 0, 0]);
+  springs.current ??= new Springs(
+    [share(value), 0, 0],
+    (x) => {
+      const w = (root.current?.clientWidth ?? KNOB) - KNOB;
+      const fast = reducedMotion() ? 0 : Math.min(1, (Math.abs(springs.current!.speed[0]) * w) / 900);
+      jelly.current!.to([fast], JELLY);
+      drawRef.current([...x, now.current[3]]);
+    },
+    () => jelly.current!.to([0], JELLY),
+    0.0005
+  );
+  jelly.current ??= new Springs([0], ([j]) => drawRef.current([...now.current.slice(0, 3), j]), undefined, 0.004);
+  const draw = (x4: number[]) => {
+    const [at, grip, pull, j] = (now.current = x4);
     const w = root.current?.clientWidth ?? 0;
     if (!w || !knob.current || !fill.current || !track.current) return;
-    const now = performance.now(), dt = Math.max(1, now - last.current.at);
-    const speed = Math.min(1, (Math.abs(at - last.current.x) * w) / dt / 1.6) * grip;
-    last.current = { x: at, at: now };
     const x = at * (w - KNOB) + pull;
-    knob.current.style.transform = `translateX(${x.toFixed(2)}px) scale(${(1 + 0.34 * grip + 0.18 * speed).toFixed(3)}, ${(1 + 0.42 * grip - 0.16 * speed).toFixed(3)})`;
+    knob.current.style.transform = `translateX(${x.toFixed(2)}px) scale(${(1 + 0.34 * grip + 0.32 * j).toFixed(3)}, ${(1 + 0.42 * grip - 0.24 * j).toFixed(3)})`;
     knob.current.style.setProperty('--grip', grip.toFixed(3));
     // The fill ends under the knob's middle; the track is pulled along past its end.
     fill.current.style.transform = `scaleX(${Math.max(0, (at * (w - KNOB) + KNOB / 2) / w).toFixed(4)})`;
@@ -59,14 +69,15 @@ export const GlassSlider: React.FC<{
     springs.current!.to([share(value), 0, 0], SNAPPY);
   }, [value]); // eslint-disable-line react-hooks/exhaustive-deps
   useLayoutEffect(() => {
-    const again = () => drawRef.current([share(shown.current), held.current ? 1 : 0, 0]);
+    const again = () => drawRef.current([share(shown.current), held.current ? 1 : 0, 0, 0]);
     again();
     const ro = new ResizeObserver(again);
     ro.observe(root.current!);
-    const s = springs.current!;
+    const s = springs.current!, body = jelly.current!;
     return () => {
       ro.disconnect();
       s.stop();
+      body.stop();
     };
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -99,6 +110,8 @@ export const GlassSlider: React.FC<{
     if (held.current?.id !== e.pointerId) return;
     held.current = null;
     springs.current!.to([share(shown.current), 0, 0], BOUNCY);
+    // Let go, it squashes before it takes its shape again.
+    if (!reducedMotion()) jelly.current!.to([0], JELLY, [jelly.current!.speed[0] - 13]);
   };
   const key = (e: React.KeyboardEvent) => {
     const by = { ArrowLeft: -step, ArrowDown: -step, ArrowRight: step, ArrowUp: step, PageDown: (min - max) / 10, PageUp: (max - min) / 10, Home: min - max, End: max - min }[e.key];

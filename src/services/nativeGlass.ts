@@ -68,16 +68,23 @@ onGlassUnder((u) => {
   shade();
 });
 
+/** The dock dragged or gliding wears a veil of its own, in the theme's shade (index.css). */
+const moving = (e: HTMLElement) => 'loose' in e.dataset || 'gliding' in e.dataset;
+
 function send(): void {
   queued = false;
   const root = document.documentElement;
   listed = behind
-    ? [...bars].filter((e) => !e.closest('[data-bars-hidden]')).map((bar) => ({ bar, r: bar.getBoundingClientRect(), items: [] as { e: HTMLElement; r: DOMRect }[] })).filter(({ r }) => r.width > 0 && r.height > 0)
+    ? [...bars].filter((e) => !e.closest('[data-bars-hidden]') && !moving(e)).map((bar) => ({ bar, r: bar.getBoundingClientRect(), items: [] as { e: HTMLElement; r: DOMRect }[] })).filter(({ r }) => r.width > 0 && r.height > 0)
     : [];
   for (const l of listed) {
     l.items = [...l.bar.querySelectorAll<HTMLElement>('button, input')].filter((e) => !e.closest('.glass-panel')).map((e) => ({ e, r: e.getBoundingClientRect() }));
   }
-  for (const e of bars) if (!listed.some((l) => l.bar === e)) set(e, 'labels', undefined);
+  for (const e of bars) {
+    if (listed.some((l) => l.bar === e)) continue;
+    set(e, 'labels', undefined);
+    if (moving(e)) e.querySelectorAll<HTMLElement>('[data-shade]').forEach((b) => (set(b, 'shade', undefined), set(b, 'split', undefined)));
+  }
   const rects = listed.map(({ r }) => [r.left, r.top, r.width, r.height].map((v) => Math.round(v * 100) / 100));
   const key = JSON.stringify(rects);
   if (key === sent) {

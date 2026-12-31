@@ -1,6 +1,9 @@
-import { Stroke } from '../types';
+import { NoteDocument, Stroke } from '../types';
+import { placedView } from '../editor/noteView';
+import { sheetSlice } from '../editor/sheets';
+import { zLayers } from '../editor/zorder';
 import { paintStrokeFill, paintStrokeInk } from '../ink/strokeRenderer';
-import { StoredThumb, getAllThumbs, putThumb } from '../storage/db';
+import { StoredThumb, deleteThumbs, getAllThumbs, putThumb } from '../storage/db';
 import { frameRate } from './frameRate';
 import { InkView, itemKey, rustInkPicture } from './rustCore';
 
@@ -187,4 +190,51 @@ export function requestThumb(
   return () => {
     cancelled = job.cancelled = true;
   };
+}
+
+/** The view a note was left at is kept drawn for this many notes, the last left last. */
+const VIEWS_KEPT = 12;
+/** Its pictures are no larger than this (px): an iPad Pro's screen. */
+const VIEW_PX = 2752;
+
+const viewId = (noteId: string, sheetId: string, layer: string) => `${noteId}@${sheetId}|${layer}`;
+
+/** The ink of a page in the view `note` was left at, if it is as it was then. */
+export function leftInk(note: NoteDocument, sheetId: string, layer: string): StoredThumb | undefined {
+  const t = thumbs?.get(viewId(note.id, sheetId, layer));
+  return t?.part && t.updatedAt === note.updatedAt && t.look === INK_LOOK ? t : undefined;
+}
+
+/**
+ * A note was left: the ink in its view is drawn as sharp as it was on the screen and kept, so that the
+ * note opens on it at once (components/noteZoom.ts). In the background, and by Rust only.
+ */
+export async function keepView(note: NoteDocument): Promise<void> {
+  const placed = placedView(note), all = await loadThumbs();
+  if (!placed) return;
+  const ids = new Set<string>(), left = Date.now(), k = placed.zoom * Math.min(3, window.devicePixelRatio || 1);
+  for (const p of placed.sheets) {
+    const x0 = Math.max(0, -p.x) / placed.zoom, y0 = Math.max(0, -p.y) / placed.zoom;
+    const w = Math.min(p.w, window.innerWidth - p.x) / placed.zoom - x0, h = Math.min(p.h, window.innerHeight - p.y) / placed.zoom - y0;
+    const scale = Math.min(k, VIEW_PX / Math.max(w, h)), at = [p.sheet.left + x0, p.sheet.top + y0];
+    const view = { x: at[0], y: at[1], scale, width: Math.max(1, Math.round(w * scale)), height: Math.max(1, Math.round(h * scale)) };
+    for (const l of zLayers(sheetSlice(note.pages[0], p.sheet))) {
+      if (l.kind !== 'ink') continue;
+      const id = viewId(note.id, p.sheet.id, l.key);
+      ids.add(id);
+      const blob = await rustInkPicture(l.strokes, view);
+      if (!blob) return;
+      const t: StoredThumb = { id, noteId: note.id, updatedAt: note.updatedAt, look: INK_LOOK, url: await dataUrl(blob), part: [at[0], at[1], view.width / scale, view.height / scale], left };
+      all.set(id, t);
+      await putThumb(t).catch(() => undefined);
+    }
+  }
+  // This note's older ones, and those of the notes left longest ago.
+  const views = [...all.values()].filter((t) => t.part);
+  const last = new Map<string, number>();
+  for (const t of views) last.set(t.noteId, Math.max(last.get(t.noteId) ?? 0, t.left ?? 0));
+  const kept = new Set([...last].sort((a, b) => b[1] - a[1]).slice(0, VIEWS_KEPT).map(([id]) => id));
+  const gone = views.filter((t) => (t.noteId === note.id ? !ids.has(t.id) : !kept.has(t.noteId))).map((t) => t.id);
+  for (const id of gone) all.delete(id);
+  if (gone.length) await deleteThumbs(gone).catch(() => undefined);
 }

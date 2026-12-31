@@ -2942,6 +2942,7 @@ version = "0.1.0"
 dependencies = [
  "cosmic-text",
  "serde",
+ "serde_json",
  "unicode-linebreak",
  "unicode-segmentation",
  "zeno",

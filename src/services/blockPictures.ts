@@ -3,7 +3,7 @@ import type { ZLayer } from '../editor/zorder';
 import { textHeight } from '../editor/selection';
 import { layerSvg, svgHead } from './svgExport';
 import { fontStack } from '../editor/textStyle';
-import { rustTextPicture, textCheck, textTrusted } from './rustCore';
+import { rustTextPicture, textCheck, rustDrawsText } from './rustCore';
 
 /**
  * Text boxes, formulas and TikZ drawn by the native canvas (docs/native-editor.md S1): each block
@@ -167,6 +167,18 @@ export function domLineStarts(id: string): number[][] | null {
   });
 }
 
+/** The CSS stacks of the typefaces a text box uses. */
+const blockFonts = (t: TextBlock) =>
+  Object.fromEntries([t.fontFamily, ...(t.spans ?? []).map((sp) => sp.font)].map((f) => f ?? 'sans').map((f) => [f, fontStack(f)]));
+
+/**
+ * Rust's layout of a text box against the page's own element, where it has one (S3 step 3). A turned
+ * box's characters' rects do not run along its lines: not measured.
+ */
+export async function checkBlock(l: Extract<BlockLayer, { kind: 'text' }>, page: NotePage): Promise<void> {
+  if (!l.block.rotation) await textCheck(page, l.block, blockFonts(l.block), () => domLineStarts(l.block.id));
+}
+
 /**
  * A text box drawn by Rust from its own copy of the note (docs/native-editor.md S3 step 4: no
  * bitmap from the web view, sharp at every zoom, pinches included), or null when Rust cannot draw
@@ -177,16 +189,9 @@ export async function rustBlock(l: Extract<BlockLayer, { kind: 'text' }>, ink: s
   if (![bx, by, bw, bh].every(Number.isFinite)) return null;
   const w = Math.ceil(bw), h = Math.ceil(bh);
   const x = bx - (w - bw) / 2, y = by - (h - bh) / 2;
-  const t = l.block;
-  const ids = [t.fontFamily, ...(t.spans ?? []).map((sp) => sp.font)].map((f) => f ?? 'sans');
-  const fonts = Object.fromEntries(ids.map((f) => [f, fontStack(f)]));
-  // Until this device found Rust's lines WebKit's (S3 step 3), the page draws the box and Rust's
-  // layout of it is checked against the page's own element.
-  if (!textTrusted()) {
-    // A turned box's characters' rects do not run along its lines: not measured.
-    if (!t.rotation) void textCheck(page, t, fonts, () => domLineStarts(t.id));
-    return null;
-  }
+  const t = l.block, fonts = blockFonts(t);
+  await checkBlock(l, page);
+  if (!rustDrawsText(t)) return null;
   const name = await rustTextPicture(page, t, ink, [x, y, w, h], fonts);
   return name ? { src: t, ink, dataUrl: name, x, y, w, h, scale: 1, anyZoom: true } : null;
 }

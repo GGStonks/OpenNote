@@ -255,6 +255,15 @@ Smoothness lives in the camera, which the DOM and the canvas share; never in one
   boxes and formulas (1.1x on the owner's tablet) but not their pictures.
   A formula's size measured as its note opens is saved without making the note newer (useNoteEditor
   `touched`): opening a note is no edit.
+  Pictures are made ahead of the view (CanvasPage `drawBlocks`): Rust's text boxes for the whole note,
+  nearest first, the page's own bitmaps up to a screen away (`TEXT_PICTURES`), never put off while the
+  view scrolls; the page's own text goes only once the canvas has decoded those on the screen. Until
+  3.2.6 they waited for the scroll to end: a fling showed 60-82 % of the text. Each box is Rust's as
+  soon as its own check passes (`rustDrawsText`), 3 the same are enough for boxes without an element.
+  A box keeps the height it was given (`BoxText.min_height`). `--native --only textscroll [--bitmaps |
+  --auto] [--shots <dir>]`: the text through scrolls and flings, and the lasso every way it is used
+  (pen, quick, left open, zoomed in, further down, finger). A quick closed lasso, or an "o", whose shell
+  samples came late lost every point (`webAfterNative` took its end for its start).
   `--native --only nativeblocks [--shots <dir>]` (now and then, 3 runs in about 15 on 3.0.19 and
   3.1.1, the fit view ends with the page still showing its 5 blocks over the canvas's drawn
   pictures, `block-pictures` 5 of 5: not caught with the poll logged; run it again before chasing).
@@ -970,8 +979,23 @@ show the iPad's compositing cost).
   and one React took out is put back for the 0.2 s it takes to leave (`data-leaving`): nothing to do
   in each. An animation keeps the element's own transform (a menu centred by `translate` jumped half its
   width), one made again in its place does not move, and `fitOnScreen` measures past the opening and
-  the dock's glide (`data-rest`): measured mid-way, a phone's menu ended half off the screen. `noteZoom.ts`: a note grows out of its card and goes back into it; its cover goes once the
-  canvas has the ink. `--native --only notezoom [--shots <dir>]` (it prints the opening's long tasks).
+  the dock's glide (`data-rest`): measured mid-way, a phone's menu ended half off the screen. `GlassSlider.tsx`'s knob has a body of its own on a loose spring (`JELLY`): it stretches with its
+  speed and wobbles as it stops. The dock (`DockFrame`) turns 90° in the hand, its tools upright
+  (`--turn`), as it comes near an edge it stands along the other way, and glides from exactly there to
+  its place; shrinking to its circle and back is the same glide. While it moves (`data-loose`,
+  `data-gliding`) it is out of the canvas's glass list and wears a veil of its own: the canvas's glass
+  follows the page a frame or two late and shook around the tools. `--only motion [--shots <dir>]`
+  reads every frame: turn, glide, shrink, slider.
+- Opening a note (`noteZoom.ts`): what grows out of the card is the note as it was left, the pages in
+  view at their place and zoom (`editor/noteView.ts` `placedView`: it repeats where useViewport puts a
+  saved view), the ink drawn by Rust when it was left (`thumbCache.keepView`, 12 notes, IndexedDB
+  `thumbs` with `part`); the card's first page fades from it in 110 ms. The cover goes once the editor
+  has put the note there (`NOTE_PLACED`) and the canvas shows all in view (`canvasStats` `pages.shown`).
+  Until 3.2.6 the first page grew, then the note jumped to where it was left. `--native --only
+  notezoom [--shots <dir>]`: the cover against the note once open (0.25 of 255; 2.5 zoomed in).
+- The pages panel moves the note aside at any zoom (useViewport `moveAside`): fitted to the width it is
+  fitted again; zoomed in, the middle stays the middle; a page wholly in view stays so; all back as it
+  closes. Until 3.2.6 only a note fitted to the width moved. `--native --only glass`.
 - A long page goes to Rust's copy in parts (rustCore `docSendWhole`, `more`): its blocks at once,
   its strokes once the note's ink is drawn. One call of 21 MB held the main thread 0.67 s (CPU 4x)
   as the bench note opened, and everything asked of Rust after it. Text pictures wait for the

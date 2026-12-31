@@ -1202,6 +1202,9 @@ enum SetReq {
     Restore {
         view: SavedView,
         target: Option<[f64; 2]>,
+        /// The note moving over for a panel beside it.
+        #[serde(default)]
+        smooth: bool,
     },
     ZoomBy {
         f: f64,
@@ -1251,19 +1254,21 @@ pub fn viewport_set(meta: &str) -> Result<(String, Vec<u8>), String> {
         let reset_drawn = match req {
             SetReq::ScrollTo { smooth, .. } => !smooth,
             SetReq::Pull { animate, .. } => !animate,
-            SetReq::FitWidth { smooth, .. } | SetReq::ZoomToRect { smooth, .. } | SetReq::ZoomBy { smooth, .. } => !smooth,
+            SetReq::FitWidth { smooth, .. } | SetReq::ZoomToRect { smooth, .. } | SetReq::ZoomBy { smooth, .. } | SetReq::Restore { smooth, .. } => {
+                !smooth
+            }
             _ => true,
         };
         let eased = matches!(
             req,
-            SetReq::FitWidth { smooth: true, .. } | SetReq::ZoomToRect { smooth: true, .. } | SetReq::ZoomBy { smooth: true, .. }
+            SetReq::FitWidth { smooth: true, .. } | SetReq::ZoomToRect { smooth: true, .. } | SetReq::ZoomBy { smooth: true, .. } | SetReq::Restore { smooth: true, .. }
         );
         // What the last frame showed: before a new size of the view, when that has just come.
         let from = v.resized.take().filter(|(_, at)| t * 1000.0 - at < RESIZED_MS).map_or(vp.shown_at(), |(c, _)| c);
         match req {
             SetReq::FitWidth { target, .. } => vp.fit_width(pair(target)),
             SetReq::ZoomToRect { rect, .. } => vp.zoom_to_rect(rect),
-            SetReq::Restore { view, target } => vp.restore(view, pair(target)),
+            SetReq::Restore { view, target, .. } => vp.restore(view, pair(target)),
             SetReq::ZoomBy { f, .. } => vp.zoom_by(f),
             SetReq::ZoomAt { f, sx, sy } => vp.zoom_at(f, sx, sy),
             SetReq::SetView { z, anchor, floor } => vp.set_view(

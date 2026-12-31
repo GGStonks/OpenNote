@@ -26,7 +26,7 @@ import { AudioRecorder } from './AudioRecorder';
 import { dialog } from './Dialog';
 import { toast } from './Toast';
 import { GestureBus } from '../editor/gestures';
-import { MAX_ZOOM, PULL_THRESHOLD, SavedView, useViewport } from '../editor/useViewport';
+import { MAX_ZOOM, PULL_THRESHOLD, useViewport } from '../editor/useViewport';
 import { Selection, computeBounds, isEmptySelection, removeSelection, textHeight } from '../editor/selection';
 import { AppSettings, saveSettings } from '../settings';
 import { THEMES } from '../theme';
@@ -58,14 +58,11 @@ import { pdfPrintReady } from './PdfBackground';
 import { printedBackground } from '../services/pdf';
 import { importPdf } from '../import/pdf';
 import { useBack } from '../services/backStack';
+import { BAR_ROOM, PAD, PAGES_KEY, roomAbove, savedNoteView, saveNoteView } from '../editor/noteView';
+import { NOTE_PLACED } from './noteZoom';
 
-/** Margin around the surface (content px). */
-const PAD = 8;
-/** The screen's top the bars take (Toolbar: 12 px from the edge, 58 high, and air), above the safe area. */
-const BAR_ROOM = 78;
 /** Space below the last page for the "pull to add a page" hint. */
 const TAIL = 88;
-const PAGES_KEY = 'opennote_pages_panel';
 
 /** Pull indicator below the note: grows with the pull; at the threshold a page is added. */
 const PullIndicator: React.FC<{ bind: (set: (d: number) => void) => void }> = ({ bind }) => {
@@ -242,32 +239,6 @@ function loadToolPrefs(settings: AppSettings): ToolSettings {
 }
 
 /** The print layout's @page name for a page size (a CSS identifier: hundredths of a px, no dots). */
-/** Where each note was left (its view), most recent last; kept for this many notes. */
-const VIEWS_KEY = 'opennote_note_views_v1';
-const VIEWS_KEPT = 200;
-function readViews(): Record<string, SavedView & { at: number }> {
-  try {
-    const v = JSON.parse(localStorage.getItem(VIEWS_KEY) ?? '{}');
-    return v && typeof v === 'object' ? v : {};
-  } catch {
-    return {};
-  }
-}
-function savedNoteView(id: string): SavedView | null {
-  return readViews()[id] ?? null;
-}
-function saveNoteView(id: string, v: SavedView) {
-  const all = readViews();
-  all[id] = { zoom: Math.round(v.zoom * 1e4) / 1e4, cx: Math.round(v.cx * 10) / 10, cy: Math.round(v.cy * 10) / 10, fit: v.fit, at: Date.now() };
-  const ids = Object.keys(all).sort((a, b) => all[b].at - all[a].at);
-  for (const old of ids.slice(VIEWS_KEPT)) delete all[old];
-  try {
-    localStorage.setItem(VIEWS_KEY, JSON.stringify(all));
-  } catch {
-    /* full: not remembered */
-  }
-}
-
 /** Most pages printed together in one PDF export print (a long note is printed in parts). */
 const PRINT_RUN = 20;
 
@@ -294,7 +265,7 @@ export const Editor: React.FC<EditorProps> = ({ note, settings, setSettings, onS
    * The content's room above the first page, so that a note opens with its top line clear of the
    * bars: their height at the fit zoom. Kept while the note is open: nothing moves with the zoom.
    */
-  const [top] = useState(() => (safeInsets().top + BAR_ROOM) / Math.max(0.2, (window.innerWidth - 2 * FIT_MARGIN) / sl.sheets[0].width));
+  const [top] = useState(() => roomAbove(sl.sheets[0]));
   /** In the zoomed content: the surface sits at (PAD, top); room below it for the pull hint. */
   const layout = useMemo(() => ({ contentWidth: sl.width + PAD * 2, bottom: top + sl.height, totalHeight: top + sl.height + PAD + TAIL }), [sl, top]);
   const keyboard = useKeyboard();
@@ -657,6 +628,7 @@ export const Editor: React.FC<EditorProps> = ({ note, settings, setSettings, onS
         const v = savedNoteView(note.id);
         if (v) restoreView(v);
         viewRestored.current = true;
+        window.dispatchEvent(new Event(NOTE_PLACED));
       });
     });
     return () => cancelAnimationFrame(raf);

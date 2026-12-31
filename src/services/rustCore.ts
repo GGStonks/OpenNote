@@ -1584,8 +1584,8 @@ export async function rustTextPicture(page: NotePage, block: TextBlock, ink: str
  */
 type TextCheck = { app: string; same: number; differ: number; last: string };
 const TEXT_CHECK_KEY = 'opennote_text_check_v1';
-/** Boxes that must come out as WebKit's, none differing, before Rust draws the text boxes. */
-const TEXT_CHECK_MIN = 8;
+/** Boxes that must come out as WebKit's, none differing, before Rust draws one not checked itself. */
+const TEXT_CHECK_MIN = 3;
 
 function textCheckState(): TextCheck {
   try {
@@ -1598,7 +1598,7 @@ function textCheckState(): TextCheck {
 }
 
 /**
- * Rust draws the text boxes (rustTextPicture) once this device's check found its lines WebKit's on
+ * Rust draws a box it has not checked itself (`rustDrawsText`) once this device's check found its lines WebKit's on
  * `TEXT_CHECK_MIN` boxes and none differing; localStorage `opennote_rust_text` '1' / '0' overrides
  * (the benches, Diagnostics).
  */
@@ -1609,8 +1609,22 @@ export function textTrusted(): boolean {
   return s.differ === 0 && s.same >= TEXT_CHECK_MIN;
 }
 
-/** Boxes checked this session (a box object is checked once). */
+/** Boxes checked this session (a box object is checked once), and whether Rust laid each out as WebKit. */
 const textChecked = new WeakSet<TextBlock>();
+const textSame = new WeakMap<TextBlock, boolean>();
+export const textWasChecked = (block: TextBlock) => textChecked.has(block);
+
+/**
+ * Who draws a text box: Rust once its own check found its lines WebKit's, never when they differ.
+ * Not checked yet (no element of its own near the view, or turned): as this device's boxes came out
+ * so far (`textTrusted`). Until 3.2.7 every box waited for eight checked ones, so a note with a few
+ * was always drawn from the web view's bitmaps: soft while zooming, late while scrolling.
+ */
+export function rustDrawsText(block: TextBlock): boolean {
+  const force = localStorage.getItem('opennote_rust_text');
+  if (force === '1' || force === '0') return force === '1';
+  return textSame.get(block) ?? textTrusted();
+}
 
 function defaultTextFonts(): Record<string, string> {
   return Object.fromEntries(TEXT_FONTS.map((f) => [f.id, f.css]));
@@ -1721,19 +1735,25 @@ export async function rustTextEdit(
 /**
  * Checks a text box (once per box object): Rust lays it out from its copy with the device's fonts
  * (crates/native `textCheck`) against where WebKit started its lines (`lines`, measured by the
- * page on its own element); counted in TextCheck, a difference logged (`text-check`).
+ * page on its own element); counted in TextCheck, a difference logged (`text-check`). What was
+ * found is kept for that box (`textFound`), which Rust then draws whatever the count says.
  */
 export async function textCheck(page: NotePage, block: TextBlock, fonts: Record<string, string>, lines: () => number[][] | null): Promise<void> {
   if (textChecked.has(block) || !docOn || !(await rustMethods()).has('textCheck')) return;
-  textChecked.add(block);
+  // No element yet (a box far from the view): asked again once it has one.
   const measured = lines();
   if (!measured) return;
   docFlush();
   await docTail;
-  if (docHeld.get(page.id) !== page) return;
+  if (docHeld.get(page.id) !== page || textChecked.has(block)) return;
+  textChecked.add(block);
   try {
     const { meta } = await rustCall('textCheck', { pageId: page.id, id: block.id, fonts, lines: measured });
-    if (meta.held === false) return;
+    if (meta.held === false) {
+      textChecked.delete(block);
+      return;
+    }
+    textSame.set(block, meta.same === true);
     const s = textCheckState();
     if (meta.same === true) s.same++;
     else {
@@ -2249,7 +2269,7 @@ export type RustViewportOp =
   // `smooth`: reached on the release's spring from what is shown.
   | { op: 'fitWidth'; target?: [number, number] | null; smooth?: boolean }
   | { op: 'zoomToRect'; rect: [number, number, number, number]; smooth?: boolean }
-  | { op: 'restore'; view: { zoom: number; cx: number; cy: number; fit: 'width' | 'page' | null }; target?: [number, number] | null }
+  | { op: 'restore'; view: { zoom: number; cx: number; cy: number; fit: 'width' | 'page' | null }; target?: [number, number] | null; smooth?: boolean }
   | { op: 'zoomBy'; f: number; smooth?: boolean }
   | { op: 'zoomAt'; f: number; sx: number; sy: number }
   | { op: 'scroll'; sl: number; st: number; dsl: number; dst: number }

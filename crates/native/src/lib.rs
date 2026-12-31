@@ -465,7 +465,7 @@ pub(crate) fn insert_text_picture(
     if !(w >= 1.0 && h >= 1.0 && w.is_finite() && h.is_finite()) {
         return Err(format!("textPicture: a box of {w} x {h}"));
     }
-    let height = text::lay_out(&b).height + 2.0 * b.padding.map_or(0.0, |p| p[1]);
+    let height = (text::lay_out(&b).height + 2.0 * b.padding.map_or(0.0, |p| p[1])).max(b.min_height);
     let hash = {
         let mut hs = std::collections::hash_map::DefaultHasher::new();
         ("textPicture", serde_json::to_string(&t).unwrap_or_default(), ink, bx.map(f64::to_bits), serde_json::to_string(&b.family).unwrap_or_default()).hash(&mut hs);
@@ -565,6 +565,7 @@ pub(crate) fn box_text(t: &model::TextBlock, ink: &str, fonts: &std::collections
         background: t.background.clone(),
         radius: t.radius.map(|v| v as f32),
         padding,
+        min_height: t.height.unwrap_or(0.0) as f32,
         underline: t.underline == Some(true),
         strike: t.strike == Some(true),
     }

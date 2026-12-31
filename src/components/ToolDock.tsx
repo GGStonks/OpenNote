@@ -1,7 +1,7 @@
 import React, { RefObject, useCallback, useLayoutEffect, useRef, useState } from 'react';
 import { PALM_RADIUS } from '../editor/viewportMath';
 import { haptic } from '../platform';
-import { BOUNCY, Springs, useElastic } from './elastic';
+import { Springs, SpringLook, give, useElastic } from './elastic';
 import { BARS_MOVED, syncGlass, useGlass } from '../services/nativeGlass';
 
 export type DockEdge = 'bottom' | 'left' | 'right';
@@ -54,11 +54,61 @@ const MIDDLE = 0.1;
 
 const baseTransform = (p: DockPrefs) => (p.edge === 'bottom' ? `translateX(${-p.along * 100}%)` : `translateY(${-p.along * 100}%)`);
 
+/** Let go it glides to its place; in the hand it turns as it comes near another side. */
+const LAND: SpringLook = { response: 0.46, damping: 0.68 };
+const TURN: SpringLook = { response: 0.4, damping: 0.7 };
+/** Thrown, it goes to the edge it would have been at this long (s) after. */
+const AHEAD = 0.1;
+/** Another edge must be this much nearer (px) before the bar in the hand turns for it. */
+const KEEP_EDGE = 24;
+/** How far off the screen (px) the bar in the hand can be pulled. */
+const OVER = 60;
+
+const upright = (e: DockEdge) => e !== 'bottom';
+const middle = (r: DOMRect) => ({ x: r.left + r.width / 2, y: r.top + r.height / 2 });
+/** `v` between two bounds, given a little past them as something elastic does. */
+const within = (v: number, lo: number, hi: number) => {
+  if (lo > hi) lo = hi = (lo + hi) / 2;
+  return v < lo ? lo + give(v - lo, OVER) : v > hi ? hi + give(v - hi, OVER) : v;
+};
+
+/** The bar as it was before it changes: where its middle was, how long it was, which way it lay. */
+interface Before {
+  x: number;
+  y: number;
+  long: number;
+  turn: number;
+  prefs: DockPrefs;
+}
+interface Drag {
+  at: number;
+  dx: number;
+  dy: number;
+  id: number;
+  x: number;
+  y: number;
+  on: boolean;
+  hold: boolean;
+  pull: boolean;
+  stop: () => void;
+  /** Once loose: the finger's place on the bar from its middle, the bar's middle at rest, its length. */
+  grip: { x: number; y: number };
+  rest: { x: number; y: number };
+  long: number;
+  short: number;
+  /** The edge it would go to now. */
+  edge: DockEdge;
+}
+
 /**
  * The tool dock's glass bar, moved as iPadOS's Pencil palette is: dragged, it goes to the nearest of
  * the bottom, left and right edges, at the place along it where it was let go. Its grabber and its rim
  * drag it at once, and so does a finger pulling it away from its line of tools; along the tools it must
  * be held first, so a hand resting on it or a swipe over them leaves it where it is.
+ *
+ * It turns in the hand, its icons upright, as it comes near an edge it stands along the other way, and
+ * glides from exactly there to its place. While it moves it wears a veil of its own (index.css): the
+ * canvas's glass follows the page a frame or two late, and shook around the tools.
  */
 export const DockFrame: React.FC<{
   dockRef: RefObject<HTMLDivElement | null>;
@@ -68,46 +118,89 @@ export const DockFrame: React.FC<{
   children: React.ReactNode;
 }> = ({ dockRef, prefs, onPrefs, onDragStart, children }) => {
   const area = useRef<HTMLDivElement>(null);
-  const from = useRef<DOMRect | null>(null);
+  const from = useRef<Before | null>(null);
   /** The finger's speed as it let go (px a second). */
   const thrown = useRef<number[]>([0, 0]);
-  const drag = useRef<{ at: number; dx: number; dy: number; id: number; x: number; y: number; on: boolean; hold: boolean; pull: boolean; stop: () => void } | null>(null);
+  const drag = useRef<Drag | null>(null);
+  /** How the bar is drawn off its rest: its middle moved (px), turned (degrees, clockwise). */
+  const pose = useRef({ x: 0, y: 0, turn: 0 });
+  const glide = useRef<Springs | null>(null);
+  const turning = useRef<Springs | null>(null);
   useGlass(dockRef);
   useElastic(dockRef, baseTransform(prefs));
 
-  // Let go: it glides from where the finger left it to its new place.
+  const paint = (x: number, y: number, turn: number) => {
+    const el = dockRef.current;
+    pose.current = { x, y, turn };
+    if (!el) return;
+    el.style.transform = `translate(${x.toFixed(2)}px, ${y.toFixed(2)}px) ${baseTransform(prefs)} rotate(${turn.toFixed(2)}deg)`;
+    el.style.setProperty('--turn', `${turn.toFixed(2)}deg`);
+  };
+  const settled = () => {
+    const el = dockRef.current;
+    pose.current = { x: 0, y: 0, turn: 0 };
+    if (!el) return;
+    for (const k of ['width', 'height', 'overflow', 'justify-content', '--turn']) el.style.removeProperty(k);
+    el.style.transform = baseTransform(prefs);
+    delete el.dataset.gliding;
+    delete el.dataset.rest;
+    syncGlass();
+    window.dispatchEvent(new Event(BARS_MOVED));
+  };
+  /** The bar as it stands now, for what comes next to start from. */
+  const asItIs = (): Before | null => {
+    const el = dockRef.current;
+    return el && { ...middle(el.getBoundingClientRect()), long: Math.max(el.offsetWidth, el.offsetHeight), turn: pose.current.turn, prefs };
+  };
+
+  // Its place, its side or its size changed: it glides there from how it stood (as the finger left it,
+  // or as it was when touched), turning and growing on the way.
   useLayoutEffect(() => {
     const el = dockRef.current, a = from.current;
     from.current = null;
-    const rest = () => {
-      delete el?.dataset.gliding;
-      delete el?.dataset.rest;
-      syncGlass();
-      window.dispatchEvent(new Event(BARS_MOVED));
-    };
-    if (!el || !a) return rest();
-    const b = el.getBoundingClientRect(), base = baseTransform(prefs);
-    const dx = a.left + a.width / 2 - b.left - b.width / 2, dy = a.top + a.height / 2 - b.top - b.height / 2;
+    if (!el || !a) return settled();
+    const base = baseTransform(prefs), up = upright(prefs.edge);
+    el.dataset.gliding = '';
     // Where it comes to rest: a menu opened meanwhile is placed for there (onScreen.tsx).
     el.dataset.rest = base;
-    // It springs there from the finger's own speed, as glass let go does.
-    const glide = new Springs([dx, dy], ([x, y]) => {
-      el.style.transform = `translate(${x.toFixed(2)}px, ${y.toFixed(2)}px) ${base}`;
-      syncGlass();
-    }, rest, 0.2);
-    glide.to([0, 0], BOUNCY, thrown.current);
-    return () => {
-      glide.stop();
-      delete el.dataset.rest;
-      el.style.transform = base;
-    };
-  }, [prefs, dockRef]);
+    el.style.transform = base;
+    const long = Math.max(el.offsetWidth, el.offsetHeight), grows = Math.abs(a.long - long) > 4;
+    const size = (v: number) => el.style.setProperty(up ? 'height' : 'width', `${v.toFixed(1)}px`);
+    if (grows) {
+      el.style.overflow = 'hidden';
+      el.style.justifyContent = 'center';
+      size(a.long);
+      if (a.prefs.min !== prefs.min) for (const c of el.children) c.animate?.([{ opacity: 0 }, { opacity: 1 }], { duration: 220, easing: 'ease-out' });
+    }
+    const b = middle(el.getBoundingClientRect());
+    const turn = prefs.min || a.prefs.min ? 0 : a.turn + 90 * (Number(upright(a.prefs.edge)) - Number(up));
+    const g = new Springs([a.x - b.x, a.y - b.y, turn, a.long], ([x, y, t, l]) => {
+      paint(x, y, t);
+      if (grows) size(Math.min(l, Math.max(long, a.long)));
+    }, settled, 0.2);
+    glide.current = g;
+    paint(a.x - b.x, a.y - b.y, turn);
+    syncGlass();
+    // From the finger's own speed, as glass let go does.
+    g.to([0, 0, 0, long], LAND, [...thrown.current, turning.current?.speed[0] ?? 0, 0]);
+    thrown.current = [0, 0];
+    turning.current = null;
+    return () => g.stop();
+  }, [prefs, dockRef]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  useLayoutEffect(() => () => drag.current?.stop(), []);
+  useLayoutEffect(() => () => {
+    drag.current?.stop();
+    turning.current?.stop();
+  }, []);
 
   // Heard on the window: a fast first step already leaves the bar, and capturing the pointer before
   // it is a drag would take the tap from the tool under it.
   const press = (e: React.PointerEvent) => {
+    // A tap may shrink it, open it or send it to another edge (its menu): from how it stands now.
+    if (!drag.current) {
+      const now = (from.current = asItIs());
+      window.addEventListener('pointerdown', () => from.current === now && (from.current = null), { capture: true, once: true });
+    }
     if (drag.current || (e.target as Element).closest('[data-ui-panel]') || (e.pointerType === 'mouse' && e.button !== 0)) return;
     if (e.pointerType === 'touch' && Math.max(e.width, e.height) / 2 >= PALM_RADIUS) return;
     const grabber = e.target === e.currentTarget || !!(e.target as Element).closest('[data-dock-grabber]');
@@ -123,7 +216,7 @@ export const DockFrame: React.FC<{
       window.removeEventListener('pointercancel', end);
     };
     thrown.current = [0, 0];
-    drag.current = { at: performance.now(), dx: 0, dy: 0, id: e.pointerId, x: e.clientX, y: e.clientY, on: false, hold: !grabber, pull: e.pointerType !== 'pen', stop };
+    drag.current = { at: performance.now(), dx: 0, dy: 0, id: e.pointerId, x: e.clientX, y: e.clientY, on: false, hold: !grabber, pull: e.pointerType !== 'pen', stop, grip: { x: 0, y: 0 }, rest: { x: 0, y: 0 }, long: 0, short: 0, edge: prefs.edge };
     window.addEventListener('pointermove', move);
     window.addEventListener('pointerup', end);
     window.addEventListener('pointercancel', end);
@@ -137,9 +230,41 @@ export const DockFrame: React.FC<{
     } catch {
       // the pointer is gone already: its end follows
     }
+    // Taken where it is, still gliding or leaning after the finger too.
+    glide.current?.stop();
+    const c = middle(el.getBoundingClientRect()), a = (-pose.current.turn * Math.PI) / 180, turn = pose.current.turn;
+    const gx = d.x + d.dx - c.x, gy = d.y + d.dy - c.y;
+    d.grip = { x: gx * Math.cos(a) - gy * Math.sin(a), y: gx * Math.sin(a) + gy * Math.cos(a) };
+    for (const k of ['width', 'height', 'overflow', 'justify-content']) el.style.removeProperty(k);
+    el.style.transform = baseTransform(prefs);
+    d.rest = middle(el.getBoundingClientRect());
+    d.long = Math.max(el.offsetWidth, el.offsetHeight);
+    d.short = Math.min(el.offsetWidth, el.offsetHeight);
+    delete el.dataset.gliding;
     el.dataset.loose = '';
+    turning.current = new Springs([turn], ([t]) => follow(t), undefined, 0.1);
+    turning.current.to([0], TURN);
+    follow(turn);
+    syncGlass();
     haptic('light');
     onDragStart();
+  };
+  /** The bar where the finger has it, turned by `turn` about it, kept on the screen. */
+  const follow = (turn: number) => {
+    const d = drag.current, box = area.current?.getBoundingClientRect();
+    if (!d?.on || !box) return;
+    const a = (turn * Math.PI) / 180, c = Math.cos(a), s = Math.sin(a);
+    const [w, h] = upright(prefs.edge) ? [d.short, d.long] : [d.long, d.short];
+    const hw = (w * Math.abs(c) + h * Math.abs(s)) / 2, hh = (w * Math.abs(s) + h * Math.abs(c)) / 2;
+    const x = within(d.x + d.dx - d.grip.x * c + d.grip.y * s, box.left + hw, box.right - hw);
+    const y = within(d.y + d.dy - d.grip.x * s - d.grip.y * c, box.top + hh, box.bottom - hh);
+    paint(x - d.rest.x, y - d.rest.y, turn);
+  };
+  /** The nearest edge to the finger, or where it was thrown; the one it is for unless clearly nearer. */
+  const nearest = (d: Drag, ahead = 0): DockEdge => {
+    const a = area.current!.getBoundingClientRect(), x = d.x + d.dx + thrown.current[0] * ahead, y = d.y + d.dy + thrown.current[1] * ahead;
+    const far = (e: DockEdge) => (e === 'bottom' ? a.bottom - y : e === 'left' ? x - a.left : a.right - x) - (e === d.edge ? KEEP_EDGE : 0);
+    return (['bottom', 'left', 'right'] as DockEdge[]).sort((p, q) => far(p) - far(q))[0];
   };
   const move = (e: PointerEvent) => {
     const d = drag.current, el = dockRef.current;
@@ -157,6 +282,7 @@ export const DockFrame: React.FC<{
         }
         if (across < PULL) return;
       }
+      Object.assign(d, { dx, dy });
       begin();
     }
     // Its speed over the last tenth of a second or so.
@@ -164,8 +290,13 @@ export const DockFrame: React.FC<{
     const most = (v: number) => Math.max(-2400, Math.min(2400, v));
     thrown.current = [most(thrown.current[0] + ((dx - d.dx) / dt - thrown.current[0]) * k), most(thrown.current[1] + ((dy - d.dy) / dt - thrown.current[1]) * k)];
     Object.assign(d, { at: now, dx, dy });
-    el.style.transform = `translate(${dx}px, ${dy}px) ${baseTransform(prefs)}`;
-    syncGlass();
+    const edge = nearest(d);
+    if (upright(edge) !== upright(d.edge) && !prefs.min) {
+      haptic('light');
+      turning.current?.to([90 * (Number(upright(edge)) - Number(upright(prefs.edge)))], TURN);
+    }
+    d.edge = edge;
+    follow(pose.current.turn);
   };
   const end = (e: PointerEvent) => {
     const d = drag.current, el = dockRef.current;
@@ -181,15 +312,13 @@ export const DockFrame: React.FC<{
     const eat = (ev: Event) => { ev.stopPropagation(); ev.preventDefault(); };
     window.addEventListener('click', eat, { capture: true, once: true });
     setTimeout(() => window.removeEventListener('click', eat, { capture: true }), 60);
-    const r = el.getBoundingClientRect(), a = area.current!.getBoundingClientRect();
-    el.style.transform = baseTransform(prefs);
-    from.current = r;
+    turning.current?.stop();
+    from.current = asItIs();
     if (e.type === 'pointercancel') return onPrefs({});
-    const toEdge: [DockEdge, number][] = [['bottom', a.bottom - e.clientY], ['left', e.clientX - a.left], ['right', a.right - e.clientX]];
-    const edge = toEdge.sort((x, y) => x[1] - y[1])[0][0];
-    const long = Math.max(r.width, r.height), flat = edge === 'bottom';
-    const room = (flat ? a.width : a.height) - long;
-    const at = (flat ? r.left + r.width / 2 - a.left : r.top + r.height / 2 - a.top) - long / 2;
+    const edge = nearest(d, AHEAD), flat = !upright(edge);
+    const a = area.current!.getBoundingClientRect(), c = from.current!;
+    const room = (flat ? a.width : a.height) - d.long;
+    const at = (flat ? c.x - a.left : c.y - a.top) - d.long / 2;
     const along = room > 1 ? Math.min(1, Math.max(0, at / room)) : 0.5;
     onPrefs({ edge, along: Math.abs(along - 0.5) < MIDDLE ? 0.5 : along });
   };

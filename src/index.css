@@ -135,11 +135,16 @@
 }
 /* The ink drawn natively under the page, where no backdrop filter sees it (services/nativeGlass.ts):
    a denser fill until the canvas draws the glass there, clear. */
-/* The tool dock held and loose (ToolDock.tsx): it can be dragged now. */
-.glass-pill[data-loose] {
-  scale: 1.04;
-  transition: scale 0.15s ease-out;
+/* The tool dock held and loose (ToolDock.tsx): it can be dragged now. Turned in the hand (--turn),
+   its tools stay upright. */
+.glass-pill[data-loose] { scale: 1.04; }
+.glass-pill[data-tool-dock] { transition: scale 0.2s ease-out, background-color 0.25s; }
+.glass-pill[data-loose], .glass-pill[data-gliding] { will-change: transform; }
+.glass-pill[data-loose] button:not([data-dock-grabber]), .glass-pill[data-gliding] button:not([data-dock-grabber]) {
+  transform: rotate(calc(-1 * var(--turn, 0deg)));
+  transition: none;
 }
+.glass-pill[data-gliding] .glass-panel button:not([data-dock-grabber]) { transform: none; }
 html.canvas-behind .glass-pill {
   background: var(--ui-glass-dense);
 }
@@ -149,6 +154,13 @@ html.canvas-glass .glass-pill[data-glass] {
   backdrop-filter: none;
   /* The same on light paper in every theme: the dark themes' lay as a stain on it. */
   box-shadow: 0 6px 20px rgba(0, 0, 0, 0.10), 0 1px 4px rgba(0, 0, 0, 0.07);
+}
+/* Moving, a veil instead: the canvas's glass comes a frame or two after the page. */
+html.canvas-glass .glass-pill[data-glass][data-loose], html.canvas-glass .glass-pill[data-glass][data-gliding] {
+  background-color: rgba(255, 255, 255, 0.72);
+}
+html.canvas-glass.dark .glass-pill[data-glass][data-loose], html.canvas-glass.dark .glass-pill[data-glass][data-gliding] {
+  background-color: rgba(28, 28, 30, 0.66);
 }
 /* Its labels, each in the shade that reads on what is under it (services/nativeGlass.ts). A colour
    taken from the bar gives way to any the label has of its own. */
@@ -264,6 +276,8 @@ button:where([data-shade='dark']), input:where([data-shade='dark']) { color: rgb
     0 0 0 0.5px rgba(0, 0, 0, 0.12), 0 4px 14px rgba(0, 0, 0, 0.18);
 }
 button:focus-visible, a:focus-visible, [role='slider']:focus-visible { outline: 3px solid rgba(0, 136, 255, 0.55); outline-offset: 2px; }
+/* Inside the dock's strip, which clips what stands out of it. */
+[data-tool-dock] button:focus-visible { outline-offset: -3px; }
 
 /* The system's accessibility settings (iOS: Settings > Accessibility). */
 @media (prefers-reduced-motion: reduce) {

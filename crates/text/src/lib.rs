@@ -99,6 +99,10 @@ pub struct BoxText {
     pub radius: Option<f32>,
     #[serde(default)]
     pub padding: Option<[f32; 2]>,
+    /// The height the box was given with its handles, its padding in it (CSS min-height): its
+    /// background reaches as far, however little is written in it.
+    #[serde(default)]
+    pub min_height: f32,
     /// The box's own underline and strike-through (its runs may override them).
     #[serde(default)]
     pub underline: bool,
@@ -805,7 +809,7 @@ mod tests {
     #[test]
     fn wraps_at_spaces_breaks_long_words_and_keeps_paragraphs() {
         let f = family();
-        let b = BoxText { text: "one two three four five six seven\n\nsupercalifragilisticexpialidocious".into(), width: 80.0, font_size: 16.0, line_height: 1.35, family: f, weight: 400, italic: false, align: None, paras: vec![], spans: vec![], color: None, background: None, radius: None, padding: None, underline: false, strike: false };
+        let b = BoxText { text: "one two three four five six seven\n\nsupercalifragilisticexpialidocious".into(), width: 80.0, font_size: 16.0, line_height: 1.35, family: f, weight: 400, italic: false, align: None, paras: vec![], spans: vec![], color: None, background: None, radius: None, padding: None, min_height: 0.0, underline: false, strike: false };
         let l = lay_out(&b);
         assert_eq!(l.lines.len(), 3, "{l:?}");
         assert!(l.lines[0].len() >= 3, "wrapped at spaces: {l:?}");
@@ -860,7 +864,7 @@ mod tests {
             color: Some("#111827".into()),
             background: None,
             radius: None,
-            padding: Some([8.0, 6.0]),
+            padding: Some([8.0, 6.0]), min_height: 0.0,
             underline: false,
             strike: false,
         };
@@ -894,5 +898,18 @@ mod tests {
         assert_eq!(b.spans[0].start, 0);
         assert_eq!(b.spans[0].end, 5);
         assert!(b.text.starts_with("Hello\nnext world"));
+    }
+
+    /// A box the page made taller than its text keeps that height: its background was drawn short.
+    #[test]
+    fn a_box_is_as_tall_as_the_page_made_it() {
+        let b = |min_height: f32| -> BoxText {
+            serde_json::from_value(serde_json::json!({
+                "text": "one", "width": 100.0, "fontSize": 16.0, "lineHeight": 1.35, "family": "sans-serif",
+                "background": "#dddddd", "minHeight": min_height,
+            })).unwrap()
+        };
+        let (own, taller) = (render(&b(0.0), 1.0, (0.0, 0.0)), render(&b(90.0), 1.0, (0.0, 0.0)));
+        assert!(own.height < 40 && taller.height == 90, "{} {}", own.height, taller.height);
     }
 }

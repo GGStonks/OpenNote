@@ -17,6 +17,9 @@ export const BOUNCY: SpringLook = { response: 0.42, damping: 0.62 };
 /** Under the finger: quick, hardly past its place. */
 export const SNAPPY: SpringLook = { response: 0.24, damping: 0.86 };
 
+/** The glass's own body, stretched by speed: it runs on past its shape a few times as it stops. */
+export const JELLY: SpringLook = { response: 0.36, damping: 0.3 };
+
 export const reducedMotion = () => window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
 /** Where a spring let go at `x` (from its rest) at `v` per s is after `t` s, and its speed. */
@@ -65,6 +68,11 @@ export class Springs {
     this.x = [...x];
     this.goal = [...x];
     this.v = x.map(() => 0);
+  }
+
+  /** How fast each goes now, per s. */
+  get speed(): readonly number[] {
+    return this.v;
   }
 
   stop(): void {
