@@ -22,6 +22,7 @@ import {
 } from '../library';
 import { useBack } from '../services/backStack';
 import { dialog } from './Dialog';
+import { BTN_PRIMARY, BTN_SECONDARY, GLASS } from './look';
 
 /** Pages of a note (not counting the blank page the note always ends with). */
 const pageCountOf = (n: NoteDocument) => (n.sheets?.length ? printedSheets(n).length : 1);
@@ -722,7 +723,7 @@ export const LibraryView: React.FC<LibraryViewProps> = (p) => {
           </GlassButton>
           <button
             onClick={() => importRef.current?.click()}
-            className="flex items-center gap-2 px-5 h-11 rounded-full desk-button text-gray-900 dark:text-gray-100 font-semibold text-[15px] active:scale-95 transition"
+            className="glass-button rounded-full flex items-center gap-2 px-5 h-11 font-semibold text-[15px]"
           >
             <Upload className="w-4 h-4" strokeWidth={1.75} /> Import a file
           </button>
@@ -956,7 +957,7 @@ export const LibraryView: React.FC<LibraryViewProps> = (p) => {
       >
         <Hash className="w-4 h-4 text-gray-400" />
         <input value={newTagName} onChange={(e) => setNewTagName(e.target.value)} placeholder="New tag" className="flex-1 min-w-0 text-sm px-2 py-1.5 bg-gray-50 dark:bg-ui-raised border border-gray-200 dark:border-gray-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500 select-text" />
-        <button type="submit" className="px-3 py-1.5 bg-blue-600 text-white text-sm font-semibold rounded-lg">Add</button>
+        <button type="submit" className={`${GLASS} glass-tinted px-4 h-10 text-sm font-semibold`}>Add</button>
       </form>
     </Sheet>
   );
@@ -1035,7 +1036,7 @@ export const LibraryView: React.FC<LibraryViewProps> = (p) => {
             />
             <button
               onClick={() => pdfLatexRef.current?.click()}
-              className="flex items-center justify-center gap-1.5 min-w-[44px] px-3 sm:px-4 h-11 rounded-full text-[15px] font-medium desk-button text-gray-900 dark:text-gray-100"
+              className="flex items-center justify-center gap-1.5 min-w-[44px] px-3 sm:px-4 h-11 rounded-full text-[15px] font-medium glass-button"
               title="Convert a PDF file to LaTeX (.tex) using Qwen4"
               aria-label="PDF to LaTeX via Qwen4"
             >
@@ -1045,7 +1046,7 @@ export const LibraryView: React.FC<LibraryViewProps> = (p) => {
             <div className="relative" onClick={(e) => e.stopPropagation()}>
               <button
                 onClick={() => { const open = !filterOpen; closeMenus(); setFilterOpen(open); }}
-                className={`relative flex items-center justify-center gap-1.5 min-w-[44px] px-3 sm:px-4 h-11 rounded-full text-[15px] font-medium desk-button ${filterOn ? 'text-blue-600 dark:text-blue-400' : 'text-gray-900 dark:text-gray-100'}`}
+                className={`relative flex items-center justify-center gap-1.5 min-w-[44px] px-3 sm:px-4 h-11 rounded-full text-[15px] font-medium glass-button ${filterOn ? '!text-blue-600 dark:!text-blue-400' : 'text-gray-900 dark:text-gray-100'}`}
                 title="Sort and filter"
                 aria-label="Sort and filter"
                 aria-expanded={filterOpen}
@@ -1068,7 +1069,7 @@ export const LibraryView: React.FC<LibraryViewProps> = (p) => {
       <button
         onClick={(e) => { e.stopPropagation(); p.onOpenSettings(); }}
         data-cutout-clear
-        className={`absolute z-50 flex items-center gap-2.5 h-11 text-[15px] text-gray-900 dark:text-gray-100 ${sidebarShown ? 'left-[calc(1.25rem+var(--sa-left))] bottom-[calc(1.25rem+var(--sa-bottom))] w-64 px-3 rounded-2xl bg-ui-panel hover:bg-gray-100 dark:hover:bg-ui-raised' : 'left-[calc(1.25rem+var(--sa-left))] bottom-[calc(1.625rem+var(--sa-bottom))] w-11 justify-center rounded-full desk-button'}`}
+        className={`absolute z-50 flex items-center gap-2.5 h-11 text-[15px] text-gray-900 dark:text-gray-100 ${sidebarShown ? 'left-[calc(1.25rem+var(--sa-left))] bottom-[calc(1.25rem+var(--sa-bottom))] w-64 px-3 rounded-2xl bg-ui-panel hover:bg-gray-100 dark:hover:bg-ui-raised' : 'left-[calc(1.25rem+var(--sa-left))] bottom-[calc(1.625rem+var(--sa-bottom))] w-11 justify-center rounded-full glass-button'}`}
         title="Settings"
       >
         <SettingsIcon className={sidebarShown ? 'w-4 h-4' : 'w-5 h-5'} />
@@ -1177,7 +1178,7 @@ export const LibraryView: React.FC<LibraryViewProps> = (p) => {
                 <button
                   type="button"
                   onClick={closePdfLatex}
-                  className="w-full h-10 rounded-xl bg-gray-100 dark:bg-ui-raised text-sm font-semibold text-gray-700 dark:text-gray-200 hover:bg-gray-200 dark:hover:bg-ui-high transition"
+                  className={`${BTN_SECONDARY} w-full`}
                 >
                   Cancel conversion
                 </button>
@@ -1192,7 +1193,7 @@ export const LibraryView: React.FC<LibraryViewProps> = (p) => {
                 <button
                   type="button"
                   onClick={closePdfLatex}
-                  className="w-full h-10 rounded-xl bg-gray-100 dark:bg-ui-raised text-sm font-semibold text-gray-700 dark:text-gray-200"
+                  className={`${BTN_SECONDARY} w-full`}
                 >
                   Close
                 </button>
@@ -1220,14 +1221,14 @@ export const LibraryView: React.FC<LibraryViewProps> = (p) => {
                     <button
                       type="button"
                       onClick={() => void savePdfLatexResult('save')}
-                      className="flex-1 flex items-center justify-center gap-2 h-10 rounded-xl text-sm font-semibold bg-gray-100 text-gray-800 active:bg-gray-200 dark:bg-ui-raised dark:text-gray-100"
+                      className={`${BTN_SECONDARY} flex-1`}
                     >
                       <FolderDown className="w-4 h-4" /> Save to…
                     </button>
                     <button
                       type="button"
                       onClick={() => void savePdfLatexResult('share')}
-                      className="flex-1 flex items-center justify-center gap-2 h-10 rounded-xl text-sm font-semibold bg-blue-600 text-white active:bg-blue-700"
+                      className={`${BTN_PRIMARY} flex-1`}
                     >
                       <Share2 className="w-4 h-4" /> Share .tex
                     </button>
@@ -1236,7 +1237,7 @@ export const LibraryView: React.FC<LibraryViewProps> = (p) => {
                   <button
                     type="button"
                     onClick={() => void savePdfLatexResult()}
-                    className="w-full flex items-center justify-center gap-2 h-10 rounded-xl text-sm font-semibold bg-blue-600 text-white hover:bg-blue-700 transition"
+                    className={`${BTN_PRIMARY} w-full`}
                   >
                     <Download className="w-4 h-4" /> Save {pdfLatexJob.title}.tex
                   </button>

@@ -4,8 +4,7 @@ import { syncGlass } from '../services/nativeGlass';
 
 /**
  * How the glass moves, as iOS's Liquid Glass does: it gives a little under the finger, leans and
- * stretches towards where the finger goes, and springs back past its place once or twice when let
- * go. One damped spring (SwiftUI's terms: `response`, the period in s; `damping`, 1 no overshoot)
+ * stretches towards where the finger goes, and springs back when let go, barely past its place. One damped spring (SwiftUI's terms: `response`, the period in s; `damping`, 1 no overshoot)
  * worked out from the time, so it moves alike at 60 and 120 Hz and after a dropped frame.
  */
 export interface SpringLook {
@@ -13,12 +12,12 @@ export interface SpringLook {
   damping: number;
 }
 /** Let go: a bar, a knob. */
-export const BOUNCY: SpringLook = { response: 0.42, damping: 0.62 };
+export const BOUNCY: SpringLook = { response: 0.38, damping: 0.78 };
 /** Under the finger: quick, hardly past its place. */
-export const SNAPPY: SpringLook = { response: 0.24, damping: 0.86 };
+export const SNAPPY: SpringLook = { response: 0.24, damping: 0.92 };
 
-/** The glass's own body, stretched by speed: it runs on past its shape a few times as it stops. */
-export const JELLY: SpringLook = { response: 0.36, damping: 0.3 };
+/** The glass's own body, stretched by speed: back in shape as it stops, with one soft give. */
+export const JELLY: SpringLook = { response: 0.3, damping: 0.66 };
 
 export const reducedMotion = () => window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
@@ -81,8 +80,10 @@ export class Springs {
   }
 
   private step(now: number): void {
+    // An event's time is later than the time of the frame it is handled in: never back, or the time
+    // between them counted twice and the glass ran unevenly under a finger.
     const t = this.raf ? Math.min(0.064, Math.max(0, (now - this.at) / 1000)) : 0;
-    this.at = now;
+    this.at = Math.max(this.at, now);
     if (!t) return;
     for (let i = 0; i < this.x.length; i++) {
       const [x, v] = springAt(this.x[i] - this.goal[i], this.v[i], t, this.look);
@@ -104,9 +105,67 @@ export class Springs {
 /** A pull of `d` px as far as something held gives: all of it at first, never more than `most`. */
 export const give = (d: number, most: number) => (d * most) / (Math.abs(d) + most);
 
+/** How long it is stretched by a pull of `d` px: smooth through none (`Math.abs` turned at once there). */
+const stretch = (d: number) => Math.hypot(d, 4) - 4;
+
 /** How far a bar leans after the finger, and grows under it (px on each side). */
 const LEAN = 9;
 const GROW = 3;
+
+/** The movement of one piece of glass (`useElastic`): what its pointerdown does, and its end. */
+function elastic(el: HTMLElement, base: () => string): { down: (e: PointerEvent) => void; end: () => void } {
+  let size = { w: 1, h: 1 }, held: { id: number; x: number; y: number } | null = null;
+  const moved = () => 'loose' in el.dataset || 'gliding' in el.dataset;
+  const spring = new Springs(
+    [0, 0, 0],
+    ([x, y, g]) => {
+      if (moved()) return;
+      // Longer the way it is pulled, thinner across: the glass keeps its volume.
+      const px = stretch(x), py = stretch(y);
+      const sx = 1 + (2 * GROW * g + px - py / 2) / size.w;
+      const sy = 1 + (2 * GROW * g + py - px / 2) / size.h;
+      el.style.transform = `${base()} translate(${x.toFixed(2)}px, ${y.toFixed(2)}px) scale(${sx.toFixed(4)}, ${sy.toFixed(4)})`;
+      syncGlass();
+    },
+    () => {
+      if (moved()) return;
+      el.style.transform = base();
+      syncGlass();
+    },
+    0.01
+  );
+  const down = (e: PointerEvent) => {
+    if (held || (e.target as Element).closest('[data-ui-panel], .glass-panel, input')) return;
+    if (e.pointerType === 'touch' && Math.max(e.width, e.height) / 2 >= PALM_RADIUS) return;
+    size = { w: el.offsetWidth || 1, h: el.offsetHeight || 1 };
+    held = { id: e.pointerId, x: e.clientX, y: e.clientY };
+    spring.to([0, 0, 1], SNAPPY);
+    window.addEventListener('pointermove', move);
+    window.addEventListener('pointerup', up);
+    window.addEventListener('pointercancel', up);
+  };
+  const move = (e: PointerEvent) => {
+    if (e.pointerId === held?.id) spring.to([give((e.clientX - held.x) * 0.35, LEAN), give((e.clientY - held.y) * 0.35, LEAN), 1], SNAPPY);
+  };
+  const up = (e: PointerEvent) => {
+    if (e.pointerId !== held?.id) return;
+    off();
+    spring.to([0, 0, 0], BOUNCY);
+  };
+  const off = () => {
+    held = null;
+    window.removeEventListener('pointermove', move);
+    window.removeEventListener('pointerup', up);
+    window.removeEventListener('pointercancel', up);
+  };
+  return {
+    down,
+    end: () => {
+      off();
+      spring.stop();
+    },
+  };
+}
 
 /**
  * A glass bar answers the finger: it grows slightly as it is touched, leans and stretches towards
@@ -119,54 +178,23 @@ export function useElastic(ref: RefObject<HTMLElement | null>, base = ''): void 
   useEffect(() => {
     const el = ref.current;
     if (!el) return;
-    let size = { w: 1, h: 1 }, held: { id: number; x: number; y: number } | null = null;
-    const moved = () => 'loose' in el.dataset || 'gliding' in el.dataset;
-    const spring = new Springs(
-      [0, 0, 0],
-      ([x, y, g]) => {
-        if (moved()) return;
-        // Longer the way it is pulled, thinner across: the glass keeps its volume.
-        const sx = 1 + (2 * GROW * g) / size.w + Math.abs(x) / size.w - Math.abs(y) / (2 * size.w);
-        const sy = 1 + (2 * GROW * g) / size.h + Math.abs(y) / size.h - Math.abs(x) / (2 * size.h);
-        el.style.transform = `${baseRef.current} translate(${x.toFixed(2)}px, ${y.toFixed(2)}px) scale(${sx.toFixed(4)}, ${sy.toFixed(4)})`;
-        syncGlass();
-      },
-      () => {
-        if (moved()) return;
-        el.style.transform = baseRef.current;
-        syncGlass();
-      },
-      0.01
-    );
-    const down = (e: PointerEvent) => {
-      if (held || (e.target as Element).closest('[data-ui-panel], .glass-panel, input')) return;
-      if (e.pointerType === 'touch' && Math.max(e.width, e.height) / 2 >= PALM_RADIUS) return;
-      size = { w: el.offsetWidth || 1, h: el.offsetHeight || 1 };
-      held = { id: e.pointerId, x: e.clientX, y: e.clientY };
-      spring.to([0, 0, 1], SNAPPY);
-      window.addEventListener('pointermove', move);
-      window.addEventListener('pointerup', up);
-      window.addEventListener('pointercancel', up);
-    };
-    const move = (e: PointerEvent) => {
-      if (e.pointerId === held?.id) spring.to([give((e.clientX - held.x) * 0.35, LEAN), give((e.clientY - held.y) * 0.35, LEAN), 1], SNAPPY);
-    };
-    const up = (e: PointerEvent) => {
-      if (e.pointerId !== held?.id) return;
-      off();
-      spring.to([0, 0, 0], BOUNCY);
-    };
-    const off = () => {
-      held = null;
-      window.removeEventListener('pointermove', move);
-      window.removeEventListener('pointerup', up);
-      window.removeEventListener('pointercancel', up);
-    };
+    const { down, end } = elastic(el, () => baseRef.current);
     el.addEventListener('pointerdown', down);
     return () => {
-      off();
-      spring.stop();
+      end();
       el.removeEventListener('pointerdown', down);
     };
   }, [ref]);
+}
+
+/** Every button of glass (index.css `.glass-button`) answers the finger so, wherever it is made. */
+export function startGlassButtons(): void {
+  const made = new WeakMap<HTMLElement, (e: PointerEvent) => void>();
+  window.addEventListener('pointerdown', (e) => {
+    const el = (e.target as Element).closest?.<HTMLElement>('.glass-button');
+    if (!el || (el as HTMLButtonElement).disabled) return;
+    let down = made.get(el);
+    if (!down) made.set(el, (down = elastic(el, () => '').down));
+    down(e);
+  }, { capture: true, passive: true });
 }

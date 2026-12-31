@@ -110,8 +110,6 @@ export const GlassSlider: React.FC<{
     if (held.current?.id !== e.pointerId) return;
     held.current = null;
     springs.current!.to([share(shown.current), 0, 0], BOUNCY);
-    // Let go, it squashes before it takes its shape again.
-    if (!reducedMotion()) jelly.current!.to([0], JELLY, [jelly.current!.speed[0] - 13]);
   };
   const key = (e: React.KeyboardEvent) => {
     const by = { ArrowLeft: -step, ArrowDown: -step, ArrowRight: step, ArrowUp: step, PageDown: (min - max) / 10, PageUp: (max - min) / 10, Home: min - max, End: max - min }[e.key];

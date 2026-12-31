@@ -993,8 +993,13 @@ show the iPad's compositing cost).
   and one React took out is put back for the 0.2 s it takes to leave (`data-leaving`): nothing to do
   in each. An animation keeps the element's own transform (a menu centred by `translate` jumped half its
   width), one made again in its place does not move, and `fitOnScreen` measures past the opening and
-  the dock's glide (`data-rest`): measured mid-way, a phone's menu ended half off the screen. `GlassSlider.tsx`'s knob has a body of its own on a loose spring (`JELLY`): it stretches with its
-  speed and wobbles as it stops. The dock (`DockFrame`) turns 90° in the hand, its tools upright
+  the dock's glide (`data-rest`): measured mid-way, a phone's menu ended half off the screen. Every button of glass is the class `.glass-button` (look.ts `GLASS`, `BTN_PRIMARY`,
+  `BTN_SECONDARY`, `BTN_DESTRUCTIVE`; `.glass-flat` on a sheet or a grouped row): its movement is delegated
+  (elastic.ts `startGlassButtons`, main.tsx), nothing to do in each; no plain grey button is left in the
+  sheets. The springs are calm: they settle with hardly a swing (`BOUNCY`, `SNAPPY`, `JELLY`), their clock never
+  goes back (a pointer event's time is later than its frame's: until 3.2.8 that time was stepped twice, and
+  the glass shook under the finger), and the stretch is smooth through rest. `GlassSlider.tsx`'s knob has a
+  body of its own (`JELLY`): it stretches with its speed and stops without shaking. The dock (`DockFrame`) turns 90° in the hand, its tools upright
   (`--turn`), as it comes near an edge it stands along the other way, and glides from exactly there to
   its place; shrinking to its circle and back is the same glide. While it moves (`data-loose`,
   `data-gliding`) it is out of the canvas's glass list and wears a veil of its own: the canvas's glass
@@ -1131,13 +1136,26 @@ show the iPad's compositing cost).
   held still on a shape's line for `PICK_HOLD_MS` picks it up (a dot there stays a dot). Not after the
   Draw tool: a chain of lines begins where the last one ended; its own tap picks a line up.
 - The ruler (Ruler.tsx, the dock's button, `tools.ruler`, never kept between starts): a strip lying on the
-  screen, the note moving under it. One finger moves it, two turn it (stopping at every 45°), a mouse's
-  wheel turns it, a tap on its angle goes to the next 45°. A pen landing by an edge (`rulerEdgeAt`: 26 px
+  screen, the note moving under it. One finger moves it, two turn it (stopping within
+  `STOP_WITHIN` 0.8° of every 45°), a mouse's wheel turns it (Alt: 0.1°), a tap on its angle, shown to 0.1°,
+  goes to the next 45°. Its scale is the page's (editor/rulerScale.ts: 96 px an inch, at the note's zoom, finer
+  marks as it grows; numbers on both edges), in cm, mm or inches: the button beside the angle, or
+  Settings > Pencil & input (localStorage `opennote_ruler_unit`; by region until chosen). A line drawn along it
+  shows its length (`rulerLength`). A pen landing by an edge (`rulerEdgeAt`: 26 px
   outside, 15 px of rim inside, where the strip hands its pointerdown on to the note) draws a line snapped
   from its first sample (`ruled`, `drawAlongRuler`): an ordinary line shape, sent to the shells as a
   drawing, with no `documentSnap` / `documentPen` (Rust would compute it from the unprojected samples).
-  Squares along it (`data-viewport-hole`) keep the Rust camera off it; `rustViewportHold` drops the
-  fingers for as long as it is held. `--only ruler [--native] [--shots <dir>]`.
+  `--only ruler [--native] [--shots <dir>]`.
+- A finger on something held (a selection and its handles, the ruler) and the note: one of them moves,
+  never both. The page tells the Rust camera where they are (`Layout.grips` / `grip_line`, from the elements
+  marked `data-grip`, sent again on `GRIPS_MOVED`; `viewportRuler` for the ruler, in client px) and
+  viewport_service parks a finger landing there (`Contact.parked`): the note stays still. A later finger on
+  the note takes over: the drag is given up, what was held goes back to where it was taken from, and the
+  note moves; landed together (`TOGETHER_MS`) the two are a pinch. A finger landing while the note moves is
+  the note's and picks up nothing (`gestures.caught`). The browser's gestures (useViewport.ts) follow the same
+  rules. Until 3.2.8 a selection's finger moved the camera too: the line's end ran away under the finger. New
+  things that a finger drags over the note carry `data-grip`. `--native --only grips [--shots <dir>]`,
+  `a_finger_on_a_handle_leaves_the_note_still_until_another_moves_it`.
 - `npm run bench:pen` — synthetic pen benchmark; `npm run bench:replay -- bench/recordings/<file>.json` — real recordings (Settings → Diagnostics → Record pen strokes → Send to PC)
 - `npm run bench:overshoot` — real recordings through the whole pen pipeline (densify, engine, smoothing): how far the ink strays from the pen's path, and corners after the pen rests
 - `npm run bench:hooks` — real recordings: a stroke's end turning back where the pen did not. The points given to the engine (strokeRenderer.ts `enginePoints`) leave out a pressured stroke's trailing samples without force (the Pencil in the air after its lift) and a finger / mouse stroke's lift sample when it turns back (Android reports it ~25 ms late, a few px back along the path): both made a hook at the end of quick strokes

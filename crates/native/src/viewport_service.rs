@@ -100,6 +100,15 @@ struct Sample {
 }
 
 /// A contact on the note, whether or not the camera holds it (`View::held`).
+/// What a finger drags instead of the note.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Grip {
+    /// A selection or one of its handles (`Layout::on_grip`).
+    Selection,
+    /// The ruler lying on the screen (`View::ruler`).
+    Ruler,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Contact {
     id: i64,
@@ -109,6 +118,11 @@ struct Contact {
     r: f64,
     /// It came down with the palm: never the camera's, though the palm goes first.
     refused: bool,
+    /// It came down on something the page drags, and the note stays still under it, until a
+    /// finger on the note itself takes over ([`park`]).
+    parked: Option<Grip>,
+    /// Where it is (view px).
+    pos: (f64, f64),
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -237,6 +251,9 @@ struct View {
     held: Vec<i64>,
     /// Everything down on the note, the hand included.
     contacts: Vec<Contact>,
+    /// The ruler on the screen: a point of its middle line, its angle (degrees) and its breadth
+    /// (the page's client px).
+    ruler: Option<[f64; 4]>,
     fingers: Vec<Finger>,
     /// The newest cameras, by tick (a ring).
     hist: [CamRec; HISTORY],
@@ -297,6 +314,7 @@ fn with_view<R>(f: impl FnOnce(&mut View) -> R) -> R {
         queue: VecDeque::with_capacity(QUEUE),
         held: Vec::with_capacity(FINGERS),
         contacts: Vec::with_capacity(FINGERS),
+        ruler: None,
         resized: None,
         fingers: Vec::with_capacity(FINGERS),
         hist: [CamRec::default(); HISTORY],
@@ -360,11 +378,70 @@ fn palm_landed(v: &mut View, palm: i64, t: f64) {
 /// Whether the camera takes contact `c` now.
 fn admits(v: &View, c: &Contact, t: f64) -> bool {
     !c.refused
+        && c.parked.is_none()
         && (c.r < BROAD_RADIUS
             || t - c.at >= BROAD_WAIT_MS
             || v.contacts
                 .iter()
                 .any(|o| o.id != c.id && !o.refused && o.r < PARTNER_RADIUS))
+}
+
+/// The ruler lies on the screen, over the note: a finger on it moves the ruler alone.
+fn on_ruler(v: &View, x: f64, y: f64) -> bool {
+    v.ruler.is_some_and(|[rx, ry, deg, thick]| {
+        let (sin, cos) = deg.to_radians().sin_cos();
+        ((y - ry) * cos - (x - rx) * sin).abs() <= thick / 2.0
+    })
+}
+
+/// Fingers landing this close together are one gesture: a pinch, whatever each lands on (ms; the
+/// page's Ruler.tsx `TOGETHER_MS`).
+const TOGETHER_MS: f64 = 150.0;
+
+/// What a finger landing at `pos` (view px, `ruler`: on the ruler) drags; None: it moves the note.
+/// While the note is being moved everything is the note. A finger on the note then takes the ones
+/// dragging along when they landed with it (a pinch) or when one finger alone does not scroll, and
+/// else lets them go (the page gives their drag up: useViewport `onDown`, Ruler.tsx) and scrolls by
+/// itself. Two on the selection move the note; two on the ruler turn it, and beside a finger that
+/// writes it stays held.
+fn park(v: &mut View, pos: (f64, f64), ruler: bool, t: f64) -> Option<Grip> {
+    let cam = v.vp.camera();
+    let single = v.vp.layout().single;
+    // One finger on the note that writes does not move it.
+    let moving = v.held.len() > usize::from(!single)
+        || v.contacts.iter().any(|c| v.held.contains(&c.id) && t - c.at <= TOGETHER_MS);
+    let on = if moving || (!ruler && !v.held.is_empty()) {
+        None
+    } else if ruler {
+        Some(Grip::Ruler)
+    } else if !v.vp.moving()
+        && cam.ez > 0.0
+        && v.vp.layout().on_grip((pos.0 - cam.x) / cam.ez, (pos.1 - cam.y) / cam.ez)
+    {
+        Some(Grip::Selection)
+    } else {
+        None
+    };
+    let pair = on == Some(Grip::Selection) && v.contacts.iter().any(|c| c.parked == on);
+    if on.is_some() && !pair {
+        return on;
+    }
+    for i in 0..v.contacts.len() {
+        let c = v.contacts[i];
+        let Some(grip) = c.parked else { continue };
+        let join = pair || t - c.at <= TOGETHER_MS || (!single && grip == Grip::Selection);
+        if !join && !single {
+            continue;
+        }
+        v.contacts[i].parked = None;
+        v.contacts[i].refused = !join;
+        if join && admits(v, &v.contacts[i], t) {
+            v.held.push(c.id);
+            let (x, y) = c.pos;
+            v.queue.push_back(Sample { id: c.id, phase: Phase::Began, x, y, t });
+        }
+    }
+    None
 }
 
 /// [`touch`] with the contact's radius (view points; 0: not known, taken as a fingertip). The
@@ -394,7 +471,14 @@ pub fn touch_sized(id: i64, phase: i32, x: f64, y: f64, t_ms: Option<f64>, r: f6
                     return false;
                 }
                 let refused = v.contacts.iter().any(|c| c.r >= PALM_RADIUS);
-                v.contacts.push(Contact { id, at: t, r, refused });
+                let pos = (cx - vx, cy - vy);
+                let parked = if refused || r >= PALM_RADIUS {
+                    None
+                } else {
+                    let ruler = on_ruler(v, cx, cy);
+                    park(v, pos, ruler, t)
+                };
+                v.contacts.push(Contact { id, at: t, r, refused, parked, pos });
                 if r >= PALM_RADIUS {
                     palm_landed(v, id, t);
                 }
@@ -403,6 +487,7 @@ pub fn touch_sized(id: i64, phase: i32, x: f64, y: f64, t_ms: Option<f64>, r: f6
             (Phase::Began | Phase::Moved, Some(i)) => {
                 // A palm often touches with its edge first and spreads.
                 let c = &mut v.contacts[i];
+                c.pos = (cx - vx, cy - vy);
                 if r >= PALM_RADIUS && c.r < PALM_RADIUS && t - c.at <= HAND_MS {
                     c.r = r;
                     palm_landed(v, id, t);
@@ -1357,6 +1442,18 @@ struct PenReq {
     down: bool,
 }
 
+#[derive(Deserialize)]
+struct RulerReq {
+    at: Option<[f64; 4]>,
+}
+
+/// `viewportRuler`: where the ruler lies on the screen (Ruler.tsx, as it moves), None once put away.
+pub fn viewport_ruler(meta: &str) -> Result<(String, Vec<u8>), String> {
+    let r: RulerReq = serde_json::from_str(meta).map_err(|e| e.to_string())?;
+    with_view(|v| v.ruler = r.at.filter(|a| a.iter().all(|n| n.is_finite())));
+    Ok(("{}".into(), Vec::new()))
+}
+
 /// `viewportPen`: the pen down or lifted, as the shells call [`pen`] (the bench's stand-in shell).
 /// Replies `{ camera }`: what the shell would give the page first, or null.
 pub fn viewport_pen(meta: &str) -> Result<(String, Vec<u8>), String> {
@@ -1845,6 +1942,91 @@ mod tests {
         assert_eq!(y(), 0.0, "taken before it could be told from a palm");
         drag(t0, 52.0, 24, 36);
         assert!((-300.0..-240.0).contains(&y()), "{}", y());
+        reset();
+    }
+
+    #[test]
+    fn a_finger_on_a_handle_leaves_the_note_still_until_another_moves_it() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        let period = 1000.0 / 120.0;
+        let y = || with_view(|v| v.vp.camera().y);
+        // A handle about (300, 700) of the web view, one finger scrolling the note or not.
+        let start = |single: bool| {
+            reset();
+            let mut l: Value = serde_json::from_str(&layout()).unwrap();
+            l["layout"]["follow"] = json!(false);
+            l["layout"]["single"] = json!(single);
+            viewport_layout(&l.to_string()).unwrap();
+            let (cx, cy) = with_view(|v| {
+                let (c, view) = (v.vp.camera(), v.vp.layout().view);
+                ((300.0 - view[0] - c.x) / c.ez, (700.0 - view[1] - c.y) / c.ez)
+            });
+            l["layout"]["grips"] = json!([[cx - 18.0, cy - 18.0, 36.0, 36.0]]);
+            l["layout"]["gripLine"] = json!([cx, cy, cx + 300.0, cy + 300.0, 12.0]);
+            viewport_layout(&l.to_string()).unwrap();
+            clock_ms() - 900.0
+        };
+        let drag = |id: i64, t0: f64, from: (f64, f64), k: usize, n: usize| {
+            for i in 0..n {
+                let t = t0 + (k + i) as f64 * period;
+                touch(id, i32::from(i > 0), from.0, from.1 - 6.0 * i as f64, Some(t));
+                draw_tick(t + period);
+            }
+        };
+        let t0 = start(true);
+        drag(1, t0, (300.0, 700.0), 0, 20);
+        assert_eq!(y(), 0.0, "the note moved under a finger dragging a handle");
+        // Another finger on the note scrolls it alone; the first, still down, no longer counts.
+        drag(2, t0, (600.0, 700.0), 20, 20);
+        let at = y();
+        assert!((-116.0..-100.0).contains(&at), "{at}");
+        assert_eq!(with_view(|v| v.held.clone()), [2]);
+        // Beside the line's own reach, in the box around it, the note scrolls.
+        let t0 = start(true);
+        drag(1, t0, (450.0, 760.0), 0, 20);
+        assert!(y() < -90.0, "{}", y());
+        // Where one finger draws, the two move the note together.
+        let t0 = start(false);
+        drag(1, t0, (300.0, 700.0), 0, 10);
+        for i in 0..20 {
+            let t = t0 + (10 + i) as f64 * period;
+            touch(2, i32::from(i > 0), 500.0, 646.0 - 6.0 * i as f64, Some(t));
+            touch(1, 1, 300.0, 646.0 - 6.0 * i as f64, Some(t));
+            draw_tick(t + period);
+        }
+        assert!((-116.0..-90.0).contains(&y()), "{}", y());
+        // The ruler: its fingers are not the note's, one or two of them. Another on the note
+        // scrolls it alone.
+        let held = || with_view(|v| v.held.clone());
+        let ruled = |single: bool| {
+            let t0 = start(single);
+            viewport_ruler(r#"{"at":[400,400,45,92]}"#).unwrap();
+            t0
+        };
+        let t0 = ruled(true);
+        assert!(!touch(1, 0, 500.0, 500.0, Some(t0)));
+        assert!(!touch(2, 0, 300.0, 300.0, Some(t0 + 20.0)));
+        assert!(touch(3, 0, 500.0, 300.0, Some(t0 + 400.0)));
+        assert_eq!(held(), [3]);
+        // The note already being moved: a finger landing on the ruler is the pinch's second.
+        let t0 = ruled(true);
+        assert!(touch(1, 0, 500.0, 300.0, Some(t0)));
+        assert!(touch(2, 0, 500.0, 500.0, Some(t0 + 400.0)));
+        // Both landing together, one of them on the ruler: a pinch too.
+        let t0 = ruled(true);
+        assert!(!touch(1, 0, 500.0, 500.0, Some(t0)));
+        assert!(touch(2, 0, 500.0, 300.0, Some(t0 + 30.0)));
+        assert_eq!(held(), [1, 2]);
+        // Where fingers write, one writes along the ruler another holds.
+        let t0 = ruled(false);
+        assert!(!touch(1, 0, 500.0, 500.0, Some(t0)));
+        assert!(touch(2, 0, 500.0, 300.0, Some(t0 + 400.0)));
+        assert_eq!(held(), [2]);
+        // And one takes the ruler while another writes.
+        let t0 = ruled(false);
+        assert!(touch(1, 0, 500.0, 300.0, Some(t0)));
+        assert!(!touch(2, 0, 500.0, 500.0, Some(t0 + 400.0)));
+        viewport_ruler(r#"{"at":null}"#).unwrap();
         reset();
     }
 

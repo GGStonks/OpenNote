@@ -122,55 +122,86 @@
   --ui-accent: #0067D6;
 }
 
-/* The ruler (Ruler.tsx): a strip longer than any screen, its ticks along both edges counted from
-   its middle. No backdrop filter: over the native canvas none sees the ink, and the ink is what one
-   reads through it. */
+/* The ruler (Ruler.tsx): a strip longer than any screen. No backdrop filter: over the native canvas
+   none sees the ink, and the ink is what one reads through it. */
 .ruler {
-  --tick: rgba(20, 24, 34, 0.62);
+  --tick: rgba(20, 24, 34, 0.82);
   --face: 250, 251, 253;
   position: absolute;
   top: 0;
   left: 0;
-  width: 260vmax;
   transform-origin: 0 0;
   border-radius: 3px;
   pointer-events: auto;
   touch-action: none;
   cursor: grab;
   will-change: transform;
-  background:
-    repeating-linear-gradient(90deg, var(--tick) 0 1.5px, transparent 1.5px 80px) calc(50% + 40px) 0 / 100% 20px no-repeat,
-    repeating-linear-gradient(90deg, var(--tick) 0 1px, transparent 1px 8px) calc(50% + 40px) 0 / 100% 11px no-repeat,
-    repeating-linear-gradient(90deg, var(--tick) 0 1.5px, transparent 1.5px 80px) calc(50% + 40px) 100% / 100% 20px no-repeat,
-    repeating-linear-gradient(90deg, var(--tick) 0 1px, transparent 1px 8px) calc(50% + 40px) 100% / 100% 11px no-repeat,
-    linear-gradient(180deg, rgba(var(--face), 0.72), rgba(var(--face), 0.46) 30%, rgba(var(--face), 0.46) 70%, rgba(var(--face), 0.72));
+  background: linear-gradient(180deg, rgba(var(--face), 0.78), rgba(var(--face), 0.5) 36%, rgba(var(--face), 0.5) 64%, rgba(var(--face), 0.78));
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.85), inset 0 -1px 0 rgba(255, 255, 255, 0.85), 0 0 0 0.5px rgba(0, 0, 0, 0.22), 0 6px 22px rgba(0, 0, 0, 0.16);
 }
 .ruler:active { cursor: grabbing; }
 html.dark .ruler {
-  --tick: rgba(255, 255, 255, 0.72);
+  --tick: rgba(255, 255, 255, 0.88);
   --face: 74, 76, 84;
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.3), inset 0 -1px 0 rgba(255, 255, 255, 0.3), 0 0 0 0.5px rgba(0, 0, 0, 0.6), 0 6px 22px rgba(0, 0, 0, 0.4);
 }
-.ruler-angle {
+.ruler-scale {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+.ruler-scale path { stroke: var(--tick); stroke-width: 1; fill: none; }
+/* A little of the ruler's own face around the numbers: they read over handwriting. */
+.ruler-scale text { fill: var(--tick); stroke: rgba(var(--face), 0.85); stroke-width: 3.5px; stroke-linejoin: round; paint-order: stroke; font-size: 12px; font-weight: 600; text-anchor: middle; font-variant-numeric: tabular-nums; }
+.ruler-middle {
   position: absolute;
   top: 50%;
   left: 50%;
-  width: 64px;
-  height: 44px;
-  margin: -22px 0 0 -32px;
-  border-radius: 22px;
+  width: 132px;
+  height: 36px;
+  margin: -18px 0 0 -66px;
+  border-radius: 18px;
+  display: flex;
+  font-size: 17px;
+  font-weight: 600;
+  color: #15181f;
+  background: rgba(255, 255, 255, 0.94);
+  box-shadow: inset 0 0 0 0.5px rgba(0, 0, 0, 0.14), 0 1px 4px rgba(0, 0, 0, 0.12);
+}
+.ruler-angle, .ruler-unit {
+  position: relative;
   display: flex;
   align-items: center;
   justify-content: center;
-  font-size: 19px;
-  font-weight: 600;
-  font-variant-numeric: tabular-nums;
-  color: #15181f;
-  background: rgba(255, 255, 255, 0.78);
-  box-shadow: inset 0 0 0 0.5px rgba(0, 0, 0, 0.14), 0 1px 4px rgba(0, 0, 0, 0.12);
+  cursor: pointer;
 }
-html.dark .ruler-angle { color: #fff; background: rgba(38, 40, 46, 0.82); box-shadow: inset 0 0 0 0.5px rgba(255, 255, 255, 0.24); }
+/* As tall to a finger as any button. */
+.ruler-angle::before, .ruler-unit::before { content: ''; position: absolute; top: -4px; right: 0; bottom: -4px; left: 0; }
+.ruler-angle { width: 80px; padding-left: 6px; font-variant-numeric: tabular-nums; }
+.ruler-unit { width: 52px; font-size: 15px; color: #0a63e0; box-shadow: inset 0.5px 0 0 rgba(0, 0, 0, 0.16); }
+.ruler-length {
+  position: absolute;
+  top: 0;
+  right: 100%;
+  height: 36px;
+  margin-right: 8px;
+  padding: 0 14px;
+  border-radius: 18px;
+  display: flex;
+  align-items: center;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+  color: #fff;
+  background: #0a63e0;
+  opacity: 0;
+  transition: opacity 180ms ease-out;
+  pointer-events: none;
+}
+html.dark .ruler-middle { color: #fff; background: rgba(38, 40, 46, 0.95); box-shadow: inset 0 0 0 0.5px rgba(255, 255, 255, 0.24); }
+html.dark .ruler-unit { color: #7db4ff; box-shadow: inset 0.5px 0 0 rgba(255, 255, 255, 0.2); }
 
 /* Glass surface utility */
 /* Frosted glass: a 0.5 px definition edge outside, a 1 px hairline highlight inside (an inset
@@ -386,6 +417,22 @@ button:where([data-shade='dark']), input:where([data-shade='dark']) { color: rgb
   box-shadow: inset 0 1.5px 2.5px rgba(255, 255, 255, 0.6), inset 0 -7px 10px -6px rgba(140, 214, 255, 0.85), 0 0 0 0.5px rgba(0, 60, 160, 0.25), 0 1px 3px rgba(0, 40, 120, 0.16), 0 8px 22px rgba(0, 80, 220, 0.3);
 }
 .dark .glass-button.glass-tinted::after { opacity: 0.8; }
+.glass-button.glass-danger {
+  background: linear-gradient(180deg, rgba(255, 76, 70, 0.92), rgba(218, 28, 36, 0.9));
+  box-shadow: inset 0 1.5px 2.5px rgba(255, 255, 255, 0.55), inset 0 -7px 10px -6px rgba(255, 190, 170, 0.8), 0 0 0 0.5px rgba(150, 0, 10, 0.25), 0 1px 3px rgba(120, 0, 10, 0.16), 0 6px 16px rgba(220, 20, 40, 0.24);
+}
+/* On a sheet nothing lies behind it to blur: the glass is its light, its rim and a little of its own shade. */
+.glass-button.glass-flat { -webkit-backdrop-filter: none; backdrop-filter: none; }
+.glass-button.glass-flat:not(.glass-tinted) {
+  background: linear-gradient(180deg, rgba(120, 126, 140, 0.07), rgba(120, 126, 140, 0.17));
+  box-shadow: inset 0 1px 1.5px rgba(255, 255, 255, 0.95), inset 0 -4px 6px -4px rgba(255, 255, 255, 0.9), 0 0 0 0.5px rgba(0, 0, 0, 0.1), 0 1px 2px rgba(0, 0, 0, 0.06), 0 4px 12px rgba(0, 0, 0, 0.07);
+}
+.dark .glass-button.glass-flat:not(.glass-tinted) {
+  background: linear-gradient(180deg, rgba(140, 140, 150, 0.36), rgba(110, 110, 118, 0.22));
+  box-shadow: inset 0 1px 1.5px rgba(255, 255, 255, 0.24), 0 0 0 0.5px rgba(0, 0, 0, 0.35), 0 4px 12px rgba(0, 0, 0, 0.2);
+}
+.glass-button.absolute { position: absolute; }
+.glass-button.fixed { position: fixed; }
 .glass-button > svg { position: relative; }
 button:focus-visible, a:focus-visible, [role='slider']:focus-visible { outline: 3px solid rgba(0, 136, 255, 0.55); outline-offset: 2px; }
 /* Inside the dock's strip, which clips what stands out of it. */
@@ -416,11 +463,13 @@ button:focus-visible, a:focus-visible, [role='slider']:focus-visible { outline: 
   .glass-pill { background: rgb(var(--ui-panel)); -webkit-backdrop-filter: none; backdrop-filter: none; }
   .glass-button { background: rgb(var(--ui-panel)); -webkit-backdrop-filter: none; backdrop-filter: none; }
   .glass-button.glass-tinted { background: #0067E0; }
+  .glass-button.glass-danger { background: #C8161F; }
 }
 @media (prefers-contrast: more) {
   .glass-pill, html.canvas-glass .glass-pill[data-glass] { background: rgb(var(--ui-panel)); }
   .glass-pill, .glass-panel, .glass-button, .glass-knob::before { border: 1px solid rgb(var(--g-500)); }
   .glass-button.glass-tinted { background: #0055C8; }
+  .glass-button.glass-danger { background: #B00D16; }
 }
 
 .tabular-nums {

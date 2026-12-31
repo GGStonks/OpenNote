@@ -7,10 +7,12 @@ export const SHEET = 'bg-ui-app rounded-t-[34px] sm:rounded-[34px] w-full shadow
 /** Rows that belong together, as one inset card. */
 export const GROUP = 'rounded-[26px] bg-ui-panel divide-y divide-gray-200/70 dark:divide-white/10 overflow-hidden';
 
-const CAPSULE = 'min-h-[44px] px-5 rounded-full text-[15px] font-semibold flex items-center justify-center gap-2 active:scale-[0.97] transition disabled:opacity-40 disabled:active:scale-100';
-export const BTN_PRIMARY = `${CAPSULE} bg-blue-600 hover:bg-blue-700 text-white`;
-export const BTN_DESTRUCTIVE = `${CAPSULE} bg-red-600 hover:bg-red-700 text-white`;
-export const BTN_SECONDARY = `${CAPSULE} bg-[rgba(120,120,128,0.14)] dark:bg-[rgba(120,120,128,0.28)] text-gray-900 dark:text-gray-100`;
+/** Glass on a sheet (index.css `.glass-button`): with nothing behind it to blur, `glass-flat`. */
+export const GLASS = 'glass-button glass-flat rounded-full flex items-center justify-center disabled:opacity-40';
+const CAPSULE = `${GLASS} min-h-[44px] px-5 text-[15px] font-semibold gap-2`;
+export const BTN_PRIMARY = `${CAPSULE} glass-tinted`;
+export const BTN_DESTRUCTIVE = `${CAPSULE} glass-tinted glass-danger`;
+export const BTN_SECONDARY = CAPSULE;
 
 /** A choice in a grid (paper, shapes, line styles): the chosen one tinted and ringed, the rest plain fills. */
 export const tile = (on: boolean): string =>

@@ -1,6 +1,7 @@
 import React from 'react';
 import { AlertTriangle } from 'lucide-react';
 import { crashLog } from '../services/crashLog';
+import { BTN_PRIMARY, BTN_SECONDARY } from './look';
 
 /**
  * An error while drawing the note no longer takes the whole app down (React removes everything
@@ -31,10 +32,10 @@ export class ErrorBoundary extends React.Component<{ children: React.ReactNode; 
           <div className="font-semibold text-gray-900 dark:text-gray-100">Something went wrong in this note.</div>
           <p className="text-sm text-gray-500 dark:text-gray-400">Nothing was lost. A report of what happened is in Settings → Diagnostics → Crash report.</p>
           <div className="flex justify-center gap-2 pt-1">
-            <button className="px-4 py-2 rounded-xl bg-blue-600 text-white text-sm font-semibold" onClick={() => this.setState({ error: null })}>
+            <button className={BTN_PRIMARY} onClick={() => this.setState({ error: null })}>
               Reopen note
             </button>
-            <button className="px-4 py-2 rounded-xl bg-gray-100 dark:bg-ui-raised text-sm font-semibold text-gray-800 dark:text-gray-100" onClick={this.props.onBack}>
+            <button className={BTN_SECONDARY} onClick={this.props.onBack}>
               Library
             </button>
           </div>

@@ -18,7 +18,7 @@ import { InkTransform, LaserLook, NativeInk, ShellLine, nativeInkUnit, onShellEr
 import { loadSettings } from '../settings';
 import { record } from '../ink/inkRecorder';
 import { tileWork } from '../editor/tileWork';
-import { CONTENT_PLACED, FIT_MARGIN } from '../editor/useViewport';
+import { CONTENT_PLACED, FIT_MARGIN, GRIPS_MOVED } from '../editor/useViewport';
 import { detectShape } from '../services/shapeRecognition';
 import { PageOps } from '../state/useNoteEditor';
 import {
@@ -28,7 +28,7 @@ import { prewarmTools } from '../editor/prewarm';
 import { ShapeHandle, SnapAdjust, adjustSnappedShape, closesAt, dragHandle, handlesOnly, shapeHandles } from '../editor/shapeEdit';
 import { XY } from '../ink/spline';
 import { haptic } from '../platform';
-import { rulerEdgeAt } from './Ruler';
+import { rulerDrawn, rulerEdgeAt } from './Ruler';
 import { cameraFeed, canvasFellBack, canvasHealth, rustDrawsText, textTrusted, textWasChecked, deskRgba, documentErase, documentEraseCheck, documentDraw, documentDrawCheck, documentHandle, documentInStep, documentNative, documentPen, documentSnap, documentSelect, documentSnapCheck, documentTransform, documentTransformCheck, documentStart, documentStop, fallBackFromNativeCanvas, forgetImage, imageKey, mirrorLaser, rustCanvasImageStatus, rustGetCanvasStats, rustHas, rustSetCanvasFrame, rustSetCanvasOverlay, rustSetCanvasScene, rustSetCanvasSelection } from '../services/rustCore';
 import { useCanvasPageStream, useSheetWindow } from '../services/canvasPages';
 import { GestureBus } from '../editor/gestures';
@@ -2448,6 +2448,7 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
     }
     const end = (s: number): Point => ({ x: r.x + r.ux * s, y: r.y + r.uy * s, pressure: 0.5 });
     d.snapped = { points: [end(r.lo), end(r.hi)], closed: false, kind: 'line' };
+    if (r.hi > r.lo) rulerDrawn(r.hi - r.lo);
   };
 
   /** Settled live ink of a finished/cancelled stroke, cleared on the next frame. */
@@ -3708,10 +3709,11 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
     return (Math.atan2(p.y - c.y, p.x - c.x) * 180) / Math.PI;
   };
 
+  /** The finger is the note's (useViewport): another one is down already, or it stopped a glide. */
+  const movesNote = (e: React.PointerEvent) => e.pointerType === 'touch' && (gestures.touches > 1 || gestures.caught);
+
   const startTransform = (e: React.PointerEvent, mode: 'move' | 'scale' | 'rotate', side: { x: -1 | 0 | 1; y: -1 | 0 | 1 } = { x: 1, y: 1 }) => {
-    if (!selection) return;
-    // Another finger is already down: the fingers scroll the page (useViewport), nothing is dragged.
-    if (e.pointerType === 'touch' && gestures.touches > 1) return;
+    if (!selection || movesNote(e)) return;
     e.stopPropagation();
     e.preventDefault();
     (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
@@ -4053,6 +4055,13 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
   /** A line, an arrow, a circle…: its handles alone, without the selection's frame around them. */
   const bare = !!editShape && handlesOnly(editShape);
   const alongLine = bare && (editShape.shapeKind === 'line' || editShape.shapeKind === 'arrow') ? editShape : null;
+  /** The line itself as the camera is told of it (useViewport `gripsOf`): px from its box's corner. */
+  const gripLine = alongLine && selection
+    ? [...alongLine.points.slice(0, 2).flatMap((p) => [p.x - selection.bounds.x, p.y - selection.bounds.y]), FINGER_REACH / zoom].join(',')
+    : null;
+  useEffect(() => {
+    if (isNative) window.dispatchEvent(new Event(GRIPS_MOVED));
+  }, [isNative, selection, editShape, zoom, drag === null]); // eslint-disable-line react-hooks/exhaustive-deps
   const handleDrag = useRef<{
     pointerId: number; orig: Stroke; handle: ShapeHandle; cache: SnapCache | null; sel: Selection; last: Stroke; snapped: boolean; snapDot: { x: number; y: number } | null;
     guideLine?: [XY, XY] | null;
@@ -4067,7 +4076,7 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
   };
 
   const startHandle = (e: React.PointerEvent, h: ShapeHandle) => {
-    if (!editShape || !selection) return;
+    if (!editShape || !selection || movesNote(e)) return;
     e.stopPropagation();
     e.preventDefault();
     const box = e.currentTarget.getBoundingClientRect();
@@ -4408,6 +4417,7 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
         <div
           data-no-pan
           data-selection-box
+          data-grip={selection.fresh ? undefined : gripLine ?? ''}
           className={`absolute z-20 cursor-move ${bare ? '' : 'bg-blue-500/5'}`}
           style={{
             ...(alongLine || selection.fresh ? { pointerEvents: 'none' as const } : {}),
@@ -4472,6 +4482,7 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
             </div>
             <div
               data-no-pan
+              data-grip
               className="w-7 h-7 bg-white text-blue-600 border-2 border-blue-600 rounded-full flex items-center justify-center shadow-md cursor-grab pointer-events-auto"
               style={{ touchAction: 'none' }}
               title="Rotate (snaps every 15°)"
@@ -4490,6 +4501,7 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
               <div
                 key={`${x},${y}`}
                 data-no-pan
+                data-grip
                 data-resize={`${x},${y}`}
                 className="absolute flex items-center justify-center"
                 style={{ ...handleBox(x, y, zoom), cursor }}
@@ -4510,6 +4522,7 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
           <div
             key={i}
             data-no-pan
+            data-grip
             data-shape-handle={h.role}
             className="absolute z-30 flex items-center justify-center select-none"
             style={{ left: h.x - 18, top: h.y - 18, width: 36, height: 36, transform: `scale(${1 / zoom})`, transformOrigin: 'center', touchAction: 'none', cursor: 'grab' }}

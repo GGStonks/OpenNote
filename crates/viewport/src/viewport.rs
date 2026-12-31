@@ -42,6 +42,12 @@ pub struct Layout {
     pub single: bool,
     /// Controls over the scroll view whose touches are not the camera's (web view CSS px).
     pub holes: Vec<[f64; 4]>,
+    /// What a finger drags on the note itself (a selection, its handles): left, top, width, height
+    /// (content px at zoom 1: they stay right as the camera moves).
+    pub grips: Vec<[f64; 4]>,
+    /// The line a selected line is dragged by: its two ends and how far beside it a finger still
+    /// takes it (content px).
+    pub grip_line: Option<[f64; 5]>,
     /// CSS px to device px.
     pub dpr: f64,
     /// The page's frame interval (src/services/frameRate.ts frameMs): pushes no faster.
@@ -69,6 +75,8 @@ impl Default for Layout {
             pull: false,
             single: false,
             holes: Vec::new(),
+            grips: Vec::new(),
+            grip_line: None,
             dpr: 1.0,
             frame_ms: 1000.0 / 60.0,
             owned: false,
@@ -125,6 +133,23 @@ impl Layout {
     pub fn accepts(&self, x: f64, y: f64) -> bool {
         let inside = |r: &[f64; 4]| x >= r[0] && y >= r[1] && x < r[0] + r[2] && y < r[1] + r[3];
         self.owned && inside(&self.view) && !self.holes.iter().any(inside)
+    }
+
+    /// Whether the content point (x, y) (px at zoom 1) is on something a finger drags.
+    pub fn on_grip(&self, x: f64, y: f64) -> bool {
+        self.grips
+            .iter()
+            .any(|r| x >= r[0] && y >= r[1] && x < r[0] + r[2] && y < r[1] + r[3])
+            || self.grip_line.is_some_and(|[ax, ay, bx, by, reach]| {
+                let (dx, dy) = (bx - ax, by - ay);
+                let len2 = dx * dx + dy * dy;
+                let u = if len2 > 0.0 {
+                    (((x - ax) * dx + (y - ay) * dy) / len2).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                (x - ax - u * dx).hypot(y - ay - u * dy) <= reach
+            })
     }
 }
 

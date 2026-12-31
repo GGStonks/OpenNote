@@ -5581,7 +5581,7 @@ if ((ONLY.has('glass') || ONLY.has('notezoom') || ONLY.has('pdfscroll') || ONLY.
     await page.locator('button[title^="Put the ruler"]').first().click();
     await sleep(400);
     const gone = await taken(rule[0] + 150, rule[1] + 20);
-    check(`${theme} the note stays under the ruler`, !onRule && byRule && !heldRule && gone, `a finger on it taken ${onRule}, beside it ${byRule}, beside it while held ${heldRule}, where it lay ${gone}`);
+    check(`${theme} the note stays under the ruler`, !onRule && byRule && heldRule && gone, `a finger on it taken ${onRule}, beside it ${byRule}, beside it while held ${heldRule}, where it lay ${gone}`);
     const moved = await canvas(), at = await dockBox();
     // Its left part: the zoom pill comes down into the right one once the dock has left.
     const left = [dock[0], dock[1], dock[2] * 0.6, dock[3]];
@@ -7239,8 +7239,8 @@ if (ONLY.has('motion')) {
   const k = await pp.evaluate(() => { window.__on = false; return window.__knob; });
   const held = k[m0 - 1], part = (a, b) => k.slice(a, b).map((v) => v[2]), swings = (l, about) => l.reduce((n, v, i) => n + (i && (v - about) * (l[i - 1] - about) < 0 ? 1 : 0), 0);
   check('slider: the held knob stretches as it goes', Math.max(...part(m0, m1)) > held[2] + 0.12, `${held[2].toFixed(2)} wide held, ${Math.max(...part(m0, m1)).toFixed(2)} moving`);
-  check('slider: it wobbles as it stops', Math.min(...part(m1, m2)) < held[2] - 0.02 && swings(part(m1, m2), held[2]) >= 2, `${Math.min(...part(m1, m2)).toFixed(3)} at its narrowest, ${swings(part(m1, m2), held[2])} swings`);
-  check('slider: and as it is let go', Math.min(...part(m2)) < 0.985 && swings(part(m2), 1) >= 2 && Math.abs(k[k.length - 1][2] - 1) < 0.004, `${Math.min(...part(m2)).toFixed(3)} at its narrowest, ${swings(part(m2), 1)} swings, ends at ${k[k.length - 1][2].toFixed(3)}`);
+  check('slider: it stops without shaking', Math.min(...part(m1, m2)) > held[2] - 0.03 && swings(part(m1, m2).filter((v) => Math.abs(v - held[2]) > 0.003), held[2]) <= 2, `${Math.min(...part(m1, m2)).toFixed(3)} at its narrowest, ${swings(part(m1, m2), held[2])} swings`);
+  check('slider: and as it is let go', Math.min(...part(m2)) > 0.97 && swings(part(m2).filter((v) => Math.abs(v - 1) > 0.003), 1) <= 2 && Math.abs(k[k.length - 1][2] - 1) < 0.004, `${Math.min(...part(m2)).toFixed(3)} at its narrowest, ${swings(part(m2), 1)} swings, ends at ${k[k.length - 1][2].toFixed(3)}`);
   console.log(`motion ${bad} problems`);
   await ctx.close();
 }
@@ -7704,6 +7704,205 @@ if (ONLY.has('shapetap')) {
   const left = await count();
   say(`strokes ${drawn} -> ${left}`, left === drawn);
 }
+// --native --only grips [--shots <dir>]: fingers on a selected line, a selection and the ruler, given
+// to the page and to the Rust camera alike, as the shells do: what a finger drags moves and the note
+// does not, a finger on the note takes over (what was dragged goes back), and while the note is
+// moved nothing on the way is picked up.
+if (ONLY.has('grips')) {
+  const root = join(dirname(fileURLToPath(import.meta.url)), '..');
+  buildShell();
+  const vp = page.viewportSize(), dpr = Number(arg('dpr', 2)), shotDir = arg('shots', '');
+  const shell = spawn(join(root, 'target/release/opennote_native_cli'), ['--serve', String(vp.width * dpr), String(vp.height * dpr), '--tick', '60'], { stdio: ['pipe', 'pipe', 'inherit'] });
+  let buf = Buffer.alloc(0);
+  const waiting = [];
+  shell.stdout.on('data', (d) => {
+    buf = Buffer.concat([buf, d]);
+    while (buf.length >= 4 && buf.length >= 4 + buf.readUInt32LE(0)) {
+      const n = buf.readUInt32LE(0);
+      waiting.shift()(buf.subarray(4, 4 + n));
+      buf = buf.subarray(4 + n);
+    }
+  });
+  const rust = (method, req) => new Promise((res) => {
+    waiting.push(res);
+    const m = Buffer.from(method), a = Buffer.alloc(4), b = Buffer.alloc(4);
+    a.writeUInt32LE(m.length);
+    b.writeUInt32LE(req.length);
+    shell.stdin.write(Buffer.concat([a, m, b, req]));
+  });
+  const framed = (obj) => { const m = Buffer.from(JSON.stringify(obj)), h = Buffer.alloc(4); h.writeUInt32LE(m.length); return Buffer.concat([h, m]); };
+  const call = async (method, obj = {}) => { const r = await rust(method, framed(obj)); return JSON.parse(r.subarray(4, 4 + r.readUInt32LE(0)).toString()); };
+  await page.route('**/__rust/*', async (route) => route.fulfill({
+    status: 200, contentType: 'application/octet-stream',
+    body: await rust(route.request().url().split('/__rust/')[1], route.request().postDataBuffer() ?? Buffer.alloc(0)),
+  }));
+  await page.addInitScript(() => {
+    window.OpenNoteNative = { platform: 'ios', version: 'bench', nativeCanvas: true, nativeViewport: true };
+    window.webkit = { messageHandlers: { opennote: { postMessage: async (m) => (m.cmd === 'pendingFiles' ? { files: [] } : {}) } } };
+  });
+  await reopen();
+  await cdp.send('Emulation.setCPUThrottlingRate', { rate: 1 });
+  await page.evaluate((c) => window.__opennoteCamera(c), await call('viewportCamera', { keep: true }));
+  let pumping = true;
+  const pump = (async () => { while (pumping) { const c = await call('viewportPoll'); if (c) await page.evaluate((r) => window.__opennoteCamera(r), c).catch(() => {}); await sleep(8); } })();
+  const say = (what, ok) => { console.log(`grips ${what}  ${ok ? 'ok' : 'FAIL'}`); if (!ok) process.exitCode = 1; };
+  const shot = (n) => (shotDir ? page.screenshot({ path: `${shotDir}/grips-${n}.png` }) : null);
+  const press = async (t) => { await page.locator(`button[title^="${t}"]`).first().click(); await sleep(300); };
+
+  // The fingers down now, to both. The camera hears of each first, as in the shells.
+  const down = new Map();
+  const tell = async (type, phase, ids) => {
+    await call('viewportTouch', { touches: ids.map((id) => [id, phase, ...down.get(id)]) });
+    if (type === 'touchEnd') ids.forEach((id) => down.delete(id));
+    await cdp.send('Input.dispatchTouchEvent', { type, touchPoints: [...down].map(([id, [x, y]]) => ({ x, y, id, radiusX: 12, radiusY: 12 })) });
+  };
+  const land = async (id, at) => { down.set(id, at); await tell('touchStart', 0, [id]); };
+  /** Fingers by so much, together, over n events. */
+  const go = async (by, n = 12) => {
+    const from = new Map(down);
+    for (let i = 1; i <= n; i++) {
+      const ids = Object.keys(by).map(Number);
+      for (const id of ids) down.set(id, [from.get(id)[0] + (by[id][0] * i) / n, from.get(id)[1] + (by[id][1] * i) / n]);
+      await tell('touchMove', 1, ids);
+      await sleep(16);
+    }
+  };
+  const lift = async (wait = 900) => { await tell('touchEnd', 2, [...down.keys()]); await sleep(wait); };
+  const cam = async () => { const { camera: c } = await call('viewportCamera', { keep: true }); return { x: c.x, y: c.y, ez: c.ez }; };
+  const handles = () => page.evaluate(() => [...document.querySelectorAll('[data-shape-handle]')].map((e) => { const r = e.getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; }));
+  const ruler = () => page.evaluate(() => { const r = document.querySelector('[data-ruler-middle]').getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; });
+  /** Where a point of the screen is on the note, by the Rust camera. */
+  const onNote = ([x, y], c) => [(x - c.x) / c.ez, (y - c.y) / c.ez];
+  const off = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]);
+  const still = (a, b) => Math.max(Math.abs(a.x - b.x), Math.abs(a.y - b.y), Math.abs(a.ez - b.ez) * 500);
+
+  // A straight line along the ruler, then taken up by the pen held on it.
+  await press('Pen');
+  for (let i = 0; i < 2 && (await page.locator('.glass-panel').first().isVisible().catch(() => false)); i++) await press('Pen');
+  await press('Ruler');
+  const [rx, ry] = await ruler();
+  const pen = async (pts, wait = 8) => {
+    await mouse('mousePressed', ...pts[0], 0.5);
+    for (const q of pts.slice(1)) { await mouse('mouseMoved', ...q, 0.5); await sleep(wait); }
+    await mouse('mouseReleased', ...pts[pts.length - 1], 0);
+  };
+  const edge = ry - 54;
+  await pen(Array.from({ length: 21 }, (_, i) => [rx - 160 + 16 * i, edge - 6]));
+  await sleep(900);
+
+  // The ruler: held by one finger; a finger on the note moves the note alone and the ruler goes back.
+  {
+    const c0 = await cam(), r0 = await ruler();
+    await land(1, [rx - 220, ry]);
+    await go({ 1: [40, 60] });
+    const r1 = await ruler(), c1 = await cam();
+    say(`ruler held: it moved ${off(r1, r0).toFixed(0)} px, the note ${still(c1, c0).toFixed(2)}`, off(r1, r0) > 60 && still(c1, c0) < 0.01);
+    await land(2, [rx, ry + 300]);
+    await go({ 1: [10, 10], 2: [0, -120] });
+    const r2 = await ruler(), c2 = await cam();
+    await lift();
+    say(`then a finger on the note: the ruler ${off(r2, r0).toFixed(2)} px from its place, the note ${(c2.y - c0.y).toFixed(0)} px, its zoom ${(c2.ez / c0.ez).toFixed(4)}`, off(r2, r0) < 0.6 && c2.y - c0.y < -95 && Math.abs(c2.ez / c0.ez - 1) < 1e-6);
+  }
+  // The note on the move: a finger landing on the ruler is the note's.
+  {
+    const r0 = await ruler(), c0 = await cam();
+    await land(1, [rx, ry + 300]);
+    await go({ 1: [0, 60] });
+    await land(2, [rx + 40, ry]);
+    await go({ 1: [0, 80], 2: [0, 80] });
+    const r1 = await ruler(), c1 = await cam();
+    await lift();
+    say(`the note on the move, a finger on the ruler: the ruler ${off(r1, r0).toFixed(2)} px, the note ${(c1.y - c0.y).toFixed(0)}`, off(r1, r0) < 0.01 && c1.y - c0.y > 110);
+    // Both at once, spread over the ruler: the note is zoomed.
+    const c2 = await cam();
+    await land(1, [rx - 40, ry]);
+    await land(2, [rx + 40, ry + 200]);
+    await go({ 1: [-60, -100], 2: [60, 100] }, 20);
+    const c3 = await cam(), r3 = await ruler();
+    await lift();
+    say(`a pinch with a finger on the ruler: zoom ${(c3.ez / c2.ez).toFixed(2)}, the ruler ${off(r3, r0).toFixed(2)} px`, c3.ez / c2.ez > 1.5 && off(r3, r0) < 0.6);
+    await land(1, [rx - 160, ry + 100]);
+    await land(2, [rx + 160, ry + 300]);
+    await go({ 1: [100, 60], 2: [-100, -60] }, 20);
+    await lift(1200);
+  }
+  await press('Put the ruler');
+  await page.evaluate(() => document.querySelector('button[title*="idth"]')?.click());
+  await sleep(700);
+
+  // The line, picked up again wherever it is now.
+  const stored = async () => { await sleep(1300); return page.evaluate(async () => {
+    const db = await new Promise((res) => { const r = indexedDB.open('OpenNote_Database'); r.onsuccess = () => res(r.result); });
+    const notes = await new Promise((res) => { const q = db.transaction('notes').objectStore('notes').getAll(); q.onsuccess = () => res(q.result); });
+    db.close();
+    const st = notes.find((x) => x.title === 'Bench note').pages.flatMap((pg) => pg.strokes ?? []).find((q) => q.isShape);
+    return st.pts ? Array.from({ length: st.pts.length / 6 }, (_, i) => [st.pts[i * 6], st.pts[i * 6 + 1]]) : st.points.map((q) => [q.x, q.y]);
+  }); };
+  const { layout } = await call('viewportCamera', { keep: true, layout: true });
+  const drawnAt = ([x, y], c) => [layout.view[0] + c.x + (layout.surface[0] + x) * c.ez, layout.view[1] + c.y + (layout.surface[1] + y) * c.ez];
+  const pick = async () => {
+    const [a, b] = await stored(), c = await cam(), p = drawnAt([(a[0] + b[0]) / 2, (a[1] + b[1]) / 2], c);
+    await mouse('mousePressed', ...p, 0.5);
+    await sleep(700);
+    await mouse('mouseReleased', ...p, 0);
+    await sleep(500);
+    return { line: [a, b], at: await handles() };
+  };
+  /** How far the handles are from the line's ends as the camera shows them. */
+  const astray = async (line) => { const c = await cam(), h = await handles(); return h.length ? Math.max(...h.map((q, i) => off(q, drawnAt(line[i], c)))) : NaN; };
+  {
+    const { line, at } = await pick();
+    say(`the line picked up: ${at.length} handles, ${(await astray(line)).toFixed(2)} px off its ends`, at.length === 2 && (await astray(line)) < 0.8);
+    await shot('line');
+    // An end dragged: the note still, the end where the finger went.
+    let c0 = await cam();
+    await land(1, at[1]);
+    await go({ 1: [50, 90] });
+    const c1 = await cam(), h1 = await handles();
+    await lift();
+    const after = await stored();
+    say(`its end dragged: the end ${off(h1[1], at[1]).toFixed(0)} px, the other ${off(h1[0], at[0]).toFixed(2)}, the note ${still(c1, c0).toFixed(2)}`, off(h1[1], at[1]) > 90 && off(h1[0], at[0]) < 0.6 && still(c1, c0) < 0.01 && off(after[1], line[1]) > 60 && off(after[0], line[0]) < 0.01);
+    // Dragged again, then a finger on the note: the drag given up, the note moves, the line as it was.
+    const h2 = await handles();
+    c0 = await cam();
+    await land(1, h2[1]);
+    await go({ 1: [-60, 40] });
+    await land(2, [h2[0][0] + 40, h2[0][1] + 260]);
+    await go({ 1: [-10, 10], 2: [0, -110] });
+    const c2 = await cam();
+    await shot('taken-over');
+    await lift();
+    const same = await stored();
+    say(`then a finger on the note: the line ${Math.max(off(same[0], after[0]), off(same[1], after[1])).toFixed(3)} px off, the note ${(c2.y - c0.y).toFixed(0)}, its zoom ${(c2.ez / c0.ez).toFixed(4)}`, off(same[0], after[0]) + off(same[1], after[1]) < 1e-6 && c2.y - c0.y < -90 && Math.abs(c2.ez / c0.ez - 1) < 1e-6);
+  }
+  {
+    // The note on the move with the line selected, a finger landing on an end: the note's.
+    const { line, at } = await pick(), c0 = await cam();
+    await land(1, [at[0][0] + 60, at[0][1] + 240]);
+    await go({ 1: [0, 50] });
+    const mid = await cam(), end = drawnAt(line[1], mid);
+    await land(2, end);
+    await go({ 1: [0, 70], 2: [0, 70] });
+    const c1 = await cam();
+    await lift();
+    const same = await stored();
+    say(`the note on the move, a finger on the line's end: the line ${(off(same[0], line[0]) + off(same[1], line[1])).toFixed(3)} px off, the note ${(c1.y - c0.y).toFixed(0)}`, off(same[0], line[0]) + off(same[1], line[1]) < 1e-6 && c1.y - c0.y > 95);
+    // Two at once, one on an end: a pinch, the handles going with the line all the way.
+    const again = await pick(), c2 = await cam();
+    await land(1, again.at[1]);
+    await land(2, [again.at[1][0] - 120, again.at[1][1] + 160]);
+    for (let i = 0; i < 6; i++) { await go({ 1: [8, -12], 2: [-8, 12] }, 4); }
+    await sleep(60);
+    const c3 = await cam();
+    await lift(1200);
+    const rest = await handles(), kept = await stored();
+    say(`a pinch with a finger on its end: zoom ${(c3.ez / c2.ez).toFixed(2)}, the line ${(off(kept[0], again.line[0]) + off(kept[1], again.line[1])).toFixed(3)} px off, put down (${rest.length} handles)`, c3.ez / c2.ez > 1.2 && off(kept[0], again.line[0]) + off(kept[1], again.line[1]) < 1e-6 && !rest.length);
+    await shot('pinched');
+  }
+  pumping = false;
+  await pump;
+  shell.kill();
+}
 // --only ruler [--native] [--shots <dir>]: the ruler from the dock: a finger moves it and the note
 // stays, two turn it (stopping at 45°), a pen by its edge draws a line exactly along it whatever the
 // pen's wobble, whose two handles are then there without the lasso and go by themselves; the pen held
@@ -7719,7 +7918,7 @@ if (ONLY.has('ruler')) {
     const el = document.querySelector('.ruler');
     if (!el) return null;
     const m = new DOMMatrix(getComputedStyle(el).transform), c = document.querySelector('[data-ruler-angle]');
-    const r = c.getBoundingClientRect();
+    const r = document.querySelector('[data-ruler-middle]').getBoundingClientRect();
     return { x: r.left + r.width / 2, y: r.top + r.height / 2, deg: (Math.atan2(m.b, m.a) * 180) / Math.PI, thick: el.offsetHeight, text: c.textContent };
   });
   const noteAt = () => page.evaluate(() => { const r = document.querySelector('[data-note-content]').getBoundingClientRect(); return [r.left, r.top, r.width]; });
@@ -7753,19 +7952,64 @@ if (ONLY.has('ruler')) {
   await press('Ruler');
   const p0 = await place(), n0 = await noteAt();
   await shot('out');
-  say(`out of the dock at ${p0 && p0.text}`, !!p0 && p0.text === '0°');
+  say(`out of the dock at ${p0 && p0.text}`, !!p0 && p0.text === '0.0°');
   await touch(steps(14, (t) => [[p0.x - 150 + 60 * t, p0.y + 90 * t]]));
   const p1 = await place(), n1 = await noteAt();
   say(`a finger moves it by ${(p1.x - p0.x).toFixed(0)}, ${(p1.y - p0.y).toFixed(0)}; the note by ${Math.max(...n1.map((v, i) => Math.abs(v - n0[i]))).toFixed(1)}`, Math.abs(p1.x - p0.x - 60) < 7 && Math.abs(p1.y - p0.y - 90) < 9 && n1.every((v, i) => Math.abs(v - n0[i]) < 0.6));
   // Two fingers, 150 px either side of the middle, turning it by 44° counterclockwise: it stops at 45°.
   const turned = (by) => steps(24, (t) => [-150, 150].map((r) => [p1.x + r * Math.cos((-by * t * Math.PI) / 180), p1.y + r * Math.sin((-by * t * Math.PI) / 180)]));
-  await touch(turned(44));
+  await touch(turned(44.5));
   const p2 = await place();
-  say(`two fingers turn it by 44: ${p2.text}`, p2.text === '45°' && Math.abs(p2.deg + 45) < 0.01);
+  say(`two fingers turn it by 44.5: ${p2.text}`, p2.text === '45.0°' && Math.abs(p2.deg + 45) < 0.01);
   await touch(steps(24, (t) => [-150, 150].map((r) => [p2.x + r * Math.cos(((-45 + 25 * t) * Math.PI) / 180), p2.y + r * Math.sin(((-45 + 25 * t) * Math.PI) / 180)])));
-  const p3 = await place(), n3 = await noteAt();
-  say(`and back by 25: ${p3.text}, the note still`, p3.text === '20°' && n3.every((v, i) => Math.abs(v - n0[i]) < 0.6));
+  let p3 = await place();
+  const n3 = await noteAt();
+  say(`and back by 25: ${p3.text}, the note still`, Math.abs(parseFloat(p3.text) - 20) < 0.11 && Math.abs(parseFloat(p3.text) + p3.deg) < 0.051 && n3.every((v, i) => Math.abs(v - n0[i]) < 0.6));
   await shot('turned');
+
+  // A finger on the note while another holds the ruler: the ruler goes back, the note moves.
+  {
+    const from = await place(), n = await noteAt();
+    const go = (type, pts) => cdp.send('Input.dispatchTouchEvent', { type, touchPoints: pts.map(([x, y], id) => ({ x, y, id, radiusX: 12, radiusY: 12 })) });
+    const g = [from.x - 180 * Math.cos((from.deg * Math.PI) / 180), from.y - 180 * Math.sin((from.deg * Math.PI) / 180)];
+    await go('touchStart', [g]);
+    for (let i = 1; i <= 6; i++) { await go('touchMove', [[g[0] + 8 * i, g[1] + 8 * i]]); await sleep(16); }
+    const out = await place(), on = [from.x, from.y + 330];
+    await go('touchStart', [[g[0] + 48, g[1] + 48], on]);
+    for (let i = 1; i <= 10; i++) { await go('touchMove', [[g[0] + 48 + 4 * i, g[1] + 48], [on[0], on[1] - 14 * i]]); await sleep(16); }
+    const back = await place();
+    await go('touchEnd', []);
+    await sleep(900);
+    const m = await noteAt(), rest = await place();
+    const moved = Math.hypot(out.x - from.x, out.y - from.y), left = Math.max(...[back, rest].map((q) => Math.hypot(q.x - from.x, q.y - from.y)));
+    say(`taken ${moved.toFixed(0)} px, then a finger on the note: ${left.toFixed(1)} px from its place, the note scrolled ${(n[1] - m[1]).toFixed(0)}`, moved > 40 && left < 0.6 && n[1] - m[1] > 60);
+    await page.evaluate((y) => { document.querySelector('.note-scroll').scrollTop -= y; }, n[1] - m[1]);
+    await sleep(500);
+  }
+
+  // Its scale is the page's: the numbered marks against the zoom, in each unit.
+  {
+    const read = () => page.evaluate(() => {
+      const svg = document.querySelector('.ruler-scale'), note = document.querySelector('[data-note-content]');
+      const texts = [...svg.querySelectorAll('text')].filter((_, i) => i % 2 === 0).map((t) => [+t.getAttribute('x'), t.textContent]);
+      const xs = [...new Set([...svg.querySelector('path').getAttribute('d').matchAll(/M([\d.-]+) 0/g)].map((m) => +m[1]))];
+      return { unit: document.querySelector('[data-ruler-unit]').textContent, texts, gap: xs[1] - xs[0], page: note.getBoundingClientRect().width / note.offsetWidth * parseFloat(getComputedStyle(note).width) };
+    });
+    const zoom = parseFloat(await page.locator('[data-zoom-pill], button[title*="oom"]').first().textContent().catch(() => '')) / 100 || null;
+    const seen = [];
+    for (let i = 0; i < 3; i++) {
+      const r = await read(), z = r.texts.findIndex(([, t]) => t === '0');
+      const val = (t) => (parseFloat(t) || 0) + ({ '¼': 0.25, '½': 0.5, '¾': 0.75 }[t.slice(-1)] ?? 0);
+      const [x1, t1] = r.texts[z + 3], per = (x1 - r.texts[z][0]) / val(t1), px = { cm: 96 / 2.54, mm: 9.6 / 2.54, in: 96 }[r.unit];
+      seen.push([r.unit, per / px, r.gap / px]);
+      await shot(`unit-${r.unit}`);
+      const b = await page.locator('[data-ruler-unit]').boundingBox();
+      await page.mouse.click(b.x + b.width / 2, b.y + b.height / 2);
+      await sleep(200);
+    }
+    const zs = seen.map((q) => q[1]);
+    say(`scale in ${seen.map((q) => `${q[0]} (zoom ${q[1].toFixed(4)}, marks ${(q[2] / q[1]).toFixed(3)} apart)`).join(', ')}, the note at ${zoom}`, new Set(seen.map((q) => q[0])).size === 3 && Math.max(...zs) - Math.min(...zs) < 0.002 && (!zoom || Math.abs(zs[0] - zoom) < 0.006));
+  }
 
   // The pen along the upper edge, 10 px off it and wobbling: from outside, then from inside the rim.
   const before = await shapes();
@@ -7773,14 +8017,17 @@ if (ONLY.has('ruler')) {
   const by = (s, off) => [p3.x + u[0] * s + up[0] * (p3.thick / 2 + off), p3.y + u[1] * s + up[1] * (p3.thick / 2 + off)];
   for (const [who, off] of [['outside the edge', 10], ['on its rim', -8]]) {
     const n = (await shapes()).lines.length;
+    p3 = await place();
     await pen(steps(30, (t) => by(-160 + 300 * t, off + 5 * Math.sin(t * 40))));
     await sleep(350);
-    const h = await handles();
+    const h = await handles(), long = await page.evaluate(() => { const l = document.querySelector('[data-ruler-length]'); return l.style.opacity === '1' ? l.textContent : ''; });
     await shot(off > 0 ? 'line' : 'line-rim');
     const now = await shapes(), made = now.lines[now.lines.length - 1];
     const rect = await noteAt();
     const dir = made ? (Math.atan2(made.points[1][1] - made.points[0][1], made.points[1][0] - made.points[0][0]) * 180) / Math.PI : NaN;
     say(`pen ${who}: ${now.lines.length - n} ${made?.kind}, at ${(-dir).toFixed(2)}° for ${(-p3.deg).toFixed(2)}°`, now.lines.length === n + 1 && made.kind === 'line' && Math.abs(dir - p3.deg) < 0.02);
+    const cm = made ? (Math.hypot(made.points[1][0] - made.points[0][0], made.points[1][1] - made.points[0][1]) / 96) * 2.54 : NaN;
+    say(`its length on the ruler: ${long} for ${cm.toFixed(2)} cm`, Math.abs(parseFloat(long) - cm) < 0.011);
     const offs = h.map(([x, y]) => (x - p3.x) * up[0] + (y - p3.y) * up[1] - p3.thick / 2);
     say(`its ${h.length} handles ${offs.map((v) => v.toFixed(2)).join(' ')} px off the edge, no bar`, h.length === 2 && offs.every((v) => Math.abs(v) < 0.8) && !(await bar()) && rect.length === 3);
   }

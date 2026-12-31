@@ -10,12 +10,15 @@ import { AppSettings, DEFAULT_SERVER, resolveChatUrl } from '../settings';
 import { testConnection } from '../services/vlmService';
 import { autoDeviceName } from '../services/serverAuth';
 import { setVectorInk, vectorInkEnabled } from '../ink/vectorInk';
+import { RULER_UNITS, rulerUnit, setRulerUnit } from '../editor/rulerScale';
+import { Segmented } from './Segmented';
 import { ExportMode, PageRate, exportOffersBoth, hasNativeCanvas, platformKind, setPageRate, shareFile } from '../platform';
 import { frameRate } from '../services/frameRate';
 import { useBack } from '../services/backStack';
 import { rustGetCanvasStats } from '../services/rustCore';
 import { GlassButton } from './GlassButton';
 import { Switch } from './Switch';
+import { GLASS } from './look';
 
 interface SettingsModalProps {
   isOpen: boolean;
@@ -32,7 +35,7 @@ const FIELD = 'w-full h-11 px-3 bg-ui-raised border border-transparent rounded-x
 const LABEL = 'text-[15px] text-gray-900 dark:text-gray-100 block mb-1.5';
 const NOTE = 'text-[13px] leading-snug text-gray-500 dark:text-gray-400';
 const TITLE = 'text-[17px] leading-snug text-gray-900 dark:text-gray-100';
-const BUTTON = 'flex items-center gap-2 h-11 px-4 rounded-full bg-ui-raised text-[15px] font-medium text-gray-900 dark:text-gray-100 active:bg-ui-high disabled:opacity-50';
+const BUTTON = `${GLASS} gap-2 h-11 px-4 text-[15px] font-medium`;
 
 /** A titled group of settings: rows in one panel, a line between them. */
 const Group: React.FC<{ title: string; note?: React.ReactNode; children: React.ReactNode }> = ({ title, note, children }) => (
@@ -65,6 +68,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose: c
   const probe = isOpen ? frameProbe.last : null;
   const [pageRate, setPageRateState] = useState<PageRate>(window.OpenNoteNative?.pageRate ?? 'auto');
   const [vectorInk, setVectorInkState] = useState(vectorInkEnabled);
+  const [unit, setUnit] = useState(rulerUnit);
   const [crashMsg, setCrashMsg] = useState<{ ok: boolean; msg: string } | null>(null);
   // The native canvas's state in this run (shown under its switch): GPU, frames drawn, or why none.
   const [canvasState, setCanvasState] = useState<string | null>(null);
@@ -191,10 +195,26 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose: c
               title="Vector ink"
               sub="Finished ink drawn as vectors, sharp at every zoom (off: bitmaps). Applies when a note is opened."
             />
+            <div className="px-5 py-3 flex items-center justify-between gap-4">
+              <div>
+                <div className={TITLE}>Ruler</div>
+                <p className={`${NOTE} mt-0.5`}>True to the page: finer marks as you zoom in</p>
+              </div>
+              <Segmented
+                value={unit}
+                onChange={(u) => {
+                  setUnit(u);
+                  setRulerUnit(u);
+                }}
+                options={RULER_UNITS.map((u) => [u, u] as const)}
+                label="Ruler unit"
+                className="w-44 flex-shrink-0"
+              />
+            </div>
           </Group>
 
           <Group title="Library backup" note={<>A backup is one <code className="font-mono">.opennote</code> archive of every note, folder and tag. Importing adds its notes (notes with the same id are replaced).</>}>
-            <div className="px-4 py-3 flex flex-wrap gap-2">
+            <div className="px-5 py-3 flex flex-wrap gap-2">
               {/* In the apps, saved or shared as each export (exportOffersBoth). */}
               {exportOffersBoth() ? (
                 <>
@@ -248,7 +268,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose: c
                 The default, <code className="font-mono break-all">{DEFAULT_SERVER}</code>, works from any device with internet access, no VPN needed. Requests go to <code className="font-mono break-all">{resolveChatUrl(draft.vlmEndpoint)}</code>.
               </p>
             </Row>
-            <div className="px-4 py-3 grid grid-cols-2 gap-3">
+            <div className="px-5 py-3 grid grid-cols-2 gap-3">
               <div>
                 <label className={LABEL}>Model</label>
                 <input className={FIELD} value={draft.modelName} onChange={(e) => set({ modelName: e.target.value })} placeholder="qwen4-35b-a3b" autoCapitalize="off" />
@@ -313,10 +333,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose: c
               sub={`Raw Pencil samples of pen strokes, to tune the ink engine. ${rec.count} stroke${rec.count === 1 ? '' : 's'} recorded (kept until the app closes).`}
             />
             {rec.count > 0 && (
-              <div className="px-4 py-3 flex flex-wrap gap-2">
+              <div className="px-5 py-3 flex flex-wrap gap-2">
                 <button onClick={sendRecording} className={BUTTON}>Send to PC</button>
                 <button onClick={shareRecording} className={BUTTON}>Share file</button>
-                <button onClick={() => penRecorder.clear()} className={`${BUTTON} text-red-600 dark:text-red-400`}>Clear</button>
+                <button onClick={() => penRecorder.clear()} className={`${BUTTON} !text-red-600 dark:!text-red-400`}>Clear</button>
               </div>
             )}
             {recMsg && <p className={`text-[13px] px-4 py-3 break-all ${recMsg.ok ? 'text-gray-500 dark:text-gray-400' : 'text-red-600 dark:text-red-400'}`}>{recMsg.msg}</p>}
@@ -354,7 +374,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose: c
                 >
                   Share file
                 </button>
-                {crash && <button onClick={() => crashLog.clear()} className={`${BUTTON} text-red-600 dark:text-red-400`}>Clear</button>}
+                {crash && <button onClick={() => crashLog.clear()} className={`${BUTTON} !text-red-600 dark:!text-red-400`}>Clear</button>}
               </div>
               {crashMsg && <p className={`text-[13px] mt-2 break-all ${crashMsg.ok ? 'text-gray-500 dark:text-gray-400' : 'text-red-600 dark:text-red-400'}`}>{crashMsg.msg}</p>}
             </Row>
@@ -364,7 +384,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose: c
                 <p className={`${NOTE} mt-0.5 break-all`}>{canvasState}</p>
               </Row>
             )}
-            <div className="px-4 py-3 flex items-center justify-between gap-4">
+            <div className="px-5 py-3 flex items-center justify-between gap-4">
               <div>
                 <div className={TITLE}>Page frame rate</div>
                 <p className={`${NOTE} mt-0.5`}>
@@ -381,7 +401,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose: c
                     setPageRateState(v);
                     void setPageRate(v).catch(() => undefined);
                   }}
-                  className="h-10 text-sm rounded-xl bg-ui-raised text-gray-800 dark:text-gray-100 px-3"
+                  className={`${GLASS} h-11 px-4 text-[15px] font-medium appearance-none`}
                 >
                   <option value="auto">Automatic</option>
                   <option value="60">60 Hz</option>

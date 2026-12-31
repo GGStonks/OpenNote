@@ -61,6 +61,7 @@ import { importPdf } from '../import/pdf';
 import { useBack } from '../services/backStack';
 import { BAR_ROOM, PAD, PAGES_KEY, roomAbove, savedNoteView, saveNoteView } from '../editor/noteView';
 import { NOTE_PLACED } from './noteZoom';
+import { GLASS } from './look';
 
 /** Space below the last page for the "pull to add a page" hint. */
 const TAIL = 88;
@@ -1479,7 +1480,7 @@ export const Editor: React.FC<EditorProps> = ({ note, settings, setSettings, onS
           data-cutout-clear
           data-no-pan
           data-viewport-hole
-          className="fixed z-50 top-[calc(0.75rem+var(--sa-top))] right-[calc(0.75rem+var(--sa-right))] flex items-center gap-1.5 min-h-[36px] rounded-full bg-black/55 text-white text-[13px] font-semibold px-3.5 active:scale-95 transition pop-enter"
+          className="fixed z-50 top-[calc(0.75rem+var(--sa-top))] right-[calc(0.75rem+var(--sa-right))] flex items-center gap-1.5 min-h-[44px] rounded-full glass-pill glass-press text-gray-900 dark:text-gray-100 text-[15px] font-semibold px-4 pop-enter"
           title="Exit zen mode (Tab)"
         >
           <EyeOff className="w-4 h-4" strokeWidth={1.75} /> Exit zen mode
@@ -1657,7 +1658,7 @@ export const Editor: React.FC<EditorProps> = ({ note, settings, setSettings, onS
         </div>
       )}
 
-      <Ruler active={!!tools.ruler && !zenMode} onClose={putRulerAway} />
+      <Ruler active={!!tools.ruler && !zenMode} onClose={putRulerAway} fingersNavigate={fingersNavigate} />
 
       {/* Selection action bar: floats by the selection (SelectionBar.tsx). */}
       {selection && !selection.fresh && (
@@ -1691,7 +1692,7 @@ export const Editor: React.FC<EditorProps> = ({ note, settings, setSettings, onS
             <div className="font-bold text-sm">{busy.label}</div>
             {busy.detail && <div className="text-xs text-gray-500 dark:text-gray-400 mt-1">{busy.detail}</div>}
             <button
-              className="mt-3 text-xs text-blue-600"
+              className={`${GLASS} mt-4 mx-auto h-10 px-5 text-[15px] font-medium`}
               onClick={cancelConversion}
             >
               Cancel

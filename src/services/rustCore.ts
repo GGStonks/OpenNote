@@ -2253,6 +2253,13 @@ export interface RustViewportLayout {
   pull: boolean;
   single: boolean;
   holes: [number, number, number, number][];
+  /**
+   * What a finger drags on the note (elements marked `data-grip`: a selection, its handles), content
+   * px at zoom 1: left, top, width, height. A finger there leaves the note still; `gripLine`: the
+   * line a selected line is dragged by (its ends, and how far beside it a finger takes it).
+   */
+  grips: [number, number, number, number][];
+  gripLine: [number, number, number, number, number] | null;
   dpr: number;
   frameMs: number;
   owned: boolean;
@@ -2356,6 +2363,11 @@ export function rustViewportShown(seq: number): void {
  */
 export function rustViewportHold(held: boolean): void {
   if (cameraFeed.latest?.owned) void rustCall('viewportPen', { down: held }).catch(() => undefined);
+}
+
+/** Where the ruler lies on the screen (a point of its middle, its angle, its breadth), null once put away: its fingers are not the note's. */
+export function rustViewportRuler(at: [number, number, number, number] | null): void {
+  void rustCall('viewportRuler', { at }).catch(() => undefined);
 }
 
 export function rustViewportCamera(): Promise<RustCameraReply | null> {

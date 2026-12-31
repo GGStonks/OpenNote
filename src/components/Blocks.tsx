@@ -533,6 +533,7 @@ export const TextBlockView = React.memo<TextBlockViewProps>(function TextBlockVi
           style={{ ...handleBox(x, y, zoom, clear), cursor }}
           data-no-pan
           data-no-pan-strict
+          data-grip
           data-text-resize={`${x},${y}`}
           onPointerDown={(e) => startResize(e, x, y)}
         >

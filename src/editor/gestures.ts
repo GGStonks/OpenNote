@@ -8,6 +8,8 @@ export class GestureBus {
   touches = 0;
   /** True while the viewport is panning/zooming. */
   navigating = false;
+  /** The finger that came down stopped the note gliding: it picks up nothing it landed on. */
+  caught = false;
   private dragNow = false;
   private dragListeners = new Set<(dragging: boolean) => void>();
   /** True while a selection or shape handle is being dragged: the page must not scroll. */

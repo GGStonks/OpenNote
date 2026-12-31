@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { CloseButton } from './CloseButton';
 import { Segmented } from './Segmented';
-import { BTN_PRIMARY, BTN_SECONDARY, SCRIM, SHEET } from './look';
+import { BTN_PRIMARY, BTN_SECONDARY, GLASS, SCRIM, SHEET } from './look';
 import { Copy, Check, Loader2, AlertTriangle, RotateCcw } from 'lucide-react';
 import { renderLatexContent } from '../services/latexRender';
 import { renderTikzPreview, renderTikzWithTeX } from '../services/tikzEngine';
@@ -138,7 +138,7 @@ export const LatexModal: React.FC<LatexModalProps> = ({ state, onClose, onInsert
           <div>
             <div className="flex items-center justify-between pl-5 pr-2">
               <label htmlFor="latex-source" className="text-[17px] font-semibold">{isTikz ? 'TikZ source' : 'LaTeX source'}</label>
-              <button onClick={copy} className="min-h-[44px] px-3 text-[15px] text-blue-600 dark:text-blue-400 flex items-center gap-1.5">
+              <button onClick={copy} className={`${GLASS} h-10 px-4 text-[15px] font-medium !text-blue-600 dark:!text-blue-400 gap-1.5`}>
                 {copied ? <Check className="w-3.5 h-3.5 text-green-500" /> : <Copy className="w-3.5 h-3.5" />}
                 {copied ? 'Copied' : 'Copy'}
               </button>

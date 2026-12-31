@@ -1,6 +1,6 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { CloseButton } from './CloseButton';
-import { BTN_SECONDARY } from './look';
+import { BTN_SECONDARY, GLASS } from './look';
 import { Bookmark, CheckCircle2, Circle, ClipboardCopy, ClipboardPaste, CopyPlus, GripVertical, MoreHorizontal, Palette, Plus, Scissors, Trash2 } from 'lucide-react';
 import { NoteDocument, NotePage } from '../types';
 import { SetupPatch, hasOwnSetup } from '../editor/pageSetup';
@@ -319,14 +319,14 @@ export const PageManager: React.FC<PageManagerProps> = (p) => {
       )}
 
       {/* Header */}
-      <div className="flex-shrink-0 flex items-center gap-0.5 pl-4 pr-2 h-14">
-        <div className="font-semibold text-[17px] truncate flex-1">
+      <div className="flex-shrink-0 flex items-center gap-1 pl-4 pr-4 h-14">
+        <div data-pages-count className="font-semibold text-[17px] truncate flex-1">
           {count > 1 ? `${count} selected` : `${pages.length} page${pages.length === 1 ? '' : 's'}`}
         </div>
         {selectMode && (
           <button
             onClick={() => setSelected(count === pages.length ? new Set() : new Set(pages.map((pg) => pg.id)))}
-            className="h-11 px-2 text-[15px] text-blue-600 dark:text-blue-400 active:opacity-60"
+            className={`${GLASS} h-10 px-3 text-[15px] font-medium !text-blue-600 dark:!text-blue-400`}
           >
             {count === pages.length ? 'None' : 'All'}
           </button>
@@ -336,18 +336,19 @@ export const PageManager: React.FC<PageManagerProps> = (p) => {
             if (selectMode && count > 1) setSelected(new Set([pages[p.currentPage]?.id].filter(Boolean) as string[]));
             setSelectMode(!selectMode);
           }}
-          className={`h-11 px-2 text-[15px] text-blue-600 dark:text-blue-400 active:opacity-60 ${selectMode ? 'font-semibold' : ''}`}
+          className={`${GLASS} h-10 px-3 text-[15px] !text-blue-600 dark:!text-blue-400 ${selectMode ? 'font-semibold' : 'font-medium'}`}
         >
           {selectMode ? 'Done' : 'Select'}
         </button>
-        <button
+        {/* While choosing pages the count needs its room: the filter stays only where it is on. */}
+        {(!selectMode || onlyMarked) && <button
           onClick={() => setOnlyMarked(!onlyMarked)}
           aria-pressed={onlyMarked}
-          className={`w-9 h-11 flex items-center justify-center active:opacity-60 ${onlyMarked ? 'text-red-600 dark:text-red-400' : 'text-gray-500 dark:text-gray-400'}`}
+          className={`${GLASS} w-10 h-10 ${onlyMarked ? '!text-red-600 dark:!text-red-400' : ''}`}
           title={onlyMarked ? 'Show all pages' : 'Show bookmarked pages only'}
         >
           <Bookmark className="w-5 h-5" strokeWidth={1.75} fill={onlyMarked ? 'currentColor' : 'none'} />
-        </button>
+        </button>}
         <CloseButton onClick={p.onClose} />
       </div>
 

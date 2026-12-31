@@ -420,6 +420,8 @@ pub fn store_open_note_in_canvas(meta: &str) -> Result<(String, Vec<u8>), String
         pull: true,
         single: false,
         holes: Vec::new(),
+        grips: Vec::new(),
+        grip_line: None,
         dpr: r.dpr.max(1.0),
         frame_ms: 1000.0 / 120.0,
         owned: true,

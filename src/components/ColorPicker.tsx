@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { Pipette, Plus, Star, X } from 'lucide-react';
 import { canPickColour, onColourPickerChange, pickColour } from '../services/eyedropper';
+import { GLASS } from './look';
 
 /**
  * The "any colour" button: a small colour sphere, every hue around it fading to white at the
@@ -134,7 +135,7 @@ export const Spectrum: React.FC<{ value: string; onChange: (hex: string) => void
           onChange(n);
         });
       }}
-      className={`h-9 px-3 rounded-full flex items-center gap-1.5 text-[13px] font-semibold flex-shrink-0 bg-black/5 dark:bg-white/10 active:scale-95 transition ${cls}`}
+      className={`${GLASS} h-9 px-3 gap-1.5 text-[13px] font-semibold flex-shrink-0 ${cls}`}
       title="Pick a colour from the page"
     >
       <Pipette className="w-4 h-4" />
@@ -190,7 +191,7 @@ export const Spectrum: React.FC<{ value: string; onChange: (hex: string) => void
               setFavorites([c, ...favorites.filter((f) => f !== c)]);
             }}
             disabled={favorites.includes(value.toUpperCase())}
-            className="flex items-center gap-1 h-9 px-3 rounded-full text-[13px] font-semibold text-blue-600 dark:text-blue-400 bg-black/5 dark:bg-white/10 disabled:opacity-40"
+            className={`${GLASS} gap-1 h-9 px-3 text-[13px] font-semibold !text-blue-600 dark:!text-blue-400`}
             title="Add to favourites"
           >
             <Star className="w-3.5 h-3.5" /> Save

@@ -12,6 +12,7 @@ import {
   BROAD_RADIUS, PALM_RADIUS, RELEASE_RECENT_MS, TAP_MAX_MS, TAP_SLOP, VELOCITY_WINDOW_MS, clampZoom, fitWidthZoom as fitZoomFor, momentumStep, pinchZoom, releaseVelocity,
   shouldRebase, snapsToFit, subPixel,
 } from './viewportMath';
+import { platformKind } from '../platform';
 import { BARS_MOVED } from '../services/nativeGlass';
 
 export { FIT_MARGIN, MAX_ZOOM, MIN_ZOOM, PULL_THRESHOLD };
@@ -60,8 +61,27 @@ export interface SavedView {
   fit: FitMode;
 }
 
+/** What a finger drags on the note, content px at zoom 1 (RustViewportLayout `grips`, `gripLine`). */
+function gripsOf(outer: HTMLElement, contentWidth: number): Pick<RustViewportLayout, 'grips' | 'gripLine'> {
+  const grips: RustViewportLayout['grips'] = [];
+  let gripLine: RustViewportLayout['gripLine'] = null;
+  const els = outer.querySelectorAll<HTMLElement>('[data-grip]');
+  if (!els.length) return { grips, gripLine };
+  const o = outer.getBoundingClientRect(), k = o.width / contentWidth;
+  const px = (v: number) => Math.round((v / k) * 100) / 100;
+  for (const el of els) {
+    const r = el.getBoundingClientRect(), x = px(r.left - o.left), y = px(r.top - o.top);
+    const line = el.dataset.grip?.split(',').map(Number);
+    if (line?.length === 5) gripLine = [x + line[0], y + line[1], x + line[2], y + line[3], line[4]];
+    else grips.push([x, y, px(r.width), px(r.height)]);
+  }
+  return { grips, gripLine };
+}
+
 /** Window event after a zoom has placed the content (scroll and sub-pixel translate): ink canvases re-align to the pixel grid. */
 export const CONTENT_PLACED = 'opennote-content-placed';
+/** Window event: a selection or its handles (`data-grip`) are elsewhere; the Rust camera is told where. */
+export const GRIPS_MOVED = 'opennote-grips-moved';
 
 /** A content point (unscaled px, relative to the zoomed content) and where it goes on screen. */
 interface Anchor {
@@ -580,15 +600,18 @@ export function useViewport({ contentWidth, fingersNavigate: fingersNavigateProp
     let jsScrolled = false;
     /** The gesture started with the mouse (hand tool): the mouse drags the page here in JS. */
     let mouseDown = false;
+    /** The finger came down beside one on a control elsewhere (the ruler): Chromium scrolls nothing then. */
+    let beside = false;
     /** One finger (or the Pencil with the hand tool) scrolls natively: JS leaves it alone. */
     const fingersNavigate = () => fingersNavigateRef.current();
-    const nativeSingle = () => pointers.current.size === 1 && fingersNavigate() && !mouseDown;
+    const nativeSingle = () => pointers.current.size === 1 && fingersNavigate() && !mouseDown && !beside;
 
     const onDown = (e: PointerEvent) => {
       if (e.pointerType === 'pen') penDownAt = performance.now();
       if (pointers.current.size === 0) {
         jsScrolled = false;
         mouseDown = e.pointerType === 'mouse';
+        beside = e.pointerType === 'touch' && !e.isPrimary && platformKind() !== 'ios';
         gestureRect = el.getBoundingClientRect();
       }
       // The mouse drags the page only where it does not draw (hand tool, gaps between pages).
@@ -608,6 +631,7 @@ export function useViewport({ contentWidth, fingersNavigate: fingersNavigateProp
       if (onControl) controlFingers.add(e.pointerId);
       const camera = cameraFeed.latest?.camera;
       const gliding = momentum.current !== null || !!camera?.moving;
+      gestures.caught = gliding && e.pointerType === 'touch';
       stopMomentum();
       // The hand resting to write is no finger: it moves nothing and undoes nothing.
       if (e.pointerType === 'touch' && e.width / 2 >= PALM_RADIUS) {
@@ -995,6 +1019,7 @@ export function useViewport({ contentWidth, fingersNavigate: fingersNavigateProp
         .map((h) => h.getBoundingClientRect())
         .filter((b) => b.width > 0 && b.height > 0)
         .map((b) => [b.left, b.top, b.width, b.height] as [number, number, number, number]);
+      const { grips, gripLine } = gripsOf(outer, contentWidthRef.current);
       const layout: RustViewportLayout = {
         view: [r.left + el.clientLeft, r.top + el.clientTop, el.clientWidth, el.clientHeight],
         content: [contentWidthRef.current, info.contentHeight],
@@ -1003,6 +1028,8 @@ export function useViewport({ contentWidth, fingersNavigate: fingersNavigateProp
         pull: !!cb.current.onPullCommit,
         single: fingersNavigateRef.current(),
         holes,
+        grips,
+        gripLine,
         dpr: window.devicePixelRatio || 1,
         frameMs: frameRate.frameMs,
         owned: true,
@@ -1010,7 +1037,7 @@ export function useViewport({ contentWidth, fingersNavigate: fingersNavigateProp
         // Kept as it was while the camera moves: the page and the canvas agree for the whole gesture.
         follow: moving() && lastLayout ? lastLayout.follow : info.follow,
       };
-      const key = JSON.stringify([layout.view, layout.content, layout.surface, layout.pull, layout.single, holes, layout.dpr, Math.round(layout.frameMs), layout.vv, layout.follow]);
+      const key = JSON.stringify([layout.view, layout.content, layout.surface, layout.pull, layout.single, holes, grips, gripLine, layout.dpr, Math.round(layout.frameMs), layout.vv, layout.follow]);
       if (key === layoutKey && info.sheets === lastSheets) return;
       layoutKey = key;
       lastSheets = info.sheets;
@@ -1166,6 +1193,7 @@ export function useViewport({ contentWidth, fingersNavigate: fingersNavigateProp
     window.addEventListener('pointerup', onLayoutWake, { capture: true, passive: true });
     window.addEventListener('keydown', onLayoutWake, { passive: true });
     window.addEventListener(BARS_MOVED, onLayoutWake);
+    window.addEventListener(GRIPS_MOVED, onLayoutWake);
     const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(onLayoutWake) : null;
     if (ro && el0) ro.observe(el0);
     if (ro && outerRef.current) ro.observe(outerRef.current);
@@ -1182,6 +1210,7 @@ export function useViewport({ contentWidth, fingersNavigate: fingersNavigateProp
       window.removeEventListener('pointerup', onLayoutWake, { capture: true });
       window.removeEventListener('keydown', onLayoutWake);
       window.removeEventListener(BARS_MOVED, onLayoutWake);
+      window.removeEventListener(GRIPS_MOVED, onLayoutWake);
       ro?.disconnect();
       mo?.disconnect();
       el0?.removeEventListener('scroll', onScroll);

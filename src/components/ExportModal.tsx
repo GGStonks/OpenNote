@@ -2,7 +2,7 @@ import { splitIntoPages } from '../editor/sheets';
 import { zLayers } from '../editor/zorder';
 import React, { useEffect, useRef, useState } from 'react';
 import { CloseButton } from './CloseButton';
-import { GROUP, SCRIM, SHEET } from './look';
+import { GLASS, GROUP, SCRIM, SHEET } from './look';
 import { Switch } from './Switch';
 import { FileText, FileCode, Printer, Download, Save, Check, FolderDown, Share, Sparkles, Loader2 } from 'lucide-react';
 import { NoteDocument } from '../types';
@@ -197,7 +197,7 @@ const FormatCard: React.FC<{ icon: React.ReactNode; title: string; sub: string; 
       </div>
     );
   }
-  const action = 'w-11 h-11 -my-1 rounded-full flex-shrink-0 flex items-center justify-center text-blue-600 dark:text-blue-400 bg-[rgba(120,120,128,0.12)] dark:bg-[rgba(120,120,128,0.24)] active:scale-95 transition disabled:opacity-40';
+  const action = `${GLASS} w-11 h-11 -my-1 flex-shrink-0 !text-blue-600 dark:!text-blue-400`;
   return (
     <div>
       <div className="flex items-center gap-3 px-4 py-3 min-h-[60px]">
@@ -392,7 +392,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({ isOpen, onClose, docum
                   <button
                     type="button"
                     onClick={() => qwenAbortRef.current?.abort()}
-                    className="px-2 py-0.5 rounded-lg bg-ui-panel text-gray-800 dark:text-gray-100 font-semibold flex-shrink-0"
+                    className={`${GLASS} h-9 px-4 text-[13px] font-semibold flex-shrink-0`}
                   >
                     Cancel
                   </button>

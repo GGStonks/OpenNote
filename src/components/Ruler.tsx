@@ -1,28 +1,35 @@
 import React, { useEffect, useRef } from 'react';
 import { haptic } from '../platform';
 import { useBack } from '../services/backStack';
-import { BARS_MOVED } from '../services/nativeGlass';
-import { rustViewportHold } from '../services/rustCore';
+import { rustViewportRuler } from '../services/rustCore';
+import { onRulerUnit, RULER_UNITS, rulerLength, rulerScale, rulerUnit, setRulerUnit } from '../editor/rulerScale';
+import { PALM_RADIUS } from '../editor/viewportMath';
+import { zoomFigure } from '../editor/zoomFigure';
 import { reducedMotion } from './elastic';
 
 /**
  * The ruler, as PencilKit's: a strip of glass lying on the screen (the note moves under it). One
- * finger moves it, two turn it, a mouse's wheel turns it, a tap on its angle turns it by 45°. A pen
- * that lands by one of its edges draws a straight line along that edge (CanvasPage `ruled`).
+ * finger moves it, two turn it, a mouse's wheel turns it, a tap on its angle turns it by 45°, a tap
+ * on its unit changes it. A pen that lands by one of its edges draws a straight line along that edge
+ * (CanvasPage `ruled`). Its scale is the page's at the zoom shown (rulerScale.ts).
  */
 
 /** Across the strip, CSS px. */
-const THICK = 92;
+const THICK = 108;
 /** The rim inside each edge where a pen or a mouse still draws along it; a finger there moves the ruler. */
 const RIM = 15;
 /** How far outside an edge the pen may land and still draw along it. */
 const REACH = 26;
 /** Angles worth stopping at (every 45°), and how near one must come, in degrees. */
-const STOP = 45, STOP_WITHIN = 1.6;
+const STOP = 45, STOP_WITHIN = 0.8;
 /** A finger that moved less than this tapped. */
 const TAP = 6;
-/** The squares that keep the note's camera off the strip: their side, and one every so many px along it. */
-const HOLE = 84, HOLE_STEP = 42;
+/** The zero of its scale, from the end of the shorter side of the screen (the ruler in its middle). */
+const ZERO = 44;
+/** Fingers landing this close together are a pinch, though one of them landed on the ruler (viewport_service.rs too). */
+const TOGETHER_MS = 150;
+/** How long the length of a line drawn along it stays shown after the pen's last move (ms). */
+const LENGTH_MS = 2600;
 
 interface Place { x: number; y: number; deg: number }
 
@@ -31,8 +38,8 @@ let place: Place | null = null;
 let shown = false;
 
 const rad = (deg: number) => (deg * Math.PI) / 180;
-/** An angle as read on the ruler: counterclockwise, in [0°, 180°). */
-const readAngle = (deg: number) => ((Math.round(-deg) % 180) + 180) % 180;
+/** An angle as read on the ruler: counterclockwise, in [0°, 180°), to a tenth of a degree. */
+const readAngle = (deg: number) => (((Math.round(-deg * 10) % 1800) + 1800) % 1800) / 10;
 
 /** The nearest angle worth stopping at, or `deg` itself. */
 export function settle(deg: number): number {
@@ -55,46 +62,68 @@ export function rulerEdgeAt(clientX: number, clientY: number): RulerEdge | null 
   return { x: place.x - uy * side, y: place.y + ux * side, ux, uy };
 }
 
-export const Ruler = React.memo(function Ruler({ active, onClose }: { active: boolean; onClose: () => void }) {
+/** Hands a finger to the note's viewport (useViewport hears its moves on the window). */
+const toNote = (note: Element, pointerId: number, at: { x: number; y: number }) =>
+  note.dispatchEvent(new PointerEvent('pointerdown', { pointerId, pointerType: 'touch', clientX: at.x, clientY: at.y, width: 1, height: 1 }));
+
+let showLength: ((px: number) => void) | null = null;
+/** The line being drawn along it is so long (page px). */
+export const rulerDrawn = (px: number) => showLength?.(px);
+
+/** `fingersNavigate`: whether a finger on the note moves the note (else it draws). */
+export const Ruler = React.memo(function Ruler({ active, onClose, fingersNavigate }: { active: boolean; onClose: () => void; fingersNavigate: () => boolean }) {
   useBack(active, onClose);
-  return active ? <Strip /> : null;
+  return active ? <Strip fingersNavigate={fingersNavigate} /> : null;
 });
 
-function Strip() {
+function Strip({ fingersNavigate }: { fingersNavigate: () => boolean }) {
   const strip = useRef<HTMLDivElement>(null);
+  const middle = useRef<HTMLDivElement>(null);
   const readout = useRef<HTMLDivElement>(null);
-  const holes = useRef<HTMLDivElement>(null);
+  const unit = useRef<HTMLDivElement>(null);
+  const length = useRef<HTMLDivElement>(null);
+  const scale = useRef<SVGSVGElement>(null);
+  const flipped = useRef(false);
+  /** The fingers that came down on the note. */
+  const onNote = useRef(new Set<number>());
+  const noteAt = useRef(0);
+  const fingersNavigateRef = useRef(fingersNavigate);
+  fingersNavigateRef.current = fingersNavigate;
   const fingers = useRef(new Map<number, { x: number; y: number }>());
   /** The angle the fingers ask for, before it stops at a round one. */
   const free = useRef(0);
-  const press = useRef<{ x: number; y: number; moved: boolean; angle: boolean } | null>(null);
+  const press = useRef<{ x: number; y: number; moved: boolean; on: 'angle' | 'unit' | null; from: Place; at: number } | null>(null);
   const glide = useRef(0);
 
   const draw = () => {
     if (!place) return;
     if (strip.current) strip.current.style.transform = `translate(${place.x}px, ${place.y}px) rotate(${place.deg}deg) translate(-50%, -50%)`;
+    rustViewportRuler([place.x, place.y, place.deg, THICK]);
     if (readout.current) {
-      readout.current.textContent = `${readAngle(place.deg)}°`;
-      readout.current.setAttribute('aria-valuenow', String(readAngle(place.deg)));
-      // Never upside down.
-      const turn = ((place.deg % 360) + 360) % 360;
-      readout.current.style.transform = turn > 90 && turn <= 270 ? 'rotate(180deg)' : '';
+      const a = readAngle(place.deg);
+      readout.current.textContent = `${a.toFixed(1)}°`;
+      readout.current.setAttribute('aria-valuenow', String(a));
     }
+    // Never upside down.
+    const turn = ((place.deg % 360) + 360) % 360, flip = turn > 90 && turn <= 270;
+    if (flip === flipped.current) return;
+    flipped.current = flip;
+    if (middle.current) middle.current.style.transform = flip ? 'rotate(180deg)' : '';
+    drawScale();
   };
 
-  /** Squares along the strip where fingers are not the note's camera's, once the ruler rests. */
-  const rest = () => {
-    const el = holes.current;
-    if (!el || !place) return;
-    const a = rad(place.deg), ux = Math.cos(a), uy = Math.sin(a), out: string[] = [];
-    const reach = Math.hypot(window.innerWidth, window.innerHeight);
-    for (let s = -reach; s <= reach; s += HOLE_STEP) {
-      const x = place.x + ux * s, y = place.y + uy * s;
-      if (x < -HOLE || y < -HOLE || x > window.innerWidth + HOLE || y > window.innerHeight + HOLE) continue;
-      out.push(`<i data-viewport-hole style="position:absolute;left:${x - HOLE / 2}px;top:${y - HOLE / 2}px;width:${HOLE}px;height:${HOLE}px"></i>`);
-    }
-    el.innerHTML = out.join('');
-    window.dispatchEvent(new Event(BARS_MOVED));
+  /** The ticks and numbers, as far as any screen shows them. */
+  const drawScale = () => {
+    const svg = scale.current, el = strip.current;
+    if (!svg || !el) return;
+    const w = window.innerWidth, h = window.innerHeight, half = Math.ceil(Math.hypot(w, h)), zero = half - Math.min(w, h) / 2 + ZERO;
+    el.style.width = `${half * 2}px`;
+    svg.setAttribute('viewBox', `0 0 ${half * 2} ${THICK}`);
+    const u = rulerUnit(), { ticks, numbers } = rulerScale(u, zoomFigure.zoom(), -zero, half * 2 - zero);
+    if (unit.current) unit.current.textContent = u;
+    const at = (v: number) => (zero + v).toFixed(2);
+    svg.innerHTML = `<path d="${ticks.map((t) => `M${at(t.at)} 0v${t.long}M${at(t.at)} ${THICK}v${-t.long}`).join('')}"/>` + numbers.map((n) => [27, THICK - 27].map((y) =>
+      `<text x="${at(n.at)}" y="${y}" dy="0.36em"${flipped.current ? ` transform="rotate(180 ${at(n.at)} ${y})"` : ''}>${n.text}</text>`).join('')).join('');
   };
 
   const inside = () => {
@@ -122,12 +151,13 @@ function Strip() {
       free.current = place.deg;
       draw();
       if (t < 1) glide.current = requestAnimationFrame(step);
-      else {
-        haptic('snap');
-        rest();
-      }
+      else haptic('snap');
     };
     step();
+  };
+  const nextUnit = () => {
+    setRulerUnit(RULER_UNITS[(RULER_UNITS.indexOf(rulerUnit()) + 1) % RULER_UNITS.length]);
+    haptic('light');
   };
   const next = () => place && ease((Math.floor(place.deg / STOP + 1e-6) + 1) * STOP);
 
@@ -135,17 +165,58 @@ function Strip() {
     place ??= { x: window.innerWidth / 2, y: window.innerHeight * 0.45, deg: 0 };
     shown = true;
     free.current = place.deg;
-    const fit = () => { inside(); draw(); rest(); };
+    const fit = () => { inside(); drawScale(); draw(); };
     fit();
     window.addEventListener('resize', fit);
-    const held = fingers.current;
+    const offZoom = zoomFigure.onZoom(drawScale), offUnit = onRulerUnit(drawScale);
+    let fade = 0;
+    showLength = (px) => {
+      const el = length.current;
+      if (!el) return;
+      el.textContent = rulerLength(rulerUnit(), px);
+      el.style.opacity = '1';
+      clearTimeout(fade);
+      fade = window.setTimeout(() => { el.style.opacity = ''; }, LENGTH_MS);
+    };
+    // A finger on the note moves the note: the ruler goes back to where it was taken from. One that
+    // draws there, or the hand resting beside the pen, leaves it as it lies.
+    let pen = -1;
+    const elsewhere = (e: PointerEvent) => {
+      if (e.pointerType === 'pen') pen = e.pointerId;
+      const note = (e.target as HTMLElement).closest?.('.note-scroll');
+      if (e.pointerType !== 'touch' || pen >= 0 || !note || !e.isTrusted || e.width / 2 >= PALM_RADIUS) return;
+      if (!onNote.current.size) noteAt.current = performance.now();
+      onNote.current.add(e.pointerId);
+      const p = press.current, held = fingers.current;
+      if (!p || !held.size) return;
+      const pinch = performance.now() - p.at <= TOGETHER_MS;
+      if (!pinch && !fingersNavigateRef.current()) return;
+      if (pinch) for (const [id, at] of held) toNote(note, id, at);
+      held.clear();
+      press.current = null;
+      place = p.from;
+      free.current = place.deg;
+      draw();
+    };
+    const lifted = (e: PointerEvent) => {
+      if (e.pointerId === pen) pen = -1;
+      onNote.current.delete(e.pointerId);
+    };
+    window.addEventListener('pointerdown', elsewhere, true);
+    window.addEventListener('pointerup', lifted, true);
+    window.addEventListener('pointercancel', lifted, true);
     return () => {
       shown = false;
+      showLength = null;
+      clearTimeout(fade);
       cancelAnimationFrame(glide.current);
       window.removeEventListener('resize', fit);
-      if (held.size) rustViewportHold(false);
-      // Its squares are gone from the page: the camera learns it after this commit.
-      requestAnimationFrame(() => window.dispatchEvent(new Event(BARS_MOVED)));
+      window.removeEventListener('pointerdown', elsewhere, true);
+      window.removeEventListener('pointerup', lifted, true);
+      window.removeEventListener('pointercancel', lifted, true);
+      offZoom();
+      offUnit();
+      rustViewportRuler(null);
     };
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -159,11 +230,17 @@ function Strip() {
       document.elementsFromPoint(e.clientX, e.clientY).find((el) => !body.contains(el))?.dispatchEvent(new PointerEvent('pointerdown', e.nativeEvent));
       return;
     }
+    const note = document.querySelector('.note-scroll');
+    if (e.pointerType === 'touch' && note && !fingers.current.size && onNote.current.size && (fingersNavigate() || onNote.current.size > 1 || performance.now() - noteAt.current <= TOGETHER_MS)) {
+      // The note is being moved: this finger is its pinch's other one, wherever it lands.
+      toNote(note, e.pointerId, { x: e.clientX, y: e.clientY });
+      return;
+    }
     cancelAnimationFrame(glide.current);
     try { strip.current?.setPointerCapture(e.pointerId); } catch { /* gone already */ }
-    if (!fingers.current.size) {
-      rustViewportHold(true);
-      press.current = { x: e.clientX, y: e.clientY, moved: false, angle: !!(e.target as HTMLElement).closest('[data-ruler-angle]') };
+    if (!fingers.current.size && place) {
+      const on = (q: string) => !!(e.target as HTMLElement).closest(q);
+      press.current = { x: e.clientX, y: e.clientY, moved: false, on: on('[data-ruler-angle]') ? 'angle' : on('[data-ruler-unit]') ? 'unit' : null, from: { ...place }, at: performance.now() };
     } else if (press.current) press.current.moved = true;
     fingers.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
     if (place) free.current = place.deg;
@@ -203,28 +280,27 @@ function Strip() {
     if (!fingers.current.delete(e.pointerId)) return;
     e.stopPropagation();
     if (fingers.current.size) return;
-    rustViewportHold(false);
     const p = press.current;
     press.current = null;
-    if (p && !p.moved && p.angle && e.type === 'pointerup') next();
-    else rest();
+    if (!p || p.moved || e.type !== 'pointerup') return;
+    if (p.on === 'angle') next();
+    else if (p.on === 'unit') nextUnit();
   };
 
   const wheel = (e: React.WheelEvent) => {
     if (!place) return;
-    free.current += Math.sign(e.deltaY || e.deltaX) * (e.shiftKey ? 5 : 1);
+    free.current += Math.sign(e.deltaY || e.deltaX) * (e.shiftKey ? 5 : e.altKey ? 0.1 : 1);
     place.deg = free.current;
     draw();
-    rest();
   };
 
   const key = (e: React.KeyboardEvent) => {
     if (!place) return;
     if (e.key === 'Enter' || e.key === ' ') next();
     else if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
-      place.deg = free.current = Math.round(place.deg) + (e.key === 'ArrowRight' ? 1 : -1);
+      const by = e.altKey ? 0.1 : 1;
+      place.deg = free.current = (Math.round(place.deg / by) + (e.key === 'ArrowRight' ? 1 : -1)) * by;
       draw();
-      rest();
     } else return;
     e.preventDefault();
     e.stopPropagation();
@@ -232,19 +308,36 @@ function Strip() {
 
   return (
     <div data-ruler className="fixed inset-0 z-30 overflow-hidden pointer-events-none" data-no-pan>
-      <div ref={holes} aria-hidden="true" />
       <div ref={strip} className="ruler" style={{ height: THICK }} onPointerDown={down} onPointerMove={move} onPointerUp={up} onPointerCancel={up} onLostPointerCapture={up} onWheel={wheel}>
-        <div
-          ref={readout}
-          role="slider"
-          tabIndex={0}
-          data-ruler-angle
-          aria-label="Ruler angle"
-          aria-valuemin={0}
-          aria-valuemax={179}
-          onKeyDown={key}
-          className="ruler-angle"
-        />
+        <svg ref={scale} className="ruler-scale" aria-hidden="true" />
+        <div ref={middle} data-ruler-middle className="ruler-middle">
+          <div ref={length} data-ruler-length className="ruler-length" aria-live="polite" />
+          <div
+            ref={readout}
+            role="slider"
+            tabIndex={0}
+            data-ruler-angle
+            aria-label="Ruler angle"
+            aria-valuemin={0}
+            aria-valuemax={179.9}
+            onKeyDown={key}
+            className="ruler-angle"
+          />
+          <div
+            ref={unit}
+            role="button"
+            tabIndex={0}
+            data-ruler-unit
+            title="Centimetres, millimetres or inches"
+            aria-label="Ruler unit"
+            onKeyDown={(e) => {
+              if (e.key !== 'Enter' && e.key !== ' ') return;
+              e.preventDefault();
+              nextUnit();
+            }}
+            className="ruler-unit"
+          />
+        </div>
       </div>
     </div>
   );
