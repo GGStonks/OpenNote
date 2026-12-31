@@ -24,6 +24,7 @@
 use cosmic_text::{Attrs, Buffer, Family, FontSystem, Metrics, Shaping, Style, Weight, Wrap};
 use unicode_linebreak::linebreaks;
 
+mod optical;
 mod ascii_breaks;
 mod cursor;
 mod render;
@@ -582,6 +583,7 @@ pub(crate) fn lay_out_full(b: &BoxText) -> (Laid, Vec<DrawPara>) {
     let n_paras = b.text.split('\n').count();
     let paras: Vec<ParaStyle> = (0..n_paras).map(|i| b.paras.get(i).cloned().unwrap_or_default()).collect();
     let markers = list_markers(&paras);
+    let tunings = std::cell::RefCell::new(optical::Tunings::default());
     // Shapes one line's text in runs (no wrapping): each glyph's (start, x, x + w, ...), the
     // line's end, and the glyphs themselves (to draw).
     let shape = |fs: &mut FontSystem, runs: &[(&str, Attrs)], font: &mut String| -> (Vec<Glyph>, f32, Vec<cosmic_text::LayoutGlyph>) {
@@ -593,9 +595,11 @@ pub(crate) fn lay_out_full(b: &BoxText) -> (Laid, Vec<DrawPara>) {
         let mut glyphs: Vec<Glyph> = Vec::new();
         let mut laid: Vec<cosmic_text::LayoutGlyph> = Vec::new();
         for run in buf.layout_runs() {
-            for g in run.glyphs.iter() {
+            let from = laid.len();
+            laid.extend(run.glyphs.iter().cloned());
+            optical::fit(fs, &mut tunings.borrow_mut(), &mut laid[from..]);
+            for g in &laid[from..] {
                 glyphs.push((g.start, g.x, g.x + g.w, g.font_id, g.font_size, g.font_weight));
-                laid.push(g.clone());
                 if font.is_empty() {
                     if let Some(face) = fs.db().face(g.font_id) {
                         *font = face.families.first().map(|f| f.0.clone()).unwrap_or_default();

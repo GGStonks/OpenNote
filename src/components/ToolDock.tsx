@@ -3,6 +3,7 @@ import { PALM_RADIUS } from '../editor/viewportMath';
 import { haptic } from '../platform';
 import { Springs, SpringLook, give, useElastic } from './elastic';
 import { BARS_MOVED, syncGlass, useGlass } from '../services/nativeGlass';
+import { rustViewportHold } from '../services/rustCore';
 
 export type DockEdge = 'bottom' | 'left' | 'right';
 
@@ -189,6 +190,7 @@ export const DockFrame: React.FC<{
   }, [prefs, dockRef]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useLayoutEffect(() => () => {
+    if (drag.current?.on) rustViewportHold(false);
     drag.current?.stop();
     turning.current?.stop();
   }, []);
@@ -203,7 +205,7 @@ export const DockFrame: React.FC<{
     }
     if (drag.current || (e.target as Element).closest('[data-ui-panel]') || (e.pointerType === 'mouse' && e.button !== 0)) return;
     if (e.pointerType === 'touch' && Math.max(e.width, e.height) / 2 >= PALM_RADIUS) return;
-    const grabber = e.target === e.currentTarget || !!(e.target as Element).closest('[data-dock-grabber]');
+    const grabber = e.target === e.currentTarget || !!(e.target as Element).closest('[data-dock-grabber], [data-dock-rim]');
     const timer = grabber ? 0 : window.setTimeout(() => begin(), HOLD_MS);
     // Once it is loose the strip of tools must not scroll under the finger.
     const still = (ev: TouchEvent) => drag.current?.on && ev.cancelable && ev.preventDefault();
@@ -246,6 +248,7 @@ export const DockFrame: React.FC<{
     turning.current.to([0], TURN);
     follow(turn);
     syncGlass();
+    rustViewportHold(true);
     haptic('light');
     onDragStart();
   };
@@ -303,6 +306,7 @@ export const DockFrame: React.FC<{
     if (!d || e.pointerId !== d.id) return;
     d.stop();
     drag.current = null;
+    if (d.on) rustViewportHold(false);
     if (!d.on || !el) return;
     if (performance.now() - d.at > 80) thrown.current = [0, 0];
     // Until it rests the bar's own give (useElastic) keeps off.
@@ -338,7 +342,7 @@ export const DockFrame: React.FC<{
         data-no-pan
         data-viewport-hole
         onPointerDown={press}
-        className={`glass-pill absolute rounded-full p-[5px] sm:p-1.5 flex pointer-events-auto touch-none select-none max-w-full max-h-full ${vertical ? 'flex-col' : ''}`}
+        className={`glass-pill isolate absolute rounded-full p-[5px] sm:p-1.5 flex pointer-events-auto touch-none select-none max-w-full max-h-full ${vertical ? 'flex-col' : ''}`}
         style={{
           transform: baseTransform(prefs),
           ...(prefs.edge === 'bottom'
@@ -347,6 +351,8 @@ export const DockFrame: React.FC<{
             : { [prefs.edge]: 0, top: prefs.edge === 'right' ? `calc((100% - 3.25rem) * ${prefs.along})` : `${prefs.along * 100}%`, ...(prefs.edge === 'right' ? { maxHeight: 'calc(100% - 3.25rem)' } : {}) }),
         }}
       >
+        {/* Its reach: a finger landing just off the bar has the bar, never the page under it. */}
+        <div data-dock-rim data-viewport-hole className="absolute -inset-3 -z-10 rounded-full" />
         {children}
       </div>
     </div>
@@ -360,8 +366,8 @@ export const DockGrabber: React.FC<{ vertical: boolean; onMinimise: () => void }
     data-dock-grabber
     title="Drag to move the toolbar, tap to shrink it"
     aria-label="Shrink the toolbar"
-    className={`flex-shrink-0 flex items-center justify-center rounded-full text-gray-500 dark:text-gray-400 ${vertical ? 'h-7 w-10 sm:h-9 sm:w-[52px]' : 'w-7 h-10 sm:w-9 sm:h-[52px]'}`}
+    className={`flex-shrink-0 flex items-center justify-center rounded-full text-gray-500 dark:text-gray-400 ${vertical ? 'h-10 w-11 sm:h-12 sm:w-[52px]' : 'w-10 h-[52px] sm:w-12 sm:h-[60px]'}`}
   >
-    <span className={`rounded-full bg-current opacity-60 ${vertical ? 'h-[5px] w-[22px]' : 'w-[5px] h-[22px]'}`} />
+    <span className={`rounded-full bg-current opacity-60 ${vertical ? 'h-1.5 w-8 sm:w-9' : 'w-1.5 h-8 sm:h-9'}`} />
   </button>
 );

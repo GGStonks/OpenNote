@@ -1583,7 +1583,7 @@ export async function rustTextPicture(page: NotePage, block: TextBlock, ink: str
  * where they did not (`differ`, `last` the newest), for this app version. Kept across sessions.
  */
 type TextCheck = { app: string; same: number; differ: number; last: string };
-const TEXT_CHECK_KEY = 'opennote_text_check_v1';
+const TEXT_CHECK_KEY = 'opennote_text_check_v2';
 /** Boxes that must come out as WebKit's, none differing, before Rust draws one not checked itself. */
 const TEXT_CHECK_MIN = 3;
 
@@ -1734,11 +1734,12 @@ export async function rustTextEdit(
 
 /**
  * Checks a text box (once per box object): Rust lays it out from its copy with the device's fonts
- * (crates/native `textCheck`) against where WebKit started its lines (`lines`, measured by the
- * page on its own element); counted in TextCheck, a difference logged (`text-check`). What was
+ * (crates/native `textCheck`) against where WebKit started its lines and how wide they are (`lines`,
+ * measured by the page on its own element: a box as wide as the page's never jumps as one drawing
+ * gives way to the other); counted in TextCheck, a difference logged (`text-check`). What was
  * found is kept for that box (`textFound`), which Rust then draws whatever the count says.
  */
-export async function textCheck(page: NotePage, block: TextBlock, fonts: Record<string, string>, lines: () => number[][] | null): Promise<void> {
+export async function textCheck(page: NotePage, block: TextBlock, fonts: Record<string, string>, lines: () => { starts: number[][]; widths: (number[] | null)[] } | null): Promise<void> {
   if (textChecked.has(block) || !docOn || !(await rustMethods()).has('textCheck')) return;
   // No element yet (a box far from the view): asked again once it has one.
   const measured = lines();
@@ -1748,7 +1749,7 @@ export async function textCheck(page: NotePage, block: TextBlock, fonts: Record<
   if (docHeld.get(page.id) !== page || textChecked.has(block)) return;
   textChecked.add(block);
   try {
-    const { meta } = await rustCall('textCheck', { pageId: page.id, id: block.id, fonts, lines: measured });
+    const { meta } = await rustCall('textCheck', { pageId: page.id, id: block.id, fonts, lines: measured.starts, widths: measured.widths });
     if (meta.held === false) {
       textChecked.delete(block);
       return;
@@ -1758,10 +1759,10 @@ export async function textCheck(page: NotePage, block: TextBlock, fonts: Record<
     if (meta.same === true) s.same++;
     else {
       s.differ++;
-      s.last = JSON.stringify({ page: measured, rust: meta.rust, font: meta.font }).slice(0, 600);
-      crashLog.event('text-check', { same: false, font: meta.font ?? null, page: measured.slice(0, 8), rust: (meta.rust as number[][] | undefined)?.slice(0, 8) ?? null, chars: block.text.length });
+      s.last = JSON.stringify({ page: measured.starts, rust: meta.rust, wider: meta.wider, font: meta.font }).slice(0, 600);
+      crashLog.event('text-check', { same: false, font: meta.font ?? null, size: block.fontSize, wider: meta.wider ?? null, page: measured.starts.slice(0, 8), rust: (meta.rust as number[][] | undefined)?.slice(0, 8) ?? null, chars: block.text.length });
     }
-    if (s.same + s.differ <= TEXT_CHECK_MIN || meta.same !== true) crashLog.event('text-checks', { same: s.same, differ: s.differ, font: meta.font ?? null });
+    if (s.same + s.differ <= TEXT_CHECK_MIN || meta.same !== true) crashLog.event('text-checks', { same: s.same, differ: s.differ, font: meta.font ?? null, wider: meta.wider ?? null });
     localStorage.setItem(TEXT_CHECK_KEY, JSON.stringify(s));
   } catch (err) {
     crashLog.event('text-check', { error: err instanceof Error ? err.message : String(err) });
@@ -2347,6 +2348,14 @@ export function rustViewportSet(op: RustViewportOp): Promise<RustCameraReply | n
 /** The camera the page just put on its DOM (its seq): the canvas draws that one (ADR-008). */
 export function rustViewportShown(seq: number): void {
   void rustCall('viewportShown', { seq }).catch(() => undefined);
+}
+
+/**
+ * A bar is moved over the note (`held`): the camera stops where it shows, lets go of every finger and
+ * takes none until the bar is let go, as under the pen.
+ */
+export function rustViewportHold(held: boolean): void {
+  if (cameraFeed.latest?.owned) void rustCall('viewportPen', { down: held }).catch(() => undefined);
 }
 
 export function rustViewportCamera(): Promise<RustCameraReply | null> {

@@ -20,7 +20,7 @@
  * Needs playwright-core (/home/ds/AI/camofox-browser/node_modules) and Playwright's Chromium.
  */
 import { execFileSync, spawn } from 'node:child_process';
-import { readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { createServer as createHttpServer } from 'node:http';
 import { createServer } from 'node:net';
@@ -2767,10 +2767,10 @@ if (ONLY.has('nativeblocks')) {
   // The device's own check (S3 step 3): unforced, the page draws the boxes and Rust's layout of
   // each is checked against the page's element (here Chromium with this PC's fonts); then Rust
   // draws them (forced) for the comparison below.
-  await page.evaluate(() => { localStorage.removeItem('opennote_text_check_v1'); localStorage.removeItem('opennote_rust_text'); });
+  await page.evaluate(() => { localStorage.removeItem('opennote_text_check_v2'); localStorage.removeItem('opennote_rust_text'); });
   await openAt(views[0], false, () => rust('canvasSnapshot', framed({})));
   for (let t = 0; t < 3000; t += 300) { await rust('canvasSnapshot', framed({})); await sleep(300); }
-  const tc = await page.evaluate(() => JSON.parse(localStorage.getItem('opennote_text_check_v1') || 'null'));
+  const tc = await page.evaluate(() => JSON.parse(localStorage.getItem('opennote_text_check_v2') || 'null'));
   const tcOk = !!tc && tc.same + tc.differ > 0;
   console.log(`nativeblocks text check: ${tc?.same ?? 0} boxes laid out by Rust as the page's element, ${tc?.differ ?? 0} differing${tc?.last ? ` (${tc.last})` : ''}${tcOk ? '  ok' : '  FAIL (no box checked)'}`);
   if (!tcOk) fails++;
@@ -5557,11 +5557,36 @@ if ((ONLY.has('glass') || ONLY.has('notezoom') || ONLY.has('pdfscroll') || ONLY.
     await page.mouse.move(grab.x + grab.width / 2, grab.y + grab.height / 2);
     await page.mouse.down();
     await page.mouse.move(20, vp.height / 2, { steps: 8 });
+    // The shell gives the fingers to the Rust camera too: none of them while the bar is held.
+    const taken = async (x, y) => {
+      const r = await call('viewportTouch', { touches: [[7, 0, x, y]] });
+      await call('viewportTouch', { touches: [[7, 3, x, y]] });
+      return !!r.taken?.[0];
+    };
+    const heldBar = await taken(vp.width / 2, 300);
     await page.mouse.up();
     await sleep(700);
+    const freeBar = await taken(vp.width / 2, 300);
+    check(`${theme} the note stays while the bar is held`, !heldBar && freeBar, `a finger beside it taken ${heldBar}, once let go ${freeBar}`);
+    await page.locator('button[title^="Ruler:"]').first().click();
+    await sleep(400);
+    const rule = await page.evaluate(() => { const r = document.querySelector('[data-ruler-angle]').getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; });
+    const onRule = await taken(rule[0] + 150, rule[1] + 20), byRule = await taken(rule[0] + 150, rule[1] + 160);
+    await page.mouse.move(...rule);
+    await page.mouse.down();
+    await sleep(120);
+    const heldRule = await taken(rule[0] + 150, rule[1] + 160);
+    await page.mouse.move(rule[0] + 20, rule[1] + 20, { steps: 3 });
+    await page.mouse.up();
+    await page.locator('button[title^="Put the ruler"]').first().click();
+    await sleep(400);
+    const gone = await taken(rule[0] + 150, rule[1] + 20);
+    check(`${theme} the note stays under the ruler`, !onRule && byRule && !heldRule && gone, `a finger on it taken ${onRule}, beside it ${byRule}, beside it while held ${heldRule}, where it lay ${gone}`);
     const moved = await canvas(), at = await dockBox();
-    const same = look(moved, dock), now = look(moved, at);
-    check(`${theme} it goes with a dragged bar`, Math.abs(same.step - b.step) < 0.01 && at[0] < 30, `where it was, step ${same.step.toFixed(2)} (bare ${b.step.toFixed(2)}); where it is ${now.step.toFixed(2)}`);
+    // Its left part: the zoom pill comes down into the right one once the dock has left.
+    const left = [dock[0], dock[1], dock[2] * 0.6, dock[3]];
+    const same = look(moved, left), was = look(bare, left), now = look(moved, at);
+    check(`${theme} it goes with a dragged bar`, Math.abs(same.step - was.step) < 0.01 && at[0] < 30, `where it was, step ${same.step.toFixed(2)} (bare ${was.step.toFixed(2)}); where it is ${now.step.toFixed(2)}`);
     const [dx, dy, dw, dh] = at;
     check(`${theme} a finger on the dragged bar is the bar's`, holes.some(([l, t, w, h]) => dx + dw / 2 > l && dx + dw / 2 < l + w && dy + 2 > t && dy + dh - 2 < t + h), `bar ${at.map(Math.round)}; ${holes.length} places: ${holes.map((h) => h.map(Math.round).join(',')).join(' | ')}`);
     await picture(`${theme}-left`, moved);
@@ -5783,11 +5808,14 @@ if (ONLY.has('textlayout')) {
     'x = (a + b) / 2; y = a·b − c²; if x ≥ y then z := x − y, else z := 0. Done!? Yes!!',
   ];
   const F = '/usr/share/fonts';
+  const OPTICAL = `${F}/Adwaita/AdwaitaSans-Regular.ttf`;
   const fonts = [
     ['Noto Sans', 400, 'normal', `${F}/noto/NotoSans-Regular.ttf`], ['Noto Sans', 700, 'normal', `${F}/noto/NotoSans-Bold.ttf`], ['Noto Sans', 400, 'italic', `${F}/noto/NotoSans-Italic.ttf`],
     ['Liberation Serif', 400, 'normal', `${F}/liberation/LiberationSerif-Regular.ttf`], ['Liberation Serif', 700, 'normal', `${F}/liberation/LiberationSerif-Bold.ttf`], ['Liberation Serif', 400, 'italic', `${F}/liberation/LiberationSerif-Italic.ttf`],
     ['Liberation Mono', 400, 'normal', `${F}/liberation/LiberationMono-Regular.ttf`], ['Liberation Mono', 700, 'normal', `${F}/liberation/LiberationMono-Bold.ttf`], ['Liberation Mono', 400, 'italic', `${F}/liberation/LiberationMono-Italic.ttf`],
     ['DejaVu Sans', 400, 'normal', `${F}/TTF/DejaVuSans.ttf`], ['DejaVu Sans', 700, 'normal', `${F}/TTF/DejaVuSans-Bold.ttf`], ['DejaVu Sans', 400, 'italic', `${F}/TTF/DejaVuSans-Oblique.ttf`],
+    // One with an optical size axis (San Francisco has one; Adwaita Sans is Inter's drawing).
+    ...(existsSync(OPTICAL) ? [['Adwaita Sans', '100 900', 'normal', OPTICAL]] : []),
   ].map(([family, weight, style, path]) => ({ family, weight, style, path }));
   const families = ['Noto Sans', 'Liberation Serif', 'Liberation Mono', 'DejaVu Sans'];
   const sizes = [12, 16, 20, 28, 15], widths = [110, 180, 260, 420, 137.5, 64, 333], lhs = [1.2, 1.35, 1.6];
@@ -5834,6 +5862,11 @@ if (ONLY.has('textlayout')) {
     textBlocks.push({ id: `tl_${i}`, x: 30 + (i % 2) * 380, y: 30 + Math.floor(i / 2) * 18, width: [180, 260, 333, 420][rnd(4)], text, paras, spans, fontSize: [14, 16, 20][rnd(3)],
       color: '#111827', lineHeight: lhs[rnd(3)], align: rnd(3) === 0 ? ['center', 'right'][rnd(2)] : undefined, ...framed, createdAt: 1700000000000 + i });
     fam[`tl_${i}`] = families[rnd(families.length)];
+  }
+  // The font drawn for its size: every size, plain and bold.
+  for (let i = 508; existsSync(OPTICAL) && i < 580; i++) {
+    textBlocks.push({ id: `tl_${i}`, x: 30 + (i % 2) * 380, y: 30 + Math.floor(i / 2) * 18, width: widths[(i >> 1) % widths.length], text: texts[i % texts.length], fontSize: [12, 16, 20, 28, 15, 40][i % 6], color: '#111827', lineHeight: 1.35, bold: i % 5 === 0, createdAt: 1700000000000 + i });
+    fam[`tl_${i}`] = 'Adwaita Sans';
   }
   // On the page (816 px wide): a box that would run past its edge onto the desk starts at x 30.
   for (const t of textBlocks) if (t.x + t.width > 800) t.x = 30;
@@ -5891,6 +5924,8 @@ if (ONLY.has('textlayout')) {
     const out = join(io, `${engine}.json`);
     probe(engine, ['--in', join(io, 'in.json'), '--out', out]);
     const got = JSON.parse(readFileSync(out, 'utf8'));
+    // WebKitGTK sets every size at the axis's default, where WebKit on Apple's systems does not.
+    if (engine === 'webkit') got.boxes = got.boxes.filter((m) => m.family !== 'Adwaita Sans');
     const laid = rust('textLayout', { fonts: fonts.map((f) => f.path), boxes: got.boxes.map((m, i) => {
       const t = textBlocks[i];
       return { text: t.text, width: m.width, fontSize: m.fontSize, lineHeight: m.lineHeight, family: m.family, weight: m.weight, italic: m.italic, align: t.align ?? null,
@@ -5907,6 +5942,17 @@ if (ONLY.has('textlayout')) {
       m.lines.forEach((pl, j) => { lines += pl.length; const rl = r.lines[j] ?? []; lineSame += pl.filter((x, q) => rl[q] === x).length; });
     });
     console.log(`textlayout ${engine} ${got.version}: ${same} of ${got.boxes.length} boxes laid out by Rust exactly as the page, ${lineSame} of ${lines} line starts the same`);
+    // Each line's width: what a text box seems to grow or shrink by as the canvas's drawing of it
+    // gives way to the page's own (lines starting with a space aside: the page's are measured from
+    // their first letter).
+    for (const f of Object.keys(byFamily)) {
+      const off = got.boxes.flatMap((m, i) => (m.family === f && !textBlocks[i].spans && !/^ |\n /.test(textBlocks[i].text) && JSON.stringify(laid[i].lines) === JSON.stringify(m.lines) ? m.widths.flatMap((lw, j) => lw.flatMap((w, k) => (w > 60 ? [(laid[i].widths[j][k] / w - 1) * 100] : []))) : [])).sort((a, b) => a - b);
+      if (!off.length) continue;
+      // (WebKitGTK rounds a hinted font's advances: 0.3% there.)
+      const worst = Math.max(-off[0], off.at(-1)), wide = Math.abs(off[off.length >> 1]) > (engine === 'webkit' ? 0.4 : 0.2);
+      console.log(`textlayout   ${f.padEnd(18)} lines ${off[off.length >> 1].toFixed(2)}% wider than the page's (median of ${off.length}), ${worst.toFixed(2)}% at most${wide ? '  FAIL' : ''}`);
+      if (wide) process.exitCode = 1;
+    }
     // Heights (S3 step 2): each paragraph's and the box's, where the lines are the same.
     let hBoxes = 0, hSame = 0, hMax = 0, hWorst = null;
     got.boxes.forEach((m, i) => {
@@ -6385,8 +6431,8 @@ if (ONLY.has('castlive') && process.argv.includes('--native')) {
   await wide.goto(`http://127.0.0.1:${ms2.port}/?pin=${ms2.pin}`, { timeout: 5000 });
   await sleep(2000);
   await page.click('[title^="Pen"]');
-  await mouse('mousePressed', 200, 1090);
-  for (let i = 1; i <= 60; i++) { await mouse('mouseMoved', 200 + i * 4, 1090 + (i % 2)); await sleep(12); }
+  await mouse('mousePressed', 200, 1060);
+  for (let i = 1; i <= 60; i++) { await mouse('mouseMoved', 200 + i * 4, 1060 + (i % 2)); await sleep(12); }
   await sleep(500);
   const inView = await wide.evaluate(() => {
     const c = document.getElementById('live'), d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data;
@@ -6395,7 +6441,7 @@ if (ONLY.has('castlive') && process.argv.includes('--native')) {
     return n;
   });
   if (arg('shots')) await wide.screenshot({ path: join(arg('shots'), 'castlive-wide.png') });
-  await mouse('mouseReleased', 440, 1090);
+  await mouse('mouseReleased', 440, 1060);
   say('a wide window follows the pen', inView > 500, `${inView} px of the stroke in view`);
   await wide.goto(`http://127.0.0.1:${ms2.port}/?pin=111111`, { timeout: 5000 });
   await sleep(600);
@@ -7232,7 +7278,7 @@ if (ONLY.has('dock')) {
       await sleep(800);
     };
     const s0 = await state();
-    check(`${device} at first`, s0.edge === 'bottom' && s0.on && s0.w < (device === 'tablet' ? 510 : width) && Math.abs(s0.l + s0.w / 2 - width / 2) < 2, say(s0));
+    check(`${device} at first`, s0.edge === 'bottom' && s0.on && s0.w < (device === 'tablet' ? 560 : width) && Math.abs(s0.l + s0.w / 2 - width / 2) < 2, say(s0));
     await shot('bottom');
     const grab = '[data-tool-dock] [aria-label="Shrink the toolbar"]', eraser = '[data-tool-dock] button[title^="Eraser"]';
     await dragTo(grab, 20, height / 2);
@@ -7254,16 +7300,16 @@ if (ONLY.has('dock')) {
     check(`${device} to the bottom, at the right`, s3.edge === 'bottom' && s3.on && (device === 'phone' || s3.l + s3.w > width - 80), say(s3));
     await pp.click(eraser);
     await pp.click(grab);
-    await sleep(300);
+    await sleep(800);
     const s4 = await state();
-    check(`${device} shrunk`, s4.on && s4.w < 70 && s4.h < 70 && s4.buttons === 1, say(s4));
+    check(`${device} shrunk`, s4.on && s4.w < 78 && s4.h < 78 && s4.buttons === 1, say(s4));
     await shot('small');
     await dragTo('[data-tool-dock] [title="Show the toolbar"]', width / 2, height - 25);
     const s4b = await state();
     check(`${device} the circle dragged`, s4b.edge === 'bottom' && s4b.buttons === 1 && Math.abs(s4b.l + s4b.w / 2 - width / 2) < 40, say(s4b));
     await open();
     const s5 = await state();
-    check(`${device} after a reload`, s5.edge === 'bottom' && s5.w < 70 && Math.abs(s5.l - s4b.l) < 2, say(s5));
+    check(`${device} after a reload`, s5.edge === 'bottom' && s5.w < 78 && Math.abs(s5.l - s4b.l) < 2, say(s5));
     await pp.click('[data-tool-dock] [title="Show the toolbar"]');
     await sleep(200);
     await pp.click('[title="More tools and toolbar options"]');
@@ -7657,6 +7703,108 @@ if (ONLY.has('shapetap')) {
   }
   const left = await count();
   say(`strokes ${drawn} -> ${left}`, left === drawn);
+}
+// --only ruler [--native] [--shots <dir>]: the ruler from the dock: a finger moves it and the note
+// stays, two turn it (stopping at 45°), a pen by its edge draws a line exactly along it whatever the
+// pen's wobble, whose two handles are then there without the lasso and go by themselves; the pen held
+// still on a line picks it up, and the pen beside one just made writes on.
+if (ONLY.has('ruler')) {
+  await reopen();
+  await cdp.send('Emulation.setCPUThrottlingRate', { rate: 1 });
+  const say = (what, ok) => { console.log(`ruler ${what}  ${ok ? 'ok' : 'FAIL'}`); if (!ok) process.exitCode = 1; };
+  const shotDir = arg('shots', '');
+  const shot = (n) => (shotDir ? page.screenshot({ path: `${shotDir}/ruler-${n}.png` }) : null);
+  const press = async (t) => { await page.locator(`button[title^="${t}"]`).first().click(); await sleep(300); };
+  const place = () => page.evaluate(() => {
+    const el = document.querySelector('.ruler');
+    if (!el) return null;
+    const m = new DOMMatrix(getComputedStyle(el).transform), c = document.querySelector('[data-ruler-angle]');
+    const r = c.getBoundingClientRect();
+    return { x: r.left + r.width / 2, y: r.top + r.height / 2, deg: (Math.atan2(m.b, m.a) * 180) / Math.PI, thick: el.offsetHeight, text: c.textContent };
+  });
+  const noteAt = () => page.evaluate(() => { const r = document.querySelector('[data-note-content]').getBoundingClientRect(); return [r.left, r.top, r.width]; });
+  const touch = async (frames) => {
+    for (const [i, pts] of frames.entries()) {
+      await cdp.send('Input.dispatchTouchEvent', { type: i ? 'touchMove' : 'touchStart', touchPoints: pts.map(([x, y], id) => ({ x, y, id, radiusX: 12, radiusY: 12 })) });
+      await sleep(16);
+    }
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+    await sleep(400);
+  };
+  const steps = (n, f) => Array.from({ length: n + 1 }, (_, i) => f(i / n));
+  const shapes = async () => { await sleep(1300); return page.evaluate(async () => {
+    const db = await new Promise((res) => { const r = indexedDB.open('OpenNote_Database'); r.onsuccess = () => res(r.result); });
+    const notes = await new Promise((res) => { const q = db.transaction('notes').objectStore('notes').getAll(); q.onsuccess = () => res(q.result); });
+    db.close();
+    const all = notes.find((x) => x.title === 'Bench note').pages.flatMap((pg) => pg.strokes ?? []);
+    const xy = (st) => (st.pts ? Array.from({ length: st.pts.length / 6 }, (_, i) => [st.pts[i * 6], st.pts[i * 6 + 1]]) : (st.points ?? []).map((q) => [q.x, q.y]));
+    return { count: all.length, lines: all.filter((st) => st.isShape).map((st) => ({ kind: st.shapeKind, tool: st.tool, points: xy(st) })) };
+  }); };
+  const pen = async (pts, wait = 8) => {
+    await mouse('mousePressed', ...pts[0], 0.5);
+    for (const q of pts.slice(1)) { await mouse('mouseMoved', ...q, 0.5); await sleep(wait); }
+    await mouse('mouseReleased', ...pts[pts.length - 1], 0);
+  };
+  const handles = () => page.evaluate(() => [...document.querySelectorAll('[data-shape-handle]')].map((e) => { const r = e.getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; }));
+  const bar = () => page.evaluate(() => !!document.querySelector('[data-selection-bar]'));
+
+  await press('Pen');
+  for (let i = 0; i < 2 && (await page.locator('.glass-panel').first().isVisible().catch(() => false)); i++) await press('Pen');
+  await press('Ruler');
+  const p0 = await place(), n0 = await noteAt();
+  await shot('out');
+  say(`out of the dock at ${p0 && p0.text}`, !!p0 && p0.text === '0°');
+  await touch(steps(14, (t) => [[p0.x - 150 + 60 * t, p0.y + 90 * t]]));
+  const p1 = await place(), n1 = await noteAt();
+  say(`a finger moves it by ${(p1.x - p0.x).toFixed(0)}, ${(p1.y - p0.y).toFixed(0)}; the note by ${Math.max(...n1.map((v, i) => Math.abs(v - n0[i]))).toFixed(1)}`, Math.abs(p1.x - p0.x - 60) < 7 && Math.abs(p1.y - p0.y - 90) < 9 && n1.every((v, i) => Math.abs(v - n0[i]) < 0.6));
+  // Two fingers, 150 px either side of the middle, turning it by 44° counterclockwise: it stops at 45°.
+  const turned = (by) => steps(24, (t) => [-150, 150].map((r) => [p1.x + r * Math.cos((-by * t * Math.PI) / 180), p1.y + r * Math.sin((-by * t * Math.PI) / 180)]));
+  await touch(turned(44));
+  const p2 = await place();
+  say(`two fingers turn it by 44: ${p2.text}`, p2.text === '45°' && Math.abs(p2.deg + 45) < 0.01);
+  await touch(steps(24, (t) => [-150, 150].map((r) => [p2.x + r * Math.cos(((-45 + 25 * t) * Math.PI) / 180), p2.y + r * Math.sin(((-45 + 25 * t) * Math.PI) / 180)])));
+  const p3 = await place(), n3 = await noteAt();
+  say(`and back by 25: ${p3.text}, the note still`, p3.text === '20°' && n3.every((v, i) => Math.abs(v - n0[i]) < 0.6));
+  await shot('turned');
+
+  // The pen along the upper edge, 10 px off it and wobbling: from outside, then from inside the rim.
+  const before = await shapes();
+  const a = (p3.deg * Math.PI) / 180, u = [Math.cos(a), Math.sin(a)], up = [Math.sin(a), -Math.cos(a)];
+  const by = (s, off) => [p3.x + u[0] * s + up[0] * (p3.thick / 2 + off), p3.y + u[1] * s + up[1] * (p3.thick / 2 + off)];
+  for (const [who, off] of [['outside the edge', 10], ['on its rim', -8]]) {
+    const n = (await shapes()).lines.length;
+    await pen(steps(30, (t) => by(-160 + 300 * t, off + 5 * Math.sin(t * 40))));
+    await sleep(350);
+    const h = await handles();
+    await shot(off > 0 ? 'line' : 'line-rim');
+    const now = await shapes(), made = now.lines[now.lines.length - 1];
+    const rect = await noteAt();
+    const dir = made ? (Math.atan2(made.points[1][1] - made.points[0][1], made.points[1][0] - made.points[0][0]) * 180) / Math.PI : NaN;
+    say(`pen ${who}: ${now.lines.length - n} ${made?.kind}, at ${(-dir).toFixed(2)}° for ${(-p3.deg).toFixed(2)}°`, now.lines.length === n + 1 && made.kind === 'line' && Math.abs(dir - p3.deg) < 0.02);
+    const offs = h.map(([x, y]) => (x - p3.x) * up[0] + (y - p3.y) * up[1] - p3.thick / 2);
+    say(`its ${h.length} handles ${offs.map((v) => v.toFixed(2)).join(' ')} px off the edge, no bar`, h.length === 2 && offs.every((v) => Math.abs(v) < 0.8) && !(await bar()) && rect.length === 3);
+  }
+  await sleep(4500);
+  say(`its handles gone by themselves: ${(await handles()).length}`, !(await handles()).length);
+  await press('Put the ruler');
+  say('put away', !(await place()));
+
+  // The pen held still on the line picks it up; a dot there stays a dot.
+  const on = by(-20, 0);
+  const n4 = await shapes();
+  await mouse('mousePressed', ...on, 0.5);
+  await sleep(700);
+  await mouse('mouseReleased', ...on, 0);
+  await sleep(400);
+  const h4 = await handles(), n5 = await shapes();
+  await shot('picked');
+  say(`the pen held on it: ${h4.length} handles, its bar ${await bar()}, strokes ${n4.count} -> ${n5.count}`, h4.length === 2 && (await bar()) && n5.count === n4.count);
+  await page.keyboard.press('Escape');
+  await sleep(300);
+  await pen([[on[0], on[1]], on]);
+  const n6 = await shapes();
+  say(`a dot on it: strokes ${n5.count} -> ${n6.count}, ${(await handles()).length} handles`, n6.count === n5.count + 1 && !(await handles()).length);
+  say(`strokes made ${n6.count - before.count}`, n6.count === before.count + 3);
 }
 // --only toolhold [--shots <dir>]: draw & hold with each tool. A rough square with the pen and a
 // rough equilateral triangle with the highlighter, held still 1.2 s, must become the regular shape

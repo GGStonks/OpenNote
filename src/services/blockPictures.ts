@@ -137,19 +137,30 @@ export async function drawBlock(l: BlockLayer, ink: string, scale: number, shown
 /** Boxes longer than this are not measured (a character's rects each). */
 const CHECK_CHARS = 4000;
 
+/** The lines of a text box as WebKit laid them out: per paragraph, where each starts and how wide it is. */
+export interface DomLines {
+  /** Each line's first character, a UTF-16 offset into the paragraph. */
+  starts: number[][];
+  /** From its first letter to its last (CSS px of the box); null where a paragraph begins with a space. */
+  widths: (number[] | null)[];
+}
+
 /**
- * Where WebKit started the lines of text box `id` (its element on the page): per paragraph, each
- * line's first character as a UTF-16 offset into the paragraph, as bench/textprobe.mjs measures
- * them; null when the element is missing, not laid out or too long.
+ * The lines of text box `id` on the page, as bench/textprobe.mjs measures them; null when the element
+ * is missing, not laid out or too long.
  */
-export function domLineStarts(id: string): number[][] | null {
+export function domLines(id: string): DomLines | null {
   const box = document.querySelector<HTMLElement>(`[data-text-id="${CSS.escape(id)}"]`);
   if (!box || !box.getClientRects().length || (box.textContent?.length ?? 0) > CHECK_CHARS) return null;
   const paras = [...box.querySelectorAll<HTMLElement>('.on-p')];
-  if (!paras.length) return null;
-  return paras.map((p) => {
-    const starts = [0];
-    let prev: number | null = null, at = 0;
+  // The laid-out width exactly (offsetWidth rounds it: a third of a percent on a narrow box).
+  const css = getComputedStyle(box), beside = css.boxSizing === 'border-box' ? 0 : ['paddingLeft', 'paddingRight', 'borderLeftWidth', 'borderRightWidth'].reduce((n, k) => n + parseFloat(css[k as 'paddingLeft']), 0);
+  const scale = box.getBoundingClientRect().width / (parseFloat(css.width) + beside);
+  if (!paras.length || !(scale > 0)) return null;
+  const out: DomLines = { starts: [], widths: [] };
+  for (const p of paras) {
+    const starts = [0], widths: number[] = [];
+    let prev: number | null = null, at = 0, left = 0, right = 0;
     const walker = document.createTreeWalker(p, NodeFilter.SHOW_TEXT);
     for (let node = walker.nextNode() as Text | null; node; node = walker.nextNode() as Text | null) {
       for (let j = 0; j < node.length; j++) {
@@ -158,13 +169,22 @@ export function domLineStarts(id: string): number[][] | null {
         r.setEnd(node, j + 1);
         const rect = [...r.getClientRects()].find((q) => q.width > 0 || q.height > 0);
         if (!rect) continue;
-        if (prev !== null && rect.top > prev + 2) starts.push(at + j);
+        if (prev === null) left = right = rect.left;
+        else if (rect.top > prev + 2) {
+          starts.push(at + j);
+          widths.push((right - left) / scale);
+          left = right = rect.left;
+        }
         prev = rect.top;
+        if (/\S/.test(node.data[j])) right = rect.right;
       }
       at += node.length;
     }
-    return starts;
-  });
+    widths.push((right - left) / scale);
+    out.starts.push(starts);
+    out.widths.push(/^\s/.test(p.textContent ?? '') ? null : widths);
+  }
+  return out;
 }
 
 /** The CSS stacks of the typefaces a text box uses. */
@@ -176,7 +196,7 @@ const blockFonts = (t: TextBlock) =>
  * box's characters' rects do not run along its lines: not measured.
  */
 export async function checkBlock(l: Extract<BlockLayer, { kind: 'text' }>, page: NotePage): Promise<void> {
-  if (!l.block.rotation) await textCheck(page, l.block, blockFonts(l.block), () => domLineStarts(l.block.id));
+  if (!l.block.rotation) await textCheck(page, l.block, blockFonts(l.block), () => domLines(l.block.id));
 }
 
 /**

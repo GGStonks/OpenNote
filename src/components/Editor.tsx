@@ -7,6 +7,7 @@ import { markMoved, strokeHitTest } from '../ink/strokeRenderer';
 import { setColourPicker } from '../services/eyedropper';
 import { useNoteEditor } from '../state/useNoteEditor';
 import { CanvasPage, ToolSettings, paperHex, paperIsDark, readsOnDark } from './CanvasPage';
+import { Ruler } from './Ruler';
 import { Toolbar } from './Toolbar';
 import { PencilPalette, PencilTip } from './PencilTools';
 
@@ -230,7 +231,7 @@ function loadToolPrefs(settings: AppSettings): ToolSettings {
       if (!saved.shapeColor && saved.penColor) saved.shapeColor = saved.penColor;
       // Before v2.4.0 the Draw tool used the pen's width: it starts from that width.
       if (saved.shapeWidth === undefined && saved.penWidth) saved.shapeWidth = saved.penWidth;
-      return { ...base, ...saved, stylusOnly: settings.stylusOnly, holdToSnap: settings.holdToSnap, penStyle: settings.penStyle, eraserMode: settings.eraserMode };
+      return { ...base, ...saved, ruler: false, stylusOnly: settings.stylusOnly, holdToSnap: settings.holdToSnap, penStyle: settings.penStyle, eraserMode: settings.eraserMode };
     }
   } catch {
     /* ignore */
@@ -1464,7 +1465,8 @@ export const Editor: React.FC<EditorProps> = ({ note, settings, setSettings, onS
   useBack(true, () => void goHome());
   useBack(pagesOpen, () => setPagesOpen(false));
   useBack(zenMode, () => setZenMode(false));
-  useBack(!!selection, () => setSelectionState(null));
+  useBack(!!selection && !selection.fresh, () => setSelectionState(null));
+  const putRulerAway = useCallback(() => setTools({ ruler: false }), [setTools]);
   useBack(!!busy, cancelConversion);
 
   return (
@@ -1655,8 +1657,10 @@ export const Editor: React.FC<EditorProps> = ({ note, settings, setSettings, onS
         </div>
       )}
 
+      <Ruler active={!!tools.ruler && !zenMode} onClose={putRulerAway} />
+
       {/* Selection action bar: floats by the selection (SelectionBar.tsx). */}
-      {selection && (
+      {selection && !selection.fresh && (
         <SelectionBar
           hasInk={selectionHasInk}
           gestures={gestures}

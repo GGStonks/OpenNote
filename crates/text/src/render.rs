@@ -11,9 +11,16 @@
 //! swash (cosmic-text's SwashCache), shapes by zeno.
 
 use crate::cursor::placed_para;
+use crate::optical::Outlines;
 use crate::{fonts, lay_out_full, parse_color, BoxText, DrawPara, STRIKE, UNDERLINE};
 use cosmic_text::{Color, LayoutGlyph, SwashCache, SwashContent};
 use zeno::{Fill, Mask, Stroke, Style};
+
+/// The glyphs drawn so far, of fonts the same at every size and of those that are not (optical.rs).
+struct Glyphs {
+    plain: SwashCache,
+    sized: Outlines,
+}
 
 /// A box drawn: its size in device px and its pixels (RGBA, not premultiplied).
 pub struct Rendered {
@@ -78,14 +85,19 @@ fn circle(cx: f32, cy: f32, r: f32) -> String {
 /// px), at `scale`, the box's own corner `origin` device px (a fraction) from the canvas's pixel
 /// grid as it lies on the screen.
 #[allow(clippy::too_many_arguments)]
-fn glyphs(cv: &mut Canvas, cache: &mut SwashCache, gl: &[&LayoutGlyph], dx: f32, baseline: f32, scale: f32, origin: (f32, f32), ink: Color, opacity: f32) {
+fn glyphs(cv: &mut Canvas, cache: &mut Glyphs, gl: &[&LayoutGlyph], dx: f32, baseline: f32, scale: f32, origin: (f32, f32), ink: Color, opacity: f32) {
     let mut fs = fonts().lock().unwrap_or_else(|e| e.into_inner());
     // The baseline on a whole device px of the screen, rounded as WebKit snaps it (physical()
     // would truncate).
     let base = (baseline * scale + origin.1).round();
     for g in gl {
         let p = g.physical((dx * scale + origin.0, base), scale);
-        let Some(img) = cache.get_image(&mut fs, p.cache_key).as_ref() else { continue };
+        let img = if cache.sized.has(&mut fs, g.font_id, g.font_weight) {
+            cache.sized.image(&mut fs, p.cache_key, g.font_size)
+        } else {
+            cache.plain.get_image(&mut fs, p.cache_key).as_ref()
+        };
+        let Some(img) = img else { continue };
         let color = g.color_opt.unwrap_or(ink);
         let (l, t) = (p.x + img.placement.left, p.y - img.placement.top);
         match img.content {
@@ -140,7 +152,7 @@ fn decorate(cv: &mut Canvas, gl: &[&LayoutGlyph], dx: f32, baseline: f32, scale:
 /// Draws a paragraph's list marker: beside the text at `x` (its box `w` wide, a bullet centred in
 /// it), its baseline at `baseline`.
 #[allow(clippy::too_many_arguments)]
-fn marker(cv: &mut Canvas, cache: &mut SwashCache, d: &DrawPara, x: f32, w: f32, baseline: f32, scale: f32, origin: (f32, f32), ink: Color, opacity: f32) {
+fn marker(cv: &mut Canvas, cache: &mut Glyphs, d: &DrawPara, x: f32, w: f32, baseline: f32, scale: f32, origin: (f32, f32), ink: Color, opacity: f32) {
     let gl: Vec<&LayoutGlyph> = d.marker_glyphs.iter().collect();
     let dx = if d.list.as_deref() == Some("bullet") { x + (w - d.marker_w) / 2.0 } else { x };
     glyphs(cv, cache, &gl, dx, baseline, scale, origin, ink, opacity);
@@ -185,7 +197,7 @@ pub fn render(b: &BoxText, scale: f32, origin: (f32, f32)) -> Rendered {
     let ink = parse_color(b.color.as_deref());
     let em = b.font_size;
     let lu = |px: f32| (px * 64.0).floor() / 64.0;
-    let mut cache = SwashCache::new();
+    let mut cache = Glyphs { plain: SwashCache::new(), sized: Outlines::new() };
     for d in &draws {
         let pp = placed_para(b, d);
         let opacity = pp.opacity;

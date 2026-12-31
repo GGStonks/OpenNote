@@ -14,6 +14,7 @@ import { ExportMode, PageRate, exportOffersBoth, hasNativeCanvas, platformKind, 
 import { frameRate } from '../services/frameRate';
 import { useBack } from '../services/backStack';
 import { rustGetCanvasStats } from '../services/rustCore';
+import { GlassButton } from './GlassButton';
 import { Switch } from './Switch';
 
 interface SettingsModalProps {
@@ -127,22 +128,23 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose: c
   return (
     <div className="scrim fixed inset-0 bg-black/40 z-[60] flex items-end sm:items-center justify-center sm:p-4 overscroll-contain" data-no-pan data-viewport-hole>
       <div role="dialog" aria-modal="true" aria-label="Settings" className="bg-ui-app rounded-t-[34px] sm:rounded-[34px] w-full sm:max-w-xl shadow-2xl dark:ring-1 dark:ring-white/10 overflow-hidden max-h-[calc(100dvh-16px)] flex flex-col">
-        <div className="flex-shrink-0 px-4 h-[68px] flex items-center justify-between">
-          <button onClick={onClose} title="Cancel" aria-label="Cancel" className="w-11 h-11 rounded-full flex items-center justify-center desk-button text-gray-900 dark:text-gray-100">
-            <X className="w-5 h-5" strokeWidth={2} />
-          </button>
+        <div className="flex-shrink-0 px-4 h-[72px] flex items-center justify-between">
+          <GlassButton onClick={onClose} title="Cancel" aria-label="Cancel" className="w-12 h-12">
+            <X className="w-[22px] h-[22px]" strokeWidth={2.25} />
+          </GlassButton>
           <h3 className="font-semibold text-[17px] text-gray-900 dark:text-gray-100">Settings</h3>
-          <button
+          <GlassButton
+            tint
             onClick={() => {
               onSave(draft);
               close();
             }}
             title="Save"
             aria-label="Save"
-            className="w-11 h-11 rounded-full flex items-center justify-center bg-blue-600 hover:bg-blue-700 text-white active:scale-95 transition"
+            className="w-12 h-12"
           >
-            <Check className="w-5 h-5" strokeWidth={2.25} />
-          </button>
+            <Check className="w-6 h-6" strokeWidth={2.5} />
+          </GlassButton>
         </div>
 
         <div className="px-4 sm:px-5 pt-5 pb-[calc(1.5rem_+_var(--sa-bottom))] space-y-7 overflow-y-auto overscroll-contain">

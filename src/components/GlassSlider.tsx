@@ -2,7 +2,7 @@ import React, { useLayoutEffect, useRef } from 'react';
 import { haptic } from '../platform';
 import { BOUNCY, JELLY, SNAPPY, Springs, give, reducedMotion } from './elastic';
 
-const KNOB = 38;
+const KNOB = 40;
 /** The track gives this much (px) when the finger pulls on past its end. */
 const PAST = 14;
 
@@ -141,7 +141,9 @@ export const GlassSlider: React.FC<{
       <div ref={track} className="absolute inset-x-0 top-1/2 -mt-[3px] h-1.5 rounded-full overflow-hidden bg-[rgba(120,120,128,0.24)] dark:bg-[rgba(120,120,128,0.4)]">
         <div ref={fill} className="h-full w-full bg-blue-500" style={{ transformOrigin: '0 50%' }} />
       </div>
-      <div ref={knob} className="slider-knob absolute left-0 top-1/2 -mt-3 h-6 rounded-full pointer-events-none" style={{ width: KNOB }} />
+      <div ref={knob} className="glass-knob slider-knob absolute left-0 top-1/2 -mt-3 h-6" style={{ width: KNOB }}>
+        <span className="slider-lens" />
+      </div>
     </div>
   );
 };

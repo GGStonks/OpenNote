@@ -72,7 +72,7 @@ const out = await page.evaluate(async ({ faces, families, spanFamilies, ids }) =
     // A run in another typeface: its test font.
     for (const sp of box.querySelectorAll('[data-f]')) sp.style.fontFamily = `'${spanFamilies[sp.dataset.f]}'`;
   }
-  await Promise.all(faces.map((f) => document.fonts.load(`${f.style} ${f.weight} 16px '${f.family}'`)));
+  await Promise.all(faces.map((f) => document.fonts.load(`${f.style} ${String(f.weight).split(" ")[0]} 16px '${f.family}'`)));
   await document.fonts.ready;
   await new Promise((r) => setTimeout(r, 500));
   return ids.map((id) => {

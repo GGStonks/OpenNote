@@ -9,6 +9,11 @@ export interface Selection {
   textIds: string[];
   imageIds: string[];
   bounds: Rect;
+  /**
+   * A line or circle just made (snapped by holding, or drawn along the ruler) offers its handles for
+   * a few seconds, without the selection's bar: writing on over it goes on as if they were not there.
+   */
+  fresh?: boolean;
 }
 
 export function isEmptySelection(s: Selection | null): boolean {

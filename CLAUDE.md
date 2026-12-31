@@ -401,11 +401,18 @@ Smoothness lives in the camera, which the DOM and the canvas share; never in one
   lists how each of TEXT_FONTS resolves). Rust draws the text boxes in the apps only once the
   device's own check trusts it (rustCore `textTrusted`): until then each box near the view is
   drawn by the page and laid out by Rust from its copy against where WebKit started the lines of
-  the page's own element (blockPictures `domLineStarts`, crates/native `textCheck`), counted per
-  app version in localStorage `opennote_text_check_v1`: 8 boxes the same and none differing turn
+  the page's own element (blockPictures `domLines`, crates/native `textCheck`: each line's start, and
+  its width within 0.6 %, the reply's `wider`), counted per
+  app version in localStorage `opennote_text_check_v2`: 8 boxes the same and none differing turn
   it on, a difference keeps it off (`text-check` / `text-checks` crumbs); `opennote_rust_text`
   '1' / '0' overrides. `nativeblocks` runs the check first (this PC's Chromium: 2 of 2), then
   forces it.
+  Fonts drawn for their size (crates/text optical.rs): a browser sets the `opsz` axis to the CSS
+  font size and applies Apple's `trak` table; cosmic-text does neither, so San Francisco's text came
+  out 2-3 % wider in Rust's picture than in the page's element, and a text box shrank as the lasso
+  took it (the element shows while it is dragged) and grew back when let go (until 3.2.7).
+  `--only textlayout` compares each line's width too, Adwaita Sans standing in for San Francisco (an
+  `opsz` axis; Chromium only, WebKitGTK sets no optical size).
 - The pen pins the camera (crates/viewport `Viewport::pen`, viewport_service `pen`): when the
   Pencil / stylus touches the glass the camera stops where it shows (a palm taken for a scroll, a
   glide, a pinch's zoom, a settle: committed as shown, within the zoom's and scroll's limits; a
@@ -832,7 +839,7 @@ show the iPad's compositing cost).
   (`data-tool-dock`, components/ToolDock.tsx) is never wider or taller than the screen: its tools are
   a strip that scrolls (ends fade where tools lie beyond, the chosen tool is scrolled into view,
   `useScrollStrip`), its popovers anchor to the dock outside the strip's clip. It holds six tools, the
-  colour in hand and "…" (laser, hand, finger ink, its place, and which of them, the favourite
+  ruler (on a phone under "…", in the bar only while it is out), the colour in hand and "…" (laser, hand, finger ink, its place, and which of them, the favourite
   colours and the widths also stand in the bar); it is dragged at once by its
   grabber, its rim, the shrunk circle, or a finger pulling a tool away from the bar's line (`PULL`,
   18 px); along the tools once held 250 ms (a hand resting on it, or a swipe, moved it), to the bottom, left
@@ -840,6 +847,11 @@ show the iPad's compositing cost).
   PencilKit's palette); kept per device in localStorage `opennote_dock_v1`. A drag is heard on the
   window (a fast first step already leaves the bar). `--only dock [--shots <dir>]`. Bars along the bottom (paste, zoom) stand above a
   bottom dock (Editor `dockLift`); the selection bar floats by the selection (`--only selbar`).
+  Its tools are drawn as the implements they are (ToolArt.tsx: 32 x 48 SVGs, the ink's colour on the
+  tip, the one in hand standing taller), 52 x 60 px each (44 x 52 on a phone), the grabber 48 x 60. A
+  finger on the dock never moves the note: its hole reaches 12 px past the bar (`data-dock-rim`),
+  and while it is dragged the Rust camera takes no finger at all (rustCore `rustViewportHold`: the camera
+  pinned as by the pen), for a finger half on the bar moved both.
   The pages panel (PageManager.tsx) stands on the right, beside the note from `md` up, and the note
   moves aside: the editor's root carries `--pages-w` (the bars keep clear of it), and the camera
   glides to the narrower fit (viewport `ease_from`, `smooth` in `viewportSet`; a rotation does not
@@ -974,7 +986,9 @@ show the iPad's compositing cost).
   `npx vite build --target chrome74` + `npx cap sync android` + assembleDebug (never release that).
 - Movement (all by transform and opacity, so the compositor's; `prefers-reduced-motion` honoured):
   `elastic.ts` is the one spring of the glass (`useElastic(ref)`: a bar gives under the finger, leans
-  after it and springs back); `GlassSlider.tsx` every slider; `popMotion.ts` how menus, dialogs and
+  after it and springs back); `GlassSlider.tsx` every slider, `Switch.tsx`, `Segmented.tsx`
+  (both also dragged: the knob, a lens while held, on springs) and `GlassButton.tsx` (the library's +, a
+  sheet's ✓ and X; `tint` for the main one) the other controls of glass; `popMotion.ts` how menus, dialogs and
   sheets come and go: a menu (`OnScreen`) grows out of the tap, a scrim carries the class `scrim`,
   and one React took out is put back for the 0.2 s it takes to leave (`data-leaving`): nothing to do
   in each. An animation keeps the element's own transform (a menu centred by `translate` jumped half its
@@ -1111,6 +1125,19 @@ show the iPad's compositing cost).
   drawn line (shapeEdit.ts role 'end'): dragging one moves that end, the stroke turned and scaled
   about the other end (its width kept), snapping to other shapes as shape handles do. `--only
   endhandles`.
+- A shape is changed without the lasso: a line or circle made with the pen (snapped by holding, or along
+  the ruler) shows its handles by itself for `FRESH_MS` (Selection `fresh`: no selection bar, its body lets
+  touches through, the pen takes a handle only within `FRESH_REACH` of it, else it writes on), and the pen
+  held still on a shape's line for `PICK_HOLD_MS` picks it up (a dot there stays a dot). Not after the
+  Draw tool: a chain of lines begins where the last one ended; its own tap picks a line up.
+- The ruler (Ruler.tsx, the dock's button, `tools.ruler`, never kept between starts): a strip lying on the
+  screen, the note moving under it. One finger moves it, two turn it (stopping at every 45°), a mouse's
+  wheel turns it, a tap on its angle goes to the next 45°. A pen landing by an edge (`rulerEdgeAt`: 26 px
+  outside, 15 px of rim inside, where the strip hands its pointerdown on to the note) draws a line snapped
+  from its first sample (`ruled`, `drawAlongRuler`): an ordinary line shape, sent to the shells as a
+  drawing, with no `documentSnap` / `documentPen` (Rust would compute it from the unprojected samples).
+  Squares along it (`data-viewport-hole`) keep the Rust camera off it; `rustViewportHold` drops the
+  fingers for as long as it is held. `--only ruler [--native] [--shots <dir>]`.
 - `npm run bench:pen` — synthetic pen benchmark; `npm run bench:replay -- bench/recordings/<file>.json` — real recordings (Settings → Diagnostics → Record pen strokes → Send to PC)
 - `npm run bench:overshoot` — real recordings through the whole pen pipeline (densify, engine, smoothing): how far the ink strays from the pen's path, and corners after the pen rests
 - `npm run bench:hooks` — real recordings: a stroke's end turning back where the pen did not. The points given to the engine (strokeRenderer.ts `enginePoints`) leave out a pressured stroke's trailing samples without force (the Pencil in the air after its lift) and a finger / mouse stroke's lift sample when it turns back (Android reports it ~25 ms late, a few px back along the path): both made a hook at the end of quick strokes

@@ -2943,6 +2943,7 @@ dependencies = [
  "cosmic-text",
  "serde",
  "serde_json",
+ "swash",
  "unicode-linebreak",
  "unicode-segmentation",
  "zeno",

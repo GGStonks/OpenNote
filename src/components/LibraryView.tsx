@@ -11,6 +11,7 @@ import { convertPdfBytesToLatex, PdfLatexProgress, PdfLatexResult } from '../ser
 import { HttpAbortError, ExportMode, exportFile, exportOffersBoth } from '../platform';
 import { NoteThumb } from './NoteThumb';
 import { CloseButton } from './CloseButton';
+import { GlassButton } from './GlassButton';
 import { Segmented } from './Segmented';
 import { OnScreen, useOnScreen } from './onScreen';
 import { Logo } from './Logo';
@@ -716,12 +717,9 @@ export const LibraryView: React.FC<LibraryViewProps> = (p) => {
           Capture your handwritten notes, mathematical derivations with LaTeX, diagrams, and audio recordings.
         </p>
         <div className="flex items-center gap-3">
-          <button
-            onClick={p.onCreateNote}
-            className="flex items-center gap-2 px-5 h-11 rounded-full bg-blue-600 text-white font-semibold text-[15px] hover:bg-blue-700 active:scale-95 transition"
-          >
+          <GlassButton tint onClick={p.onCreateNote} className="gap-2 px-5 h-12 font-semibold text-[15px]">
             <Plus className="w-4 h-4" strokeWidth={2} /> New note
-          </button>
+          </GlassButton>
           <button
             onClick={() => importRef.current?.click()}
             className="flex items-center gap-2 px-5 h-11 rounded-full desk-button text-gray-900 dark:text-gray-100 font-semibold text-[15px] active:scale-95 transition"
@@ -1108,18 +1106,19 @@ export const LibraryView: React.FC<LibraryViewProps> = (p) => {
             </button>
           </OnScreen>
         )}
-        <button
+        <GlassButton
+          tint
           onPointerDown={fabDown}
           onPointerUp={fabUp}
           onPointerLeave={fabCancel}
           onPointerCancel={fabCancel}
           onContextMenu={(e) => { e.preventDefault(); fabCancel(); setFabMenu(true); }}
-          className={`w-14 h-14 rounded-full bg-blue-600 hover:bg-blue-700 text-white shadow-[0_6px_20px_rgba(0,0,0,0.18)] flex items-center justify-center active:scale-95 transition ${fabMenu ? 'rotate-45' : ''}`}
+          className="w-[62px] h-[62px]"
           title="New note (hold to import a file)"
           aria-label="New note"
         >
-          <Plus className="w-7 h-7" strokeWidth={2} />
-        </button>
+          <Plus className={`w-[30px] h-[30px] transition-transform duration-200 ${fabMenu ? 'rotate-45' : ''}`} strokeWidth={2.25} />
+        </GlassButton>
         {/*
           Every file can be picked (no accept list): Android lets only the listed MIME types be
           chosen and iOS only known file types, and a Notability note (.note) or an .opennote file

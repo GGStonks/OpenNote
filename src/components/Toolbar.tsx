@@ -3,7 +3,7 @@ import { tile } from './look';
 import { Segmented } from './Segmented';
 import { Switch } from './Switch';
 import {
-  Undo2, Redo2, PenLine, Highlighter, Eraser, Lasso, Type, Hand, Share, Settings, ChevronLeft, Plus,
+  Undo2, Redo2, Hand, Share, Settings, ChevronLeft, Plus,
   LayoutTemplate, Sparkles, Image as ImageIcon, Sigma, Shapes, Trash2, Copy, MoreHorizontal,
   Spline, Slash, Square, Circle, Dot, Pointer, PointerOff, ClipboardPaste, PanelRight, FileText,
   Bookmark, Cast, Eye, Search, MoveUpRight, Sliders, Check, Wand2
@@ -21,6 +21,7 @@ import type { MirrorStatus } from '../services/rustCore';
 import { GlassSlider } from './GlassSlider';
 import { useElastic } from './elastic';
 import { useScrollStrip } from './scrollStrip';
+import { EraserArt, HighlighterArt, LaserArt, LassoArt, PenArt, RulerArt, ShapePenArt, TextArt, ToolArtDefs } from './ToolArt';
 import { DockEdge, DockExtra, DockFrame, DockGrabber, DockPrefs } from './ToolDock';
 import { useGlass } from '../services/nativeGlass';
 
@@ -163,15 +164,17 @@ const ToolDockButton: React.FC<{
   active: boolean;
   title: string;
   onClick: () => void;
+  /** Left out on a phone's bar (it is under "…" there). */
+  wide?: boolean;
   children: React.ReactNode;
-}> = ({ active, title, onClick, children }) => (
+}> = ({ active, title, onClick, wide, children }) => (
   <button
     onClick={onClick}
     title={title}
     aria-label={title}
     aria-pressed={active}
     data-active={active || undefined}
-    className={`flex-shrink-0 min-w-[40px] min-h-[40px] h-10 w-10 sm:h-[52px] sm:w-[52px] sm:[&>svg]:w-6 sm:[&>svg]:h-6 rounded-full flex items-center justify-center relative glass-press ${
+    className={`dock-tool ${wide ? 'max-sm:hidden' : ''} flex-shrink-0 h-[52px] w-11 sm:h-[60px] sm:w-[52px] [&>svg:not(.tool-art)]:w-6 [&>svg:not(.tool-art)]:h-6 sm:[&>svg:not(.tool-art)]:w-[27px] sm:[&>svg:not(.tool-art)]:h-[27px] rounded-full flex items-center justify-center relative glass-press ${
       active ? 'glass-chosen' : 'text-gray-700 dark:text-gray-200 hover:bg-black/5 dark:hover:bg-white/10'
     }`}
   >
@@ -334,8 +337,13 @@ export const Toolbar: React.FC<ToolbarProps> = (p) => {
   const inBar = (x: DockExtra) => p.dock.extras.includes(x) || (x !== 'finger' && tools.tool === x);
   const colorMenu = tools.tool === 'highlighter' ? 'hl' : tools.tool === 'shape' ? 'shape' : 'pen';
   const colored = tools.tool === 'pen' || tools.tool === 'shape' || tools.tool === 'highlighter';
+  const RULER_TITLE = tools.ruler ? 'Put the ruler away' : 'Ruler: draw along its edges; move it with one finger, turn it with two';
+  const toggleRuler = () => {
+    dockPop.setOpen(null);
+    setTools({ ruler: !tools.ruler });
+  };
   const EXTRA_TOOLS: { id: DockExtra; label: string; title: string; icon: React.ReactNode; active: boolean; press: () => void }[] = [
-    { id: 'laser', label: 'Laser', title: 'Laser pointer: a red dot and a fading trail where the pen is, nothing saved (shown on the PC when casting)', icon: <Pointer className="w-5 h-5 text-red-500" strokeWidth={1.75} />, active: tools.tool === 'laser', press: () => selectTool('laser') },
+    { id: 'laser', label: 'Laser', title: 'Laser pointer: a red dot and a fading trail where the pen is, nothing saved (shown on the PC when casting)', icon: <LaserArt />, active: tools.tool === 'laser', press: () => selectTool('laser') },
     { id: 'hand', label: 'Hand', title: 'Hand (Pan / Scroll)', icon: <Hand className="w-5 h-5" strokeWidth={1.75} />, active: tools.tool === 'hand', press: () => selectTool('hand') },
     {
       id: 'finger', label: 'Finger ink', active: !tools.stylusOnly, press: () => setTools({ stylusOnly: !tools.stylusOnly }),
@@ -344,13 +352,14 @@ export const Toolbar: React.FC<ToolbarProps> = (p) => {
     },
   ];
   const TOOL_ICON: Partial<Record<ToolType, React.ReactNode>> = {
-    highlighter: <Highlighter className="w-5 h-5" strokeWidth={1.75} />,
-    eraser: <Eraser className="w-5 h-5" strokeWidth={1.75} />,
-    lasso: <Lasso className="w-5 h-5" strokeWidth={1.75} />,
-    text: <Type className="w-5 h-5" strokeWidth={1.75} />,
+    pen: <PenArt color={tools.penColor} kind={tools.penStyle} />,
+    shape: <ShapePenArt color={tools.shapeColor} mode={tools.shapeMode} />,
+    highlighter: <HighlighterArt color={tools.highlighterColor} />,
+    eraser: <EraserArt mode={tools.eraserMode} />,
+    lasso: <LassoArt rect={tools.lassoMode === 'rect'} />,
+    text: <TextArt />,
     laser: EXTRA_TOOLS[0].icon,
     hand: EXTRA_TOOLS[1].icon,
-    shape: SHAPE_MODES.find((m) => m.id === tools.shapeMode)?.icon,
   };
   const strip = useScrollStrip(vertical, tools.tool);
 
@@ -657,10 +666,10 @@ export const Toolbar: React.FC<ToolbarProps> = (p) => {
           FLOATING GLASS TOOL DOCK (Bottom-Center or Docked Left / Right)
           ========================================================================= */}
       <DockFrame dockRef={dockPop.ref} prefs={p.dock} onPrefs={p.onDock} onDragStart={() => dockPop.setOpen(null)}>
+        <ToolArtDefs />
         {p.dock.min ? (
-          <button onClick={() => p.onDock({ min: false })} title="Show the toolbar" aria-label="Show the toolbar" data-dock-grabber className="relative w-11 h-11 sm:w-[52px] sm:h-[52px] sm:[&>svg]:w-6 sm:[&>svg]:h-6 rounded-full flex items-center justify-center text-gray-800 dark:text-gray-100">
-            {TOOL_ICON[tools.tool] ?? <PenLine className="w-5 h-5" strokeWidth={1.75} />}
-            {colored && <span className="absolute bottom-1.5 right-1.5 w-2.5 h-2.5 rounded-full ring-1 ring-white/90 dark:ring-white/50" style={{ backgroundColor: currentStrokeColor }} />}
+          <button onClick={() => p.onDock({ min: false })} title="Show the toolbar" aria-label="Show the toolbar" data-dock-grabber className="dock-circle relative w-[52px] h-[52px] sm:w-[60px] sm:h-[60px] rounded-full flex items-center justify-center text-gray-800 dark:text-gray-100">
+            {TOOL_ICON[tools.tool] ?? TOOL_ICON.pen}
           </button>
         ) : (
         <>
@@ -668,8 +677,9 @@ export const Toolbar: React.FC<ToolbarProps> = (p) => {
         <div
           ref={strip.ref}
           onScroll={strip.onScroll}
-          style={strip.style}
-          className={`flex items-center gap-1 no-scrollbar overscroll-contain ${vertical ? 'flex-col overflow-y-auto' : 'flex-row overflow-x-auto'} ${strip.style ? (vertical ? '[touch-action:pan-y]' : '[touch-action:pan-x]') : ''}`}
+          // (A mask fades its ends, and would cut off what opens from it.)
+          style={dockPop.open ? undefined : strip.style}
+          className={`flex items-center gap-0.5 no-scrollbar overscroll-contain ${vertical ? 'flex-col overflow-y-auto' : 'flex-row overflow-x-auto'} ${strip.style ? (vertical ? '[touch-action:pan-y]' : '[touch-action:pan-x]') : ''}`}
         >
         {/* Pen Button */}
         <div>
@@ -678,11 +688,7 @@ export const Toolbar: React.FC<ToolbarProps> = (p) => {
             title="Pen (tap again for options)"
             onClick={() => selectTool('pen', 'pen')}
           >
-            <PenLine className="w-5 h-5" strokeWidth={1.75} />
-            <span
-              className="absolute bottom-1.5 right-1.5 w-2 h-2 rounded-full ring-1 ring-white/90 dark:ring-white/50"
-              style={{ backgroundColor: tools.penColor }}
-            />
+            {TOOL_ICON.pen}
           </ToolDockButton>
 
           {dockPop.open === 'pen' && (
@@ -713,11 +719,7 @@ export const Toolbar: React.FC<ToolbarProps> = (p) => {
             title="Smart pen: smooth curves, lines, rectangles, ellipses, fills (tap again for options)"
             onClick={() => selectTool('shape', 'shape')}
           >
-            {SHAPE_MODES.find((m) => m.id === tools.shapeMode)?.icon ?? <Spline className="w-5 h-5" strokeWidth={1.75} />}
-            <span
-              className="absolute bottom-1.5 right-1.5 w-2 h-2 rounded-full ring-1 ring-white/90 dark:ring-white/50"
-              style={{ backgroundColor: tools.shapeColor }}
-            />
+            {TOOL_ICON.shape}
           </ToolDockButton>
 
           {dockPop.open === 'shape' && (
@@ -797,11 +799,7 @@ export const Toolbar: React.FC<ToolbarProps> = (p) => {
             title="Highlighter (tap again for options)"
             onClick={() => selectTool('highlighter', 'hl')}
           >
-            <Highlighter className="w-5 h-5" strokeWidth={1.75} />
-            <span
-              className="absolute bottom-1.5 right-1.5 w-2 h-2 rounded-full ring-1 ring-white/90 dark:ring-white/50"
-              style={{ backgroundColor: tools.highlighterColor }}
-            />
+            {TOOL_ICON.highlighter}
           </ToolDockButton>
 
           {dockPop.open === 'hl' && (
@@ -826,7 +824,7 @@ export const Toolbar: React.FC<ToolbarProps> = (p) => {
             title="Eraser (tap again for options)"
             onClick={() => selectTool('eraser', 'eraser')}
           >
-            <Eraser className="w-5 h-5" strokeWidth={1.75} />
+            {TOOL_ICON.eraser}
           </ToolDockButton>
 
           {dockPop.open === 'eraser' && (
@@ -852,7 +850,7 @@ export const Toolbar: React.FC<ToolbarProps> = (p) => {
             title="Lasso: select, move, recolor, convert to LaTeX/TikZ"
             onClick={() => selectTool('lasso', 'lasso')}
           >
-            <Lasso className="w-5 h-5" strokeWidth={1.75} />
+            {TOOL_ICON.lasso}
           </ToolDockButton>
 
           {dockPop.open === 'lasso' && (
@@ -875,7 +873,17 @@ export const Toolbar: React.FC<ToolbarProps> = (p) => {
           title="Text Box"
           onClick={() => selectTool('text')}
         >
-          <Type className="w-5 h-5" strokeWidth={1.75} />
+          {TOOL_ICON.text}
+        </ToolDockButton>
+
+        {/* On a phone the colour and "…" need its place: under "…", and here while it is out. */}
+        <ToolDockButton
+          active={!!tools.ruler}
+          title={RULER_TITLE}
+          onClick={toggleRuler}
+          wide={!tools.ruler}
+        >
+          <RulerArt />
         </ToolDockButton>
 
         {EXTRA_TOOLS.filter((x) => inBar(x.id)).map((x) => (
@@ -933,10 +941,10 @@ export const Toolbar: React.FC<ToolbarProps> = (p) => {
           <button
             onClick={() => dockPop.setOpen(dockPop.open === colorMenu ? null : colorMenu)}
             disabled={!colored}
-            className="hidden min-[430px]:flex flex-shrink-0 w-10 h-10 sm:w-[52px] sm:h-[52px] items-center justify-center rounded-full glass-press disabled:opacity-30"
+            className="hidden min-[430px]:flex flex-shrink-0 w-11 h-[52px] sm:w-[52px] sm:h-[60px] items-center justify-center rounded-full glass-press disabled:opacity-30"
             title="Colour and width"
           >
-            <span className="w-6 h-6 sm:w-7 sm:h-7 rounded-full ring-2 ring-white/90 dark:ring-white/40 shadow-[0_0_0_2.5px_rgba(0,0,0,0.12)]" style={{ backgroundColor: currentStrokeColor }} />
+            <span className="w-7 h-7 sm:w-[34px] sm:h-[34px] rounded-full ring-2 ring-white/90 dark:ring-white/40 shadow-[0_0_0_2.5px_rgba(0,0,0,0.12)]" style={{ backgroundColor: currentStrokeColor }} />
           </button>
         )}
 
@@ -948,14 +956,14 @@ export const Toolbar: React.FC<ToolbarProps> = (p) => {
           {dockPop.open === 'dock' && (
             // Keyed by what moves the bar under it: placed on the screen again each time.
             <DockPopover key={`${dockPos}${p.dock.extras}`} position={dockPos}>
-              <div className="grid grid-cols-3 gap-2 mb-3">
-                {EXTRA_TOOLS.map((x) => (
+              <div className="grid grid-cols-4 sm:grid-cols-3 gap-2 mb-3">
+                {[{ id: 'ruler', label: 'Ruler', title: RULER_TITLE, icon: <RulerArt />, active: !!tools.ruler, press: toggleRuler }, ...EXTRA_TOOLS].map((x) => (
                   <button
                     key={x.id}
                     onClick={x.press}
                     title={x.title}
                     aria-pressed={x.active}
-                    className={`h-16 rounded-2xl flex flex-col items-center justify-center gap-1 text-xs font-medium ${x.active ? 'glass-chosen' : 'bg-ui-raised text-gray-700 dark:text-gray-200'}`}
+                    className={`${x.id === 'ruler' ? 'sm:hidden' : ''} h-[76px] [&>.tool-art]:h-9 [&>.tool-art]:w-6 rounded-2xl flex flex-col items-center justify-center gap-1 text-xs font-medium ${x.active ? 'glass-chosen' : 'bg-ui-raised text-gray-700 dark:text-gray-200'}`}
                   >
                     {x.icon}
                     {x.label}

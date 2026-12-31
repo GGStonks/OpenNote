@@ -28,6 +28,7 @@ import { prewarmTools } from '../editor/prewarm';
 import { ShapeHandle, SnapAdjust, adjustSnappedShape, closesAt, dragHandle, handlesOnly, shapeHandles } from '../editor/shapeEdit';
 import { XY } from '../ink/spline';
 import { haptic } from '../platform';
+import { rulerEdgeAt } from './Ruler';
 import { cameraFeed, canvasFellBack, canvasHealth, rustDrawsText, textTrusted, textWasChecked, deskRgba, documentErase, documentEraseCheck, documentDraw, documentDrawCheck, documentHandle, documentInStep, documentNative, documentPen, documentSnap, documentSelect, documentSnapCheck, documentTransform, documentTransformCheck, documentStart, documentStop, fallBackFromNativeCanvas, forgetImage, imageKey, mirrorLaser, rustCanvasImageStatus, rustGetCanvasStats, rustHas, rustSetCanvasFrame, rustSetCanvasOverlay, rustSetCanvasScene, rustSetCanvasSelection } from '../services/rustCore';
 import { useCanvasPageStream, useSheetWindow } from '../services/canvasPages';
 import { GestureBus } from '../editor/gestures';
@@ -90,6 +91,8 @@ export interface ToolSettings {
   shapeSnap: boolean;
   /** Snap the smart pen to the lattice of grid / dot paper. */
   shapeGridSnap: boolean;
+  /** The ruler lies on the note (Ruler.tsx). */
+  ruler?: boolean;
 }
 
 interface CanvasPageProps {
@@ -396,6 +399,10 @@ const FINGER_REACH = 16;
 const PEN_REACH = 6;
 /** The hand resting beside the pen taps nothing for this long after it. */
 const PALM_AFTER_PEN_MS = 600;
+/** A pen held still this long on a shape's line picks the shape up (a dot takes far less). */
+const PICK_HOLD_MS = 420;
+/** How long a shape just made offers its handles, and how near one the pen must then land to take it. */
+const FRESH_MS = 5000, FRESH_REACH = 11;
 const SEL_RADIUS = 5;
 const SEL_DASH = [6, 4];
 
@@ -2137,6 +2144,8 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
     start: number;
     /** `width`: a pen stroke's snapped shape keeps its handwriting's width (snapWidth). */
     snapped: { points: Point[]; closed: boolean; kind: Stroke['shapeKind']; width?: number } | null;
+    /** Drawn along the ruler's edge (page px, a unit vector): `snapped` runs from `lo` to `hi` along it. */
+    ruled?: { x: number; y: number; ux: number; uy: number; lo: number; hi: number };
     /** After a hold-snap the pen keeps sizing the shape until it lifts. */
     adjust: SnapAdjust | null;
     /** For Rust's check of a snapped pen stroke: the points the hold snapped, the pen's last sizing. */
@@ -2423,6 +2432,22 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
     const ws = g.widths ? [...g.widths].sort((a, b) => a - b) : [];
     const drawn = ws.length ? ws[ws.length >> 1] : g.width;
     return (drawn / strokeWidth({ ...style, isShape: true })) * style.width;
+  };
+
+  /**
+   * The straight line a stroke by the ruler's edge makes: from the least to the furthest place the
+   * pen was along it, wherever the pen strays.
+   */
+  const drawAlongRuler = (d: NonNullable<typeof drawing.current>, from = 0) => {
+    const r = d.ruled;
+    if (!r) return;
+    for (let i = from; i < d.points.length; i++) {
+      const s = (d.points[i].x - r.x) * r.ux + (d.points[i].y - r.y) * r.uy;
+      r.lo = Math.min(r.lo, s);
+      r.hi = Math.max(r.hi, s);
+    }
+    const end = (s: number): Point => ({ x: r.x + r.ux * s, y: r.y + r.uy * s, pressure: 0.5 });
+    d.snapped = { points: [end(r.lo), end(r.hi)], closed: false, kind: 'line' };
   };
 
   /** Settled live ink of a finished/cancelled stroke, cleared on the next frame. */
@@ -2836,6 +2861,21 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
     if (bounds) setSelection({ ...sel, bounds });
     return !!bounds;
   };
+  /** A shape just made shows its handles once the page holds it (Selection `fresh`). */
+  const offered = useRef<string | null>(null);
+  useEffect(() => {
+    const made = offered.current ? page.strokes.find((s) => s.id === offered.current) : undefined;
+    if (!made) return;
+    offered.current = null;
+    const sel = { pageId: page.id, strokeIds: [made.id], latexIds: [], textIds: [], imageIds: [] };
+    const bounds = handlesOnly(made) && !drawing.current ? computeBounds(page, sel) : null;
+    if (bounds) setSelection({ ...sel, bounds, fresh: true });
+  }, [page.strokes]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => {
+    if (!selection?.fresh) return;
+    const timer = setTimeout(() => setSelection(null), FRESH_MS);
+    return () => clearTimeout(timer);
+  }, [selection, setSelection]);
   /** The Text tool on a box edits it, elsewhere with a box being written ends that; whether it did. */
   const tapText = (pt: { x: number; y: number }): boolean => {
     // A text box under the pen is edited (its text and its bar), not covered by a new one: the
@@ -2871,6 +2911,7 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
     // Any touch outside the selection lets it go at once: a finger, the pen, any tool (the frame,
     // its handles and the selection bar lie over this layer, so a touch reaching it is outside).
     if (selection) setSelection(null);
+    offered.current = null;
     if (tool === 'hand') return;
     if (e.pointerType === 'touch' && (tools.stylusOnly || gestures.touches > 1 || gestures.navigating)) return;
     if (tool === 'laser') {
@@ -3011,6 +3052,25 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
     };
     drawing.current.model?.add(pt.x, pt.y, pt.t ?? 0, pt.pressure);
     drawing.current.dense?.push(pt);
+    const edge = tool === 'pen' || tool === 'highlighter' || (tool === 'shape' && toolsRef.current.shapeMode !== 'point') ? rulerEdgeAt(e.clientX, e.clientY) : null;
+    // A shape's line under a pen that stays still: the shape is picked up, no lasso needed. Any
+    // movement arms the hold that snaps instead (armHoldToSnap), which takes this timer's place.
+    if (!edge && (tool === 'pen' || tool === 'highlighter')) {
+      const d = drawing.current, where = { clientX: e.clientX, clientY: e.clientY };
+      if (shapeAt(pageRef.current.strokes, pagePoint(where), PEN_REACH / Math.max(0.3, zoomRef.current), false))
+        d.holdTimer = setTimeout(() => {
+          if (drawing.current !== d || !d.points.every((p) => Math.hypot(p.x - d.points[0].x, p.y - d.points[0].y) < 3)) return;
+          if (!tapShape(where, PEN_REACH, false)) return;
+          finishStroke(d, true, d.pointerType);
+          haptic('snap');
+          requestRender();
+        }, PICK_HOLD_MS);
+    }
+    if (edge) {
+      const at = pagePoint({ clientX: edge.x, clientY: edge.y });
+      drawing.current.ruled = { ...at, ux: edge.ux, uy: edge.uy, lo: Infinity, hi: -Infinity };
+      drawAlongRuler(drawing.current);
+    }
     syncInk(drawing.current);
     gestures.inking = true;
     gestures.inkingWith = e.pointerType;
@@ -3122,6 +3182,7 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
   /** Adds pen samples (web pointer events or the shell's 240 Hz Pencil samples) to the stroke. */
   function ingestSamples(d: NonNullable<typeof drawing.current>, events: (PointerEvent | PencilSample)[], predictedEvent: PointerEvent | PencilSample | null) {
     let snapTick = false;
+    const before = d.points.length - 1;
     for (const ce of events) {
       if ('buttons' in ce && (ce.pointerType === 'pen' || ce.pointerType === 'mouse') && (ce as PointerEvent).buttons === 0) continue;
       const pt = toPoint(ce, d.start, stylusAngles(ce as PointerEvent));
@@ -3166,6 +3227,7 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
       }
     }
     if (snapTick) haptic('snap');
+    if (d.ruled) drawAlongRuler(d, before);
     if (d.snapped && d.adjust) {
       const pen = d.points[d.points.length - 1];
       d.snapped = { ...d.snapped, points: adjustSnappedShape(d.adjust, pen) };
@@ -3379,6 +3441,8 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
     if (drawing.current !== d) return;
     drawing.current = null;
     gestures.inking = false;
+    // A tap by the ruler is a dot, not a line without length.
+    if (d.ruled && d.ruled.hi - d.ruled.lo < 2 / Math.max(0.3, zoomRef.current)) d.snapped = null;
     retireInk(d);
     releaseLive();
     const ink = d.ink ?? d.castInk;
@@ -3486,6 +3550,7 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
       // shell's live session's), committed in place of the page's when they are the same (S2 step 2).
       const pid = page.id, snapPts = d.snapped && !d.smart ? d.snapSource : undefined, snapPen = d.snapPen, pen = d.tool === 'pen';
       const shell = !d.snapped ? d.shell : undefined;
+      if (d.snapped) offered.current = stroke.id;
       editor.commitPage(
         pid,
         (p) => ({ ...p, strokes: [...p.strokes, stroke] }),
@@ -4005,12 +4070,22 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
     if (!editShape || !selection) return;
     e.stopPropagation();
     e.preventDefault();
+    const box = e.currentTarget.getBoundingClientRect();
+    const beside = Math.hypot(e.clientX - box.left - box.width / 2, e.clientY - box.top - box.height / 2) > FRESH_REACH;
+    if (selection.fresh && e.pointerType === 'pen' && (beside || rulerEdgeAt(e.clientX, e.clientY))) {
+      // The pen writes on beside a line it has just made: only right on a handle does it take it,
+      // and along the ruler it draws the next line.
+      inputRef.current?.dispatchEvent(new PointerEvent('pointerdown', e.nativeEvent));
+      return;
+    }
+    const sel = { ...selection, fresh: undefined };
+    if (selection.fresh) setSelection(sel);
     (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
     const others = page.strokes.filter((s) => s.id !== editShape.id);
     const grid = tools.shapeGridSnap ? paperGrid(sheetAt(h.y).paperStyle) : null;
     const cache = snapCacheFor(others, tools.shapeSnap, grid);
     if (!isNative && !claimLive()) return;
-    handleDrag.current = { pointerId: e.pointerId, orig: editShape, handle: h, cache, sel: selection, last: editShape, snapped: false, snapDot: null, guideLine: null, snapOpt: { snap: tools.shapeSnap, grid } };
+    handleDrag.current = { pointerId: e.pointerId, orig: editShape, handle: h, cache, sel, last: editShape, snapped: false, snapDot: null, guideLine: null, snapOpt: { snap: tools.shapeSnap, grid } };
     gestures.dragging = true;
     setHiddenIds(new Set([editShape.id]));
     requestRender();
@@ -4335,7 +4410,7 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
           data-selection-box
           className={`absolute z-20 cursor-move ${bare ? '' : 'bg-blue-500/5'}`}
           style={{
-            ...(alongLine ? { pointerEvents: 'none' as const } : {}),
+            ...(alongLine || selection.fresh ? { pointerEvents: 'none' as const } : {}),
             left: shownBounds.x, top: shownBounds.y, width: shownBounds.width, height: shownBounds.height, touchAction: 'none', borderRadius: SEL_RADIUS / zoom,
             transform: drag?.rot ? `rotate(${drag.rot}deg)` : undefined,
           }}
@@ -4352,7 +4427,7 @@ const CanvasPageImpl: React.FC<CanvasPageProps> = (props) => {
           */}
           <svg className="absolute inset-0 w-full h-full overflow-visible pointer-events-none" aria-hidden>
             {/* A line is moved by the line itself: what lies beside it in its box is not it. */}
-            {alongLine && (
+            {alongLine && !selection.fresh && (
               <polyline
                 points={alongLine.points.slice(0, 2).map((p) => `${p.x - selection.bounds.x},${p.y - selection.bounds.y}`).join(' ')}
                 fill="none" stroke="transparent" strokeWidth={(FINGER_REACH * 2) / zoom} strokeLinecap="round" style={{ pointerEvents: 'stroke' }}

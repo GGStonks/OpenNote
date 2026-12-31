@@ -571,10 +571,20 @@ pub(crate) fn box_text(t: &model::TextBlock, ink: &str, fonts: &std::collections
     }
 }
 
+/// How much wider or narrower than the page's Rust's lines may be (a share): over it a text box
+/// changes size before one's eyes as the canvas's drawing gives way to the page's (the lasso, the
+/// editor), and the page's bitmap is shown instead.
+#[cfg(feature = "text")]
+const TEXT_WIDTH_OFF: f32 = 0.006;
+/// Chromium rounds the box of a line's last character outwards: up to this much a line, px, is no difference.
+#[cfg(feature = "text")]
+const LINE_WIDTH_OFF: f32 = 1.25;
+
 /// `textCheck` (feature `text`; docs/native-editor.md S3 step 3): a text box of Rust's copy laid
 /// out by crates/text with the device's fonts, against where WebKit started its lines (the page
 /// measures its own element). Meta `{ pageId, id, fonts, lines }` (`lines`: per paragraph, each
-/// line's first character as a UTF-16 offset); replies `{ same, rust, font }`, or `{ held: false }`
+/// line's first character as a UTF-16 offset; `widths`: how wide each is, null for a paragraph not
+/// measured); replies `{ same, rust, font, wider }`, or `{ held: false }`
 /// when the copy lacks the box.
 #[cfg(feature = "text")]
 fn text_check(meta: &str) -> Result<(String, Vec<u8>), String> {
@@ -586,13 +596,27 @@ fn text_check(meta: &str) -> Result<(String, Vec<u8>), String> {
         #[serde(default)]
         fonts: std::collections::HashMap<String, String>,
         lines: Vec<Vec<usize>>,
+        #[serde(default)]
+        widths: Vec<Option<Vec<f32>>>,
     }
     let r: Req = serde_json::from_str(meta).map_err(|e| format!("textCheck request: {e}"))?;
     let Some(t) = document_service::text_block(&r.page_id, &r.id) else {
         return Ok((json!({ "held": false }).to_string(), Vec::new()));
     };
     let laid = text::lay_out(&box_text(&t, "#000", &r.fonts));
-    Ok((json!({ "same": laid.lines == r.lines, "rust": laid.lines, "font": laid.font }).to_string(), Vec::new()))
+    // All its lines together, the page's against Rust's (a word alone says little).
+    let (mut page, mut rust, mut lines) = (0.0f32, 0.0f32, 0usize);
+    for (dom, own) in r.widths.iter().zip(&laid.widths) {
+        if let Some(dom) = dom.as_ref().filter(|d| d.len() == own.len()) {
+            page += dom.iter().sum::<f32>();
+            rust += own.iter().sum::<f32>();
+            lines += own.len();
+        }
+    }
+    let wider = if page > 40.0 { rust / page - 1.0 } else { 0.0 };
+    let off = (rust - page).abs() > (page * TEXT_WIDTH_OFF).max(lines as f32 * LINE_WIDTH_OFF);
+    let same = laid.lines == r.lines && !(page > 40.0 && off);
+    Ok((json!({ "same": same, "rust": laid.lines, "font": laid.font, "wider": (wider * 1e4).round() / 1e4 }).to_string(), Vec::new()))
 }
 
 #[cfg(feature = "text")]
